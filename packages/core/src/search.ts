@@ -61,82 +61,71 @@ function decodeCursor(raw: string): Cursor {
  * reflects what the caller may actually see rather than teasing them with rows
  * they cannot open.
  */
-export function searchTasks(
+function pushEq(
+  where: string[],
+  params: SqlStorageValue[],
+  clause: string,
+  value: SqlStorageValue | undefined
+): void {
+  if (value === undefined) return;
+  where.push(clause);
+  params.push(value);
+}
+
+function buildSearchFilters(
   sql: SqlStorage,
   input: SearchTasksInput,
-  visibleSpaceIds: ReadonlySet<string> | null = null
-): SearchTasksResult {
+  visibleSpaceIds: ReadonlySet<string> | null
+): { empty: true } | { empty: false; where: string[]; params: SqlStorageValue[] } {
   const where: string[] = [];
   const params: SqlStorageValue[] = [];
 
   if (visibleSpaceIds !== null) {
     const ids = [...visibleSpaceIds];
     // A member with access to nothing matches nothing; skip the scan entirely.
-    if (ids.length === 0) return { tasks: [], cursor: null, total: 0 };
-    where.push(
-      `t.list_id IN (SELECT id FROM lists WHERE space_id IN (${ids.map(() => "?").join(", ")}))`
-    );
+    if (ids.length === 0) return { empty: true };
+    where.push(`t.list_id IN (SELECT id FROM lists WHERE space_id IN (${ids.map(() => "?").join(", ")}))`);
     params.push(...ids);
   }
 
   if (input.query !== undefined && input.query.trim() !== "") {
     const expr = ftsExpression(input.query);
-    if (expr === null) {
-      // Query was punctuation only: nothing can match, so don't run the scan.
-      return { tasks: [], cursor: null, total: 0 };
-    }
+    // Query was punctuation only: nothing can match, so don't run the scan.
+    if (expr === null) return { empty: true };
     where.push("t.id IN (SELECT task_id FROM tasks_fts WHERE tasks_fts MATCH ?)");
     params.push(expr);
   }
 
-  if (input.listId !== undefined) {
-    where.push("t.list_id = ?");
-    params.push(input.listId);
-  }
-
-  if (input.spaceId !== undefined) {
-    where.push("t.list_id IN (SELECT id FROM lists WHERE space_id = ?)");
-    params.push(input.spaceId);
-  }
-
-  if (input.status !== undefined && input.status.length > 0) {
+  pushEq(where, params, "t.list_id = ?", input.listId);
+  pushEq(where, params, "t.list_id IN (SELECT id FROM lists WHERE space_id = ?)", input.spaceId);
+  if (input.status && input.status.length > 0) {
     const statusIds = resolveStatusNamesAcrossLists(sql, input.status);
     where.push(`t.status_id IN (${statusIds.map(() => "?").join(", ")})`);
     params.push(...statusIds);
   }
-
-  if (input.assigneeId !== undefined) {
-    where.push("t.assignee_id = ?");
-    params.push(input.assigneeId);
+  pushEq(where, params, "t.assignee_id = ?", input.assigneeId);
+  pushEq(where, params, "COALESCE(t.waiting_on, t.assignee_id) = ?", input.turnOf);
+  for (const tag of input.tags ?? []) {
+    where.push("t.tags_text LIKE ?");
+    params.push(`%|${tag.trim().toLowerCase()}|%`);
   }
-
-  if (input.turnOf !== undefined) {
-    where.push("COALESCE(t.waiting_on, t.assignee_id) = ?");
-    params.push(input.turnOf);
-  }
-
-  if (input.tags !== undefined) {
-    for (const tag of input.tags) {
-      where.push("t.tags_text LIKE ?");
-      params.push(`%|${tag.trim().toLowerCase()}|%`);
-    }
-  }
-
   if (!input.includeClosed) where.push("t.closed_at IS NULL");
+  pushEq(where, params, "t.due_date IS NOT NULL AND t.due_date <= ?", input.dueBefore);
+  pushEq(where, params, "t.due_date IS NOT NULL AND t.due_date >= ?", input.dueAfter);
+  pushEq(where, params, "t.updated_at >= ?", input.updatedAfter);
 
-  if (input.dueBefore !== undefined) {
-    where.push("t.due_date IS NOT NULL AND t.due_date <= ?");
-    params.push(input.dueBefore);
-  }
-  if (input.dueAfter !== undefined) {
-    where.push("t.due_date IS NOT NULL AND t.due_date >= ?");
-    params.push(input.dueAfter);
-  }
-  if (input.updatedAfter !== undefined) {
-    where.push("t.updated_at >= ?");
-    params.push(input.updatedAfter);
-  }
+  return { empty: false, where, params };
+}
 
+export function searchTasks(
+  sql: SqlStorage,
+  input: SearchTasksInput,
+  visibleSpaceIds: ReadonlySet<string> | null = null
+): SearchTasksResult {
+  const filters = buildSearchFilters(sql, input, visibleSpaceIds);
+  if (filters.empty) return { tasks: [], cursor: null, total: 0 };
+
+  const { where, params } = filters;
   const filterSql = where.length === 0 ? "" : `WHERE ${where.join(" AND ")}`;
 
   const { total } = sql

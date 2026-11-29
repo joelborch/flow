@@ -377,48 +377,40 @@ export function upsertUser(host: WorkspaceHost, input: UpsertUserInput, actor: s
   return after;
 }
 
-/** `before` is null for a newly created user, and equals `after` on a no-op. */
-function applyUserUpsert(
+function insertNewUser(sql: SqlStorage, t: Turn, email: string, input: UpsertUserInput): User {
+  const user: User = {
+    id: input.id ?? id("us_"),
+    email,
+    name: input.name ?? email,
+    role: input.role ?? "member",
+    deactivated: input.deactivated ?? false,
+    createdAt: t.now,
+  };
+  const placeholder = email.endsWith("@placeholder.flow") ? 1 : 0;
+  sql.exec(
+    `INSERT INTO users (id, email, name, role, deactivated, created_at, needs_email_update, clickup_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    user.id,
+    user.email,
+    user.name,
+    user.role,
+    user.deactivated ? 1 : 0,
+    user.createdAt,
+    placeholder,
+    input.clickupId ?? null
+  );
+  t.emit("create", "user", user.id, user as unknown as Record<string, unknown>);
+  t.audit("user.create", user.id, { email: user.email, role: user.role });
+  return user;
+}
+
+function updateExistingUser(
   sql: SqlStorage,
   t: Turn,
+  existing: UserRow,
+  email: string,
   input: UpsertUserInput
-): { before: User | null; after: User } {
-  const email = input.email.trim();
-  const existing = sql
-    .exec<UserRow>(
-      `SELECT ${USER_COLUMNS}
-       FROM users WHERE ${input.id !== undefined ? "id = ?" : "lower(email) = lower(?)"}`,
-      input.id ?? email
-    )
-    .toArray()[0];
-
-  if (!existing) {
-    const user: User = {
-      id: input.id ?? id("us_"),
-      email,
-      name: input.name ?? email,
-      role: input.role ?? "member",
-      deactivated: input.deactivated ?? false,
-      createdAt: t.now,
-    };
-    const placeholder = email.endsWith("@placeholder.flow") ? 1 : 0;
-    sql.exec(
-      `INSERT INTO users (id, email, name, role, deactivated, created_at, needs_email_update, clickup_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      user.id,
-      user.email,
-      user.name,
-      user.role,
-      user.deactivated ? 1 : 0,
-      user.createdAt,
-      placeholder,
-      input.clickupId ?? null
-    );
-    t.emit("create", "user", user.id, user as unknown as Record<string, unknown>);
-    t.audit("user.create", user.id, { email: user.email, role: user.role });
-    return { before: null, after: user };
-  }
-
+): { before: User; after: User } {
   const before = toUser(existing);
   const p = sqlPatch();
   if (email !== "" && email.toLowerCase() !== before.email.toLowerCase()) {
@@ -434,6 +426,7 @@ function applyUserUpsert(
   );
   p.setIf(input.clickupId, existing.clickup_id, "clickup_id");
   if (p.sets.length === 0) return { before, after: before };
+
   sql.exec(`UPDATE users SET ${p.sets.join(", ")} WHERE id = ?`, ...p.params, before.id);
   const after = toUser(sql.exec<UserRow>(`SELECT ${USER_COLUMNS} FROM users WHERE id = ?`, before.id).one());
   const patch: Record<string, unknown> = {};
@@ -443,6 +436,25 @@ function applyUserUpsert(
   t.emit("update", "user", after.id, patch);
   t.audit("user.update", after.id, patch);
   return { before, after };
+}
+
+/** `before` is null for a newly created user, and equals `after` on a no-op. */
+function applyUserUpsert(
+  sql: SqlStorage,
+  t: Turn,
+  input: UpsertUserInput
+): { before: User | null; after: User } {
+  const email = input.email.trim();
+  const existing = sql
+    .exec<UserRow>(
+      `SELECT ${USER_COLUMNS}
+       FROM users WHERE ${input.id !== undefined ? "id = ?" : "lower(email) = lower(?)"}`,
+      input.id ?? email
+    )
+    .toArray()[0];
+
+  if (!existing) return { before: null, after: insertNewUser(sql, t, email, input) };
+  return updateExistingUser(sql, t, existing, email, input);
 }
 
 export function createApiKey(
