@@ -1,5 +1,5 @@
 import { InboundTaskInput, isRecord } from "@flow/shared";
-import { decodeEntities } from "./email-intake.js";
+import { decodeEntities } from "./email-intake/content.js";
 
 /**
  * Gleap's ticket.created event is a ticket object, not the small generic
@@ -227,28 +227,26 @@ function renderGleapDescription(ticket: Rec, reportText: string): string {
   return sections.join("\n");
 }
 
-function mapKnownGleapTicket(ticket: Rec): GleapTaskInput {
-  const reportText = decodeHtmlEntities(
+function extractTicketReportText(ticket: Rec): string {
+  return decodeHtmlEntities(
     nestedString(ticket, ["form", "description", "value"]) ||
       nestedString(ticket, ["formData", "description"]) ||
       asString(ticket["plainContent"]) ||
       asString(ticket["description"])
   );
+}
+
+function mapKnownGleapTicket(ticket: Rec): GleapTaskInput {
+  const reportText = extractTicketReportText(ticket);
   const explicitTitle = decodeHtmlEntities(firstNonEmptyString(ticket, TITLE_KEYS)?.value ?? "");
   const firstLine = (reportText || explicitTitle).split("\n")[0]?.trim() ?? "";
   const bugId = asString(ticket["bugId"]);
-  const prefix = bugId === "" ? "" : `[${bugId}] `;
-  const title = truncateTitle(`${prefix}${firstLine || "Untitled Gleap report"}`);
+  const title = truncateTitle(`${bugId === "" ? "" : `[${bugId}] `}${firstLine || "Untitled Gleap report"}`);
 
-  const ticketId =
-    asString(ticket["id"]) ||
-    asString(ticket["_id"]) ||
-    asString(ticket["ticketId"]) ||
-    bugId;
+  const ticketId = firstNonEmptyString(ticket, ["id", "_id", "ticketId", "bugId"])?.value ?? "";
   const shareToken = asString(ticket["shareToken"]);
   const externalId = ticketId || shareToken;
   const projectId = asString(ticket["projectId"]) || asString(ticket["project"]);
-  const screenshotUrl = validHttpUrl(ticket["screenshotUrl"]);
   const externalUrl = firstNamedUrl(ticket, GLEAP_URL_KEYS);
 
   const mapped: GleapTaskInput = {
@@ -256,11 +254,10 @@ function mapKnownGleapTicket(ticket: Rec): GleapTaskInput {
     description: renderGleapDescription(ticket, reportText || explicitTitle),
     tags: collectTags(ticket),
     gleap: {
-      ticketId: ticketId || externalId,
+      ticketId: externalId,
       projectId: projectId || null,
-      legacyExternalIds:
-        shareToken !== "" && shareToken !== externalId ? [shareToken] : [],
-      screenshotUrl,
+      legacyExternalIds: shareToken !== "" && shareToken !== externalId ? [shareToken] : [],
+      screenshotUrl: validHttpUrl(ticket["screenshotUrl"]),
       screenshotPending: ticket["generatingScreenshot"] === true,
       screenshotFailed: ticket["screenshotRenderingFailed"] === true,
     },
@@ -313,6 +310,24 @@ function renderLeftovers(leftovers: Rec): string {
   }
 }
 
+function collectLeftovers(flat: Rec, nestedLeftovers: Rec, consumed: Set<string>): Rec {
+  const leftovers: Rec = { ...nestedLeftovers };
+  for (const [key, value] of Object.entries(flat)) {
+    if (consumed.has(key) || value === null || value === undefined) continue;
+    if (typeof value === "string" && value.trim() === "") continue;
+    leftovers[key] = value;
+  }
+  return leftovers;
+}
+
+function genericTitle(titleHit: { value: string } | null, descriptionHit: { value: string } | null): string {
+  const raw =
+    titleHit?.value ||
+    descriptionHit?.value.split("\n")[0]?.trim() ||
+    "Untitled Gleap report";
+  return raw.length > 200 ? `${raw.slice(0, 197)}...` : raw;
+}
+
 /** Preserve the old best-effort behavior for non-Gleap webhook senders. */
 function mapGenericPayload(raw: Rec): GleapTaskInput {
   const { flat, leftovers: nestedLeftovers } = flatten(raw);
@@ -321,34 +336,28 @@ function mapGenericPayload(raw: Rec): GleapTaskInput {
   const descriptionHit = firstNonEmptyString(flat, DESCRIPTION_KEYS);
   const urlHit = findExternalUrl(flat);
   const externalIdHit = firstNonEmptyString(flat, EXTERNAL_ID_KEYS);
-  if (titleHit) consumed.add(titleHit.key);
-  if (descriptionHit) consumed.add(descriptionHit.key);
-  if (urlHit) consumed.add(urlHit.key);
-  if (externalIdHit) consumed.add(externalIdHit.key);
-  const tags = collectTags(flat, consumed);
-
-  let title = titleHit?.value ?? "";
-  if (title === "" && descriptionHit) title = descriptionHit.value.split("\n")[0]?.trim() ?? "";
-  if (title === "") title = "Untitled Gleap report";
-  if (title.length > 200) title = `${title.slice(0, 197)}...`;
-
-  const leftovers: Rec = { ...nestedLeftovers };
-  for (const [key, value] of Object.entries(flat)) {
-    if (consumed.has(key) || value === null || value === undefined) continue;
-    if (typeof value === "string" && value.trim() === "") continue;
-    leftovers[key] = value;
+  for (const hit of [titleHit, descriptionHit, urlHit, externalIdHit]) {
+    if (hit) consumed.add(hit.key);
   }
+  const tags = collectTags(flat, consumed);
+  const leftovers = collectLeftovers(flat, nestedLeftovers, consumed);
 
-  const parts: string[] = [];
-  if (descriptionHit) parts.push(descriptionHit.value);
-  if (urlHit) parts.push(`[View source](${urlHit.value})`);
-  parts.push(renderLeftovers(leftovers));
+  const parts = [
+    descriptionHit?.value ?? "",
+    urlHit ? `[View source](${urlHit.value})` : "",
+    renderLeftovers(leftovers),
+  ];
   let description = parts.filter((part) => part !== "").join("\n\n").trim();
   if (description.length > MAX_DESCRIPTION_CHARS) {
     description = `${description.slice(0, MAX_DESCRIPTION_CHARS)}\n\n_(payload truncated)_`;
   }
 
-  const mapped: GleapTaskInput = { title, description, tags, gleap: null };
+  const mapped: GleapTaskInput = {
+    title: genericTitle(titleHit, descriptionHit),
+    description,
+    tags,
+    gleap: null,
+  };
   if (externalIdHit) mapped.externalId = externalIdHit.value;
   if (urlHit) mapped.externalUrl = urlHit.value;
   return mapped;

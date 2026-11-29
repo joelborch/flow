@@ -3,7 +3,7 @@ import { Hono } from "hono";
 import { Workspace } from "@flow/core";
 import { authMiddleware, signInMode } from "./auth.js";
 import { cachedBackupHealth } from "./do.js";
-import { handleEmail } from "./email-intake.js";
+import { handleEmail } from "./email-intake/index.js";
 import { onError, notFoundHandler } from "./errors.js";
 import { mcpHandler } from "./mcp/index.js";
 import { handleDeadLetterBatch, handleSideEffectBatch } from "./side-effects/index.js";
