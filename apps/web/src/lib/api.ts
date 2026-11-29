@@ -6,6 +6,7 @@ import type {
   SearchTasksInput, SearchTasksResult, ReplyHandoffInput,
   BoardSnapshot,
 } from "@flow/shared";
+import { errorMessage as baseErrorMessage } from "@flow/shared/primitives";
 
 import { DEMO, READ_ONLY_MESSAGE, demoRequest, demoSource } from "./demo.js";
 import { setupNeeded, signInUnconfigured } from "./setup.js";
@@ -18,6 +19,43 @@ export class ApiError extends Error {
     super(message);
     this.name = "ApiError";
   }
+}
+
+/**
+ * What went wrong, in words, with what to do about it. A bare status line
+ * ("502 Bad Gateway") tells the person nothing they can act on, so those are
+ * replaced; a message the API wrote itself is kept, since it names the cause.
+ */
+export function errorMessage(err: unknown): string {
+  if (err instanceof ApiError) {
+    const bare = err.message.trim() === "" || /^\d{3}\b/.test(err.message.trim());
+    if (err.status === 0) return "Can't reach Flow. Check your connection, then retry.";
+    if (err.status === 401) return "Your session expired. Reload the page to sign in again.";
+    if (err.status === 403 && bare) return "You don't have access to this. An owner or admin can change that.";
+    if (err.status === 404 && bare) return "This couldn't be found. It may have been deleted.";
+    if (err.status >= 500 && bare) return `Flow's server had a problem (${err.status}). Retry in a moment.`;
+    return err.message;
+  }
+  return baseErrorMessage(err);
+}
+
+/** Extract `{ error }` / `{ message }` from an API error response, falling back to text or status. */
+export async function readApiErrorDetail(res: Response): Promise<string> {
+  let detail = `${res.status} ${res.statusText}`;
+  try {
+    const text = await res.text();
+    if (text) {
+      try {
+        const parsed = JSON.parse(text) as { error?: string; message?: string };
+        detail = parsed.error ?? parsed.message ?? text.slice(0, 200);
+      } catch {
+        detail = text.slice(0, 200);
+      }
+    }
+  } catch {
+    /* keep the status line */
+  }
+  return detail;
 }
 
 const AUTH_RETRY_KEY = "flow.auth-retry";
@@ -95,21 +133,7 @@ async function request<T>(
         throw new ApiError(401, "Session expired, redirecting to login");
       }
     }
-    let detail = `${res.status} ${res.statusText}`;
-    try {
-      const text = await res.text();
-      if (text) {
-        try {
-          const parsed = JSON.parse(text) as { error?: string; message?: string };
-          detail = parsed.error ?? parsed.message ?? text.slice(0, 200);
-        } catch {
-          detail = text.slice(0, 200);
-        }
-      }
-    } catch {
-      /* keep the status line */
-    }
-    throw new ApiError(res.status, detail);
+    throw new ApiError(res.status, await readApiErrorDetail(res));
   }
   if (typeof window !== "undefined") {
     try {

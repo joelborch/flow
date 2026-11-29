@@ -1,9 +1,9 @@
 // Formatting helpers. Date/priority/initials formatting
 // is shared with the board through lib/fmt so a chip reads the same everywhere;
 // what's here is what only the shell and the task panel need.
-import { dueLabel, isOverdue as isOverdueTs, startOfDay } from "../lib/fmt.js";
+import { dueLabel, startOfDay } from "../lib/fmt.js";
 
-export { initials, dueLabel as formatDue, startOfDay } from "../lib/fmt.js";
+export { initials, dueLabel as formatDue, isOverdue, startOfDay } from "../lib/fmt.js";
 
 export function cn(...parts: (string | false | null | undefined)[]): string {
   return parts.filter(Boolean).join(" ");
@@ -11,11 +11,6 @@ export function cn(...parts: (string | false | null | undefined)[]): string {
 
 export function today(): number {
   return startOfDay(Date.now());
-}
-
-/** Nullable wrapper: an unset due date is never overdue. */
-export function isOverdue(ts: number | null): boolean {
-  return ts !== null && isOverdueTs(ts);
 }
 
 /** "just now", "4m ago", "3h ago", "2d ago", then a date. */

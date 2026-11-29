@@ -51,8 +51,8 @@ export function dueLabel(ts: number, now = Date.now()): string {
     : `${label} ${String(date.getFullYear()).slice(2)}`;
 }
 
-export function isOverdue(ts: number, now = Date.now()): boolean {
-  return daysUntil(ts, now) < 0;
+export function isOverdue(ts: number | null, now = Date.now()): boolean {
+  return ts !== null && daysUntil(ts, now) < 0;
 }
 
 /**

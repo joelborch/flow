@@ -3,34 +3,17 @@
 // shell's tokens rather than inventing a second visual language.
 import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
-import { errorMessage as baseErrorMessage } from "@flow/shared/primitives";
-import { ApiError } from "../lib/api.js";
+import { errorMessage } from "../lib/api.js";
 import { cn } from "../shell/format.js";
-import { Button, Check, ChevronDown, ChevronRight, PILL, PILL_TONE, X } from "../shell/ui.js";
+import {
+  Button, Check, ChevronDown, ChevronRight, CopyBlock, ErrorNote, PILL, PILL_TONE, useCopy, X,
+} from "../shell/ui.js";
 
-export { Check, ChevronDown, ChevronRight, X };
+export { Button, Check, ChevronDown, ChevronRight, CopyBlock, ErrorNote, errorMessage, useCopy, X };
 
 // --- async loading ---------------------------------------------------------
 
 export type AsyncStatus = "loading" | "ok" | "error";
-
-/**
- * What went wrong, in words, with what to do about it. A bare status line
- * ("502 Bad Gateway") tells the person nothing they can act on, so those are
- * replaced; a message the API wrote itself is kept, since it names the cause.
- */
-export function errorMessage(err: unknown): string {
-  if (err instanceof ApiError) {
-    const bare = err.message.trim() === "" || /^\d{3}\b/.test(err.message.trim());
-    if (err.status === 0) return "Can't reach Flow. Check your connection, then retry.";
-    if (err.status === 401) return "Your session expired. Reload the page to sign in again.";
-    if (err.status === 403 && bare) return "You don't have access to this. An owner or admin can change that.";
-    if (err.status === 404 && bare) return "This couldn't be found. It may have been deleted.";
-    if (err.status >= 500 && bare) return `Flow's server had a problem (${err.status}). Retry in a moment.`;
-    return err.message;
-  }
-  return baseErrorMessage(err);
-}
 
 /**
  * One fetch, with a reload handle. Panels use this instead of ad-hoc effects so
@@ -110,29 +93,7 @@ export function Loading({ children = "Loading…" }: { children?: ComponentChild
   return <p class="px-4 py-6 text-center text-[13px] text-faint">{children}</p>;
 }
 
-/** The one failure surface. Never a crash: the API being unreachable is normal
- *  in `vite dev`, and the signal-backed parts of the page must stay usable. */
-export function ErrorNote({ message, onRetry }: { message: string; onRetry?: () => void }) {
-  return (
-    <div class="m-3 flex items-start gap-3 rounded-lg border border-danger/30 bg-danger-soft px-3 py-2">
-      <p class="min-w-0 flex-1 text-[13px] leading-relaxed text-danger">{message}</p>
-      {onRetry && (
-        <button
-          type="button"
-          onClick={onRetry}
-          class="shrink-0 rounded-md px-1.5 py-0.5 text-[12px] font-medium text-danger underline-offset-2 hover:underline"
-        >
-          Retry
-        </button>
-      )}
-    </div>
-  );
-}
-
 // --- controls --------------------------------------------------------------
-
-// The shared button lives in shell/ui so every screen uses the same one.
-export { Button };
 
 export function TextInput({
   value,
@@ -229,73 +190,6 @@ export function Confirm({
       <Button tone="ghost" size="xs" onClick={onCancel}>
         Cancel
       </Button>
-    </div>
-  );
-}
-
-// --- copyable secrets ------------------------------------------------------
-
-export function useCopy(): [boolean, (text: string) => void] {
-  const [copied, setCopied] = useState(false);
-  const copy = useCallback((text: string) => {
-    const done = () => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
-    };
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(text).then(done, () => setCopied(false));
-      return;
-    }
-    // Older/insecure-context fallback so the value is never simply unobtainable.
-    const el = document.createElement("textarea");
-    el.value = text;
-    el.style.position = "fixed";
-    el.style.opacity = "0";
-    document.body.append(el);
-    el.select();
-    try {
-      document.execCommand("copy");
-      done();
-    } finally {
-      el.remove();
-    }
-  }, []);
-  return [copied, copy];
-}
-
-/** Monospace block with a copy button. `warning` is for values shown once. */
-export function CopyBlock({
-  value,
-  label,
-  warning,
-}: {
-  value: string;
-  label: string;
-  warning?: string;
-}) {
-  const [copied, copy] = useCopy();
-  return (
-    <div class="rounded-lg border border-line bg-raised">
-      <div class="flex items-center gap-2 border-b border-line px-2.5 py-1.5">
-        <span class="min-w-0 flex-1 truncate text-[11px] font-semibold uppercase tracking-[0.07em] text-faint">
-          {label}
-        </span>
-        <Button size="xs" onClick={() => copy(value)}>
-          {copied ? (
-            <>
-              <Check class="h-3 w-3 text-ok" /> Copied
-            </>
-          ) : (
-            "Copy"
-          )}
-        </Button>
-      </div>
-      <pre class="scroll-y max-h-40 overflow-x-auto px-2.5 py-2 font-mono text-[12px] leading-relaxed text-text">
-        {value}
-      </pre>
-      {warning && (
-        <p class="border-t border-line px-2.5 py-1.5 text-[12px] font-medium text-warn">{warning}</p>
-      )}
     </div>
   );
 }

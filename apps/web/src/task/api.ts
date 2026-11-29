@@ -6,7 +6,7 @@
 //   GET  /api/attachments/:id                          raw bytes (thumbnail/download)
 //
 import type { Attachment } from "@flow/shared";
-import { ApiError } from "../lib/api.js";
+import { ApiError, readApiErrorDetail } from "../lib/api.js";
 
 export async function uploadAttachment(taskId: string, file: File): Promise<Attachment> {
   let res: Response;
@@ -25,21 +25,7 @@ export async function uploadAttachment(taskId: string, file: File): Promise<Atta
   }
 
   if (!res.ok) {
-    let detail = `${res.status} ${res.statusText}`;
-    try {
-      const text = await res.text();
-      if (text) {
-        try {
-          const parsed = JSON.parse(text) as { error?: string; message?: string };
-          detail = parsed.error ?? parsed.message ?? text.slice(0, 200);
-        } catch {
-          detail = text.slice(0, 200);
-        }
-      }
-    } catch {
-      /* keep the status line */
-    }
-    throw new ApiError(res.status, detail);
+    throw new ApiError(res.status, await readApiErrorDetail(res));
   }
 
   return (await res.json()) as Attachment;

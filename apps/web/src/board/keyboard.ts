@@ -14,7 +14,7 @@
 import { signal, type Signal } from "@preact/signals";
 import type { Priority } from "@flow/shared";
 import { me, tasks, updateTask } from "../store/index.js";
-import { openTask } from "../lib/shell-bridge.js";
+import { openTask } from "../shell/nav.js";
 
 export type PickerKind = "status" | "assignee" | "priority" | "due" | "tags";
 
@@ -244,8 +244,8 @@ function typing(el: EventTarget | Element | null): boolean {
 
 /**
  * Anything modal that is not ours — the palette, the task panel, the mobile
- * drawer's overlay. Asking the DOM rather than importing the shell keeps the
- * board compiling on its own, which is the whole point of lib/shell-bridge.
+ * drawer's overlay. Asking the DOM avoids coupling focus handling to every
+ * overlay component.
  */
 export function modalUp(): boolean {
   if (typeof document === "undefined") return false;

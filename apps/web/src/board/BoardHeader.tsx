@@ -1,7 +1,6 @@
 import type { List } from "@flow/shared";
-import { connected, spaceById, users } from "../store/index.js";
+import { users } from "../store/index.js";
 import { initials } from "../lib/fmt.js";
-import { shellModule } from "../lib/shell-bridge.js";
 import { ChevronDown, Menu, MenuItem } from "../shell/ui.js";
 import {
   assigneeFilter, clearFilters, filtersActive, mineOnly, search, showSnoozed, statusFilter,
@@ -16,52 +15,16 @@ const PILL_OFF = "border-line bg-surface text-muted hover:border-line-strong";
 /** The assignee menu's value for "my tasks", which is its own filter flag. */
 const MINE = "__mine";
 
-function OfflineBadge() {
-  if (connected.value) return null;
-  return (
-    <span
-      class="flex items-center gap-1.5 rounded-full border border-line bg-raised px-2 py-[3px] text-[11px] text-muted"
-      title="Reconnecting — changes are queued locally"
-    >
-      <span class="h-[6px] w-[6px] rounded-full bg-warn" />
-      Offline
-    </span>
-  );
-}
-
-export function BoardHeader({ list, total }: { list: List; total: number }) {
-  const space = spaceById.value.get(list.spaceId);
+export function BoardHeader({ list }: { list: List; total?: number }) {
   const active = statusFilter.value;
   // The board draws its columns in position order; the chips have to agree, or
   // the filter row reads as a different pipeline than the one below it.
   const statuses = [...list.statuses].sort((a, b) => a.position - b.position);
   const roster = users.value.filter((u) => !u.deactivated);
-  // The shell's top bar already names the list and reports the connection, so
-  // the board only draws that row when it is running on its own.
-  const standalone = shellModule.value === null;
 
   return (
     <header class="border-b border-line bg-bg/80 px-3 pb-2.5 pt-2.5 backdrop-blur sm:px-4 sm:pt-3">
-      {standalone ? (
-        <div class="flex items-baseline gap-2">
-          {space ? (
-            <span class="text-[11px] font-medium uppercase tracking-[0.07em] text-faint">
-              {space.name}
-            </span>
-          ) : null}
-          <h1 class="min-w-0 truncate text-[15px] font-semibold tracking-[-0.01em] text-text">
-            {list.name}
-          </h1>
-          <span class="tabular-nums text-[11px] text-faint">{total}</span>
-          <div class="ml-auto flex items-center gap-2">
-            <OfflineBadge />
-          </div>
-        </div>
-      ) : null}
-
-      <div
-        class={`flex flex-wrap items-center gap-1.5 gap-y-2 sm:gap-y-1.5 ${standalone ? "mt-2.5" : ""}`}
-      >
+      <div class="flex flex-wrap items-center gap-1.5 gap-y-2 sm:gap-y-1.5">
         {/* The columns below already name every status, so the filter for
             them is one button, not a second row of the same names. */}
         <Menu

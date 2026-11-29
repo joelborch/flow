@@ -1,14 +1,12 @@
 import { isClosed } from "../shell/data.js";
 import { cn } from "../shell/format.js";
 import { useEffect, useRef } from "preact/hooks";
-import type { User } from "@flow/shared";
 import {
-  avatarHue, dueLabel, initials, isOverdue, isSnoozed, PRIORITY_LABEL, snoozeLabel,
-  visibleTags,
+  dueLabel, isOverdue, isSnoozed, PRIORITY_LABEL, snoozeLabel, visibleTags,
 } from "../lib/fmt.js";
-import { openTask } from "../lib/shell-bridge.js";
 import { titleLink } from "../lib/title-link.js";
-import { PILL_SM, PILL_TONE, PriorityFlag, TitleLinkIcon } from "../shell/ui.js";
+import { openTask } from "../shell/nav.js";
+import { Avatar, PILL_SM, PILL_TONE, PriorityFlag, TitleLinkIcon } from "../shell/ui.js";
 import { me, prefetchTaskDetail, subtaskProgress, userById, type StoreTask } from "../store/index.js";
 import { consumedByDrag, onCardPointerDown } from "./dnd.js";
 import { focusCard, rangeSelect } from "./keyboard.js";
@@ -16,19 +14,6 @@ import { focusCard, rangeSelect } from "./keyboard.js";
 /** Pointer dwell before a card's detail is warmed. Long enough that a sweep
  *  across a column costs nothing, short enough to cover most of the fetch. */
 const HOVER_PREFETCH_MS = 80;
-
-function Avatar({ user }: { user: User }) {
-  const hue = avatarHue(user);
-  return (
-    <span
-      class="grid h-[18px] w-[18px] shrink-0 place-items-center rounded-full text-[9px] font-semibold tracking-wide text-white"
-      style={{ backgroundColor: `hsl(${hue} 45% 36%)` }}
-      title={user.name}
-    >
-      {initials(user.name)}
-    </span>
-  );
-}
 
 function SubtaskProgress({ done, total }: { done: number; total: number }) {
   return (
@@ -193,7 +178,7 @@ export function Card({ task }: { task: StoreTask }) {
                 {myTurn ? "Your turn" : `${ballHolder.name.split(" ")[0] ?? ballHolder.name}'s turn`}
               </span>
             ) : null}
-            {assignee ? <Avatar user={assignee} /> : null}
+            {assignee ? <Avatar user={assignee} size="card" /> : null}
           </span>
         </div>
       ) : null}
