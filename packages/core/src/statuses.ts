@@ -1,4 +1,4 @@
-import type { Status, StatusType } from "@flow/shared";
+import { findOpenStatus, type Status, type StatusType } from "@flow/shared";
 import { id } from "./id.js";
 import { type StatusRow, toStatus } from "./rows.js";
 
@@ -123,11 +123,11 @@ export function getStatus(sql: SqlStorage, statusId: string): Status | null {
 
 /** The list's "open" status — the default for newly created tasks. */
 export function openStatus(sql: SqlStorage, listId: string): Status {
-  const statuses = listStatuses(sql, listId);
-  if (statuses.length === 0) {
+  const hit = findOpenStatus(listStatuses(sql, listId));
+  if (!hit) {
     throw new Error(`List ${listId} has no statuses — the list is malformed.`);
   }
-  return statuses.find((s) => s.type === "open") ?? statuses[0]!;
+  return hit;
 }
 
 /** The list's "closed" status — where a finished or declined handoff lands. */

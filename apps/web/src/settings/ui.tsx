@@ -3,6 +3,7 @@
 // shell's tokens rather than inventing a second visual language.
 import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { errorMessage as baseErrorMessage } from "@flow/shared/primitives";
 import { ApiError } from "../lib/api.js";
 import { cn } from "../shell/format.js";
 import { Button, Check, ChevronDown, ChevronRight, PILL, PILL_TONE, X } from "../shell/ui.js";
@@ -28,7 +29,7 @@ export function errorMessage(err: unknown): string {
     if (err.status >= 500 && bare) return `Flow's server had a problem (${err.status}). Retry in a moment.`;
     return err.message;
   }
-  return err instanceof Error ? err.message : String(err);
+  return baseErrorMessage(err);
 }
 
 /**

@@ -1,6 +1,6 @@
 /// <reference types="@cloudflare/workers-types" />
 import { z } from "zod";
-import type { Attachment, Actor } from "@flow/shared";
+import { isRecord, type Attachment, type Actor } from "@flow/shared";
 import { resolveInboundActor } from "./auth.js";
 import { workspace } from "./do.js";
 import type { Env } from "./env.js";
@@ -28,10 +28,6 @@ export type GleapScreenshotResult =
 
 type Fetcher = typeof fetch;
 type Rec = Record<string, unknown>;
-
-function isRecord(value: unknown): value is Rec {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function asString(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";

@@ -15,6 +15,8 @@
 // visible marker, and the webhook envelope gets `truncated: true`.
 // ---------------------------------------------------------------------------
 
+import { isRecord } from "@flow/shared";
+
 /** Queue.sendBatch's hard cap on messages per call. */
 export const SIDE_EFFECTS_BATCH_SIZE = 100;
 /**
@@ -226,8 +228,4 @@ function jsonCharBytes(code: number): number {
   if (code >= 0xd800 && code <= 0xdfff) return 6; // lone surrogate, escaped as \uDXXX
   if (code < 0x10000) return 3;
   return 4;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

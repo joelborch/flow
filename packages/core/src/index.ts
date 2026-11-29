@@ -10,8 +10,9 @@ import type {
 import { armAlarm, getBackupStatus, handleAlarm, runBackupNow, runJob, scheduleJob } from "./alarm.js";
 import { deleteAutomation, listAutomationRuns, upsertAutomation } from "./automation-apply.js";
 import type { JobRow } from "./rows.js";
+import type { CoreEnv } from "./env.js";
 import {
-  type BackupStatus, type CreateApiKeyInput, type CreateAttachmentInput, type Env,
+  type BackupStatus, type CreateApiKeyInput, type CreateAttachmentInput,
   type ParsedCommentInput, type ParsedListInput, type ParsedSpaceInput, type ParsedSubtaskInput,
   type ParsedToggleInput, type SetAttachmentDriveStorageInput, type UpsertUserInput,
   type WorkspaceHost, getAttachment, listAttachments, listAutomations, listComments, listSubtasks,
@@ -61,9 +62,14 @@ export { HANDOFF_TAG, OPEN_HANDOFF_STATES } from "./handoffs.js";
 export {
   AUDIT_PRUNE_BATCH, AUDIT_PRUNE_MAX_BATCHES, AUDIT_RETENTION_DAYS, AUTOMATION_RUNS_RETENTION,
   BACKUP_RETENTION, BACKUP_STALE_MS, CHANGES_RETENTION, SNAPSHOT_CLOSED_WINDOW_MS, type BackupStatus,
-  type CreateApiKeyInput, type CreateAttachmentInput, type Env, type SetAttachmentDriveStorageInput,
+  type CoreEnv, type CreateApiKeyInput, type CreateAttachmentInput, type SetAttachmentDriveStorageInput,
   type UpsertUserInput,
 } from "./db-helpers.js";
+
+/** Full Worker/DO environment combining internal `CoreEnv` with the `WORKSPACE` binding. */
+export interface Env extends CoreEnv {
+  WORKSPACE: DurableObjectNamespace<Workspace>;
+}
 // Queues' per-message (128KB) and per-sendBatch (100 msgs / 256KB) limits:
 // oversized payloads are truncated to fit, and chunking respects both caps.
 export {

@@ -1,5 +1,6 @@
 // Small display formatters shared by the board and (optionally) the shell.
 import type { Priority, User } from "@flow/shared";
+import { isSnoozed } from "@flow/shared/primitives";
 
 export function initials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -61,9 +62,7 @@ export function isOverdue(ts: number, now = Date.now()): boolean {
  * the board un-hides it the moment it is due, and the sweep's delta just
  * confirms what the UI already showed.
  */
-export function isSnoozed(snoozedUntil: number | null, now = Date.now()): boolean {
-  return snoozedUntil !== null && snoozedUntil > now;
-}
+export { isSnoozed };
 
 /** Card chip copy: "zZ Tomorrow", "zZ 12 Mar". */
 export function snoozeLabel(ts: number, now = Date.now()): string {

@@ -7,7 +7,7 @@
  */
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult, ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
-import { MCP_TOOLS, type McpToolName, type Task } from "@flow/shared";
+import { errorMessage, MCP_TOOLS, type McpToolName, type Task } from "@flow/shared";
 import { ApiError, parseOrThrow } from "../errors.js";
 import { ToolContext } from "./context.js";
 import {
@@ -115,19 +115,6 @@ const fail = (message: string): CallToolResult => ({
   isError: true,
   content: [{ type: "text", text: message }],
 });
-
-/**
- * The DO's domain errors are written for callers ("unknown status 'Blocked' for
- * list ls_x; valid statuses are To Do, In Progress, Done") and `workspace()`
- * already turns them into `ApiError`s. Pass that sentence through verbatim as
- * the tool error — it is the whole reason an agent can self-correct — and never
- * leak a stack.
- */
-function errorMessage(err: unknown): string {
-  if (err instanceof ApiError) return err.message;
-  if (err instanceof Error) return err.message;
-  return String(err);
-}
 
 /**
  * The owner/admin gate, worded like `requireAdmin` in ../auth.ts so an agent

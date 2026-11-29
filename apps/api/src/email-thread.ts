@@ -5,6 +5,7 @@
 // neither has to import the other.
 
 import { SYNTHETIC_ID_PREFIX } from "@flow/core/email-intake";
+import { errorMessage } from "@flow/shared";
 
 /** Email Service caps each custom header value at 2,048 bytes. */
 export const HEADER_VALUE_MAX_BYTES = 2048;
@@ -34,10 +35,6 @@ export function threadingHeaders(messageId: string, parentIds: readonly string[]
   while (ids.length > 2 && utf8Length(format()) > HEADER_VALUE_MAX_BYTES) ids.splice(1, 1);
   const references = utf8Length(format()) > HEADER_VALUE_MAX_BYTES ? inReplyTo : format();
   return { "In-Reply-To": inReplyTo, References: references };
-}
-
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }
 
 /** The Email Service error code (E_HEADER_…, E_RATE_LIMIT…), or "" when there isn't one. */

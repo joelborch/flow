@@ -1,4 +1,4 @@
-import { InboundTaskInput } from "@flow/shared";
+import { InboundTaskInput, isRecord } from "@flow/shared";
 import { decodeEntities } from "./email-intake.js";
 
 /**
@@ -60,10 +60,6 @@ const MAX_DESCRIPTION_CHARS = 60_000;
 const MAX_GLEAP_TITLE_CHARS = 120;
 
 type Rec = Record<string, unknown>;
-
-function isRecord(value: unknown): value is Rec {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function asString(value: unknown): string {
   if (typeof value === "string") return value.trim();

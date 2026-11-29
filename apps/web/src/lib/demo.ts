@@ -3,8 +3,7 @@
 // hydrates the same sample workspace `vite dev` falls back to, reads answer
 // from it, and every write is turned away with a pointer to deploying a real
 // instance, so the store's normal rollback-and-toast path does the rest.
-import type { Comment, Subtask, TaskDetail, User } from "@flow/shared";
-import type { StoreTask } from "../store/state.js";
+import type { BoardTask, Comment, Subtask, TaskDetail, User } from "@flow/shared";
 
 export const DEMO = import.meta.env.VITE_DEMO === "true";
 
@@ -18,7 +17,7 @@ export const READ_ONLY_MESSAGE = "this is a read-only demo, so changes aren't sa
 
 /** What the demo board knows: the hydrated sample snapshot, read lazily. */
 export interface DemoSource {
-  task(taskId: string): StoreTask | undefined;
+  task(taskId: string): BoardTask | undefined;
   subtasks(taskId: string): Subtask[];
   users(): User[];
 }
@@ -72,12 +71,12 @@ function baseTitle(title: string): string {
   return title.replace(/ \(\d+\)$/, "");
 }
 
-function comment(task: StoreTask, n: number, authorId: string, body: string, via: Comment["via"], at: number): Comment {
+function comment(task: BoardTask, n: number, authorId: string, body: string, via: Comment["via"], at: number): Comment {
   return { id: `cm_demo_${task.id}_${n}`, taskId: task.id, authorId, body, createdAt: at, via, emailTo: null, emailStatus: null };
 }
 
 /** Comments for a task: an agent exchange on the handoff, a short thread on some others. */
-function demoComments(task: StoreTask, users: User[]): Comment[] {
+function demoComments(task: BoardTask, users: User[]): Comment[] {
   const now = Date.now();
   if (task.handoff) {
     const requester = task.handoff.requestedBy;
@@ -98,7 +97,7 @@ function demoComments(task: StoreTask, users: User[]): Comment[] {
 }
 
 /** A full TaskDetail for a sample task, so the task panel has something to show. */
-export function demoTaskDetail(task: StoreTask, subtasks: Subtask[], users: User[]): TaskDetail {
+export function demoTaskDetail(task: BoardTask, subtasks: Subtask[], users: User[]): TaskDetail {
   const description = DESCRIPTIONS[baseTitle(task.title)] ?? GENERIC_DESCRIPTION;
   return {
     task: {

@@ -11,7 +11,7 @@ import {
   type IngestEmailResult,
 } from "@flow/core/email-intake";
 import { id, ID_PREFIX } from "@flow/core/id";
-import { LIMITS, type Actor } from "@flow/shared";
+import { errorMessage, LIMITS, type Actor } from "@flow/shared";
 import { findOwnerActor } from "./auth.js";
 import { workspace } from "./do.js";
 import type { Env } from "./env.js";
@@ -99,10 +99,6 @@ async function sha256Hex(data: string | Uint8Array): Promise<string> {
   const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }
 
 // --- addresses ----------------------------------------------------------------

@@ -3,27 +3,20 @@
 // batch only republishes the lists it actually touched — a status change in one
 // list never re-renders another list's columns.
 import { computed, signal, type ReadonlySignal, type Signal } from "@preact/signals";
-import type {
-  AutomationRule, Comment, List, Space, Status, Subtask, Task, User,
+import {
+  type AutomationRule,
+  type BoardTask,
+  type Comment,
+  type List,
+  type Space,
+  type Status,
+  type Subtask,
+  type User,
 } from "@flow/shared";
+import { findOpenStatus } from "@flow/shared/primitives";
 
-/** Fields the BoardSnapshot no longer carries — see `SnapshotTask` in shared. */
-type DetailField = "description" | "clickupId" | "startDate" | "createdBy" | "closedAt";
-
-/**
- * A task as the client holds it. The snapshot lands `SnapshotTask` entries, and
- * a detail fetch or a delta upgrades them in place to full `Task` shapes, so the
- * index is a union of the two: everything the board draws is always present,
- * and the five detail fields are `undefined` until something fills them in.
- * Both `SnapshotTask` and `Task` are assignable to it, which is what lets
- * `putTask` take either without a cast.
- */
-export type StoreTask = Omit<Task, DetailField> &
-  Partial<Pick<Task, DetailField>> & {
-    /** Present on snapshot entries only; `description !== undefined` is the
-     *  stronger signal once detail has landed. */
-    hasDescription?: boolean;
-  };
+/** Re-exported alias for client modules working with hydrated snapshot/detail tasks. */
+export type StoreTask = BoardTask;
 
 // --- connection ------------------------------------------------------------
 
@@ -308,6 +301,5 @@ export function findStatus(list: List, name: string): Status | undefined {
 }
 
 export function openStatus(list: List): Status {
-  const sorted = [...list.statuses].sort((a, b) => a.position - b.position);
-  return sorted.find((s) => s.type === "open") ?? sorted[0]!;
+  return findOpenStatus(list.statuses)!;
 }
