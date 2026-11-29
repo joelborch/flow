@@ -55,6 +55,30 @@ function CardTags({ tags }: { tags: string[] }) {
   );
 }
 
+function CardTurnAndAssignee({
+  ballHolder,
+  myTurn,
+  assignee,
+}: {
+  ballHolder: ReturnType<typeof userById.value.get>;
+  myTurn: boolean;
+  assignee: ReturnType<typeof userById.value.get>;
+}) {
+  return (
+    <span class="ml-auto flex shrink-0 items-center gap-1.5">
+      {ballHolder ? (
+        <span
+          class={cn(PILL_SM, myTurn ? PILL_TONE.accent : PILL_TONE.outline)}
+          title={`${ballHolder.name}'s turn`}
+        >
+          {myTurn ? "Your turn" : `${ballHolder.name.split(" ")[0] ?? ballHolder.name}'s turn`}
+        </span>
+      ) : null}
+      {assignee ? <Avatar user={assignee} size="card" /> : null}
+    </span>
+  );
+}
+
 function CardMetaRow({ task, snoozed }: { task: StoreTask; snoozed: boolean }) {
   const assignee = task.assigneeId ? userById.value.get(task.assigneeId) : undefined;
   const closed = isClosed(task);
@@ -106,17 +130,7 @@ function CardMetaRow({ task, snoozed }: { task: StoreTask; snoozed: boolean }) {
       <CardTags tags={tags} />
 
       {/* Whose turn sits with the owner's avatar, always in the same place. */}
-      <span class="ml-auto flex shrink-0 items-center gap-1.5">
-        {ballHolder ? (
-          <span
-            class={cn(PILL_SM, myTurn ? PILL_TONE.accent : PILL_TONE.outline)}
-            title={`${ballHolder.name}'s turn`}
-          >
-            {myTurn ? "Your turn" : `${ballHolder.name.split(" ")[0] ?? ballHolder.name}'s turn`}
-          </span>
-        ) : null}
-        {assignee ? <Avatar user={assignee} size="card" /> : null}
-      </span>
+      <CardTurnAndAssignee ballHolder={ballHolder} myTurn={myTurn} assignee={assignee} />
     </div>
   );
 }

@@ -4,7 +4,7 @@ Flow is one Cloudflare Worker, one Durable Object, an R2 bucket, and a queue. Th
 
 ## The single-DO decision
 
-The entire workspace — every space, list, task, subtask, comment row, attachment record, user, API key, automation rule, the delta log, and the audit trail — lives in the SQLite storage of **one** Durable Object instance, named `"main"` (`WORKSPACE_NAME` in `apps/api/src/env.ts`). The DO is the only writer. REST routes, MCP tools, and the inbound webhook handler call its RPC methods (`WorkspaceRpc` in `packages/shared/src/api.ts`) and never touch SQL themselves.
+The entire workspace — every space, list, task, subtask, comment row, attachment record, user, API key, automation rule, the delta log, and the audit trail — lives in the SQLite storage of **one** Durable Object instance, named `"main"` (`WORKSPACE_NAME` in `apps/api/src/env.ts`; core runtime env flags and host helpers live in `packages/core/src/env.ts`). The DO is the only writer. REST routes, MCP tools, and the inbound webhook handler call its RPC methods (`WorkspaceRpc` in `packages/shared/src/api.ts`) and never touch SQL themselves (`pnpm run arch:check` enforces this boundary).
 
 **What this buys:**
 
@@ -84,7 +84,7 @@ The two outbound actions (`call_webhook`, `send_email`) never run inline: the en
 
 ## Queue side effects
 
-The SIDE_EFFECTS queue is the only place Flow talks to the outside world (`apps/api/src/side-effects/index.ts`). Two payload kinds:
+The SIDE_EFFECTS queue is the only place Flow talks to the outside world (`apps/api/src/side-effects/`, with inbound email parsing modularized under `apps/api/src/email-intake/`). Two payload kinds:
 
 - **`webhook`** — POSTed with a 7-second timeout, `content-type: application/json`, `x-flow-event` and `x-flow-rule` headers, and — when the rule carries a secret — an `X-Flow-Signature` header containing the lowercase-hex HMAC-SHA256 of the exact body. Non-2xx responses throw, so the message retries.
 - **`email`** — rendered from markdown by a deliberately tiny renderer and sent through the Cloudflare Email Sending binding (`SEND_EMAIL`). `EMAIL_DRY_RUN` (default `"true"`) short-circuits the send and logs exactly what would have gone out; with dry-run off and no binding configured, the send fails loudly and retries rather than silently dropping mail.
@@ -114,4 +114,4 @@ A space is `"private"` (owners, admins, and the space's own member list — the 
 
 ## Where the contract lives
 
-`packages/shared` is the single source of truth: entity schemas, mutation inputs, delta events, the WS protocol, MCP tool names, and the `WorkspaceRpc` interface, all in Zod. REST routes parse with it, MCP tool schemas derive from it, the DO types against it, and the web client imports it. There is exactly one definition of what a `Task` is, and drift between surfaces is a compile error rather than a production surprise.
+`packages/shared` is the single source of truth: entity schemas, mutation inputs, delta events, the WS protocol, MCP tool names, and the `WorkspaceRpc` interface, all in Zod (with pure Zod-free runtime helpers for browser/shared code exposed via `@flow/shared/primitives`). REST routes parse with it, MCP tool schemas derive from it, the DO types against it, and the web client imports it. There is exactly one definition of what a `Task` is, and drift between surfaces is a compile error rather than a production surprise (`pnpm run arch:check` verifies zero import cycles, package/UI layer direction, single SQLite ownership, and complexity bounds on every test run).
