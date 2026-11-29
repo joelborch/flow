@@ -105,11 +105,12 @@ function assertNoDisallowedProcessEnv(env) {
   }
 }
 
-function readNextFlagValue(argv, index, current, emptyMsg, dupMsg) {
-  const next = argv[index + 1];
-  if (!next) throw new Error(emptyMsg);
+function readNextFlagValue(argv, index, current, emptyMsg, dupMsg, trimValue = false) {
+  const raw = argv[index + 1];
+  const val = trimValue ? raw?.trim() : raw;
+  if (!val) throw new Error(emptyMsg);
   if (current !== null) throw new Error(dupMsg);
-  return next;
+  return val;
 }
 
 export function parseDeployArgs(argv, opts = {}) {
@@ -132,9 +133,7 @@ export function parseDeployArgs(argv, opts = {}) {
       if (cliConfig !== null) throw new Error("duplicate config flag");
       cliConfig = resolve(cwd, val);
     } else if (arg === "--env" || arg === "-e") {
-      const val = readNextFlagValue(argv, i++, envName, `${arg} requires an environment name`, "duplicate env flag").trim();
-      if (!val) throw new Error(`${arg} requires an environment name`);
-      envName = val;
+      envName = readNextFlagValue(argv, i++, envName, `${arg} requires an environment name`, "duplicate env flag", true);
     } else if (arg.startsWith("--env=")) {
       const val = arg.slice("--env=".length).trim();
       if (!val) throw new Error("--env= requires a non-empty environment name");

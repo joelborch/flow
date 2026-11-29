@@ -20,10 +20,11 @@ describe("runtime environment predicates (fail-closed defaults)", () => {
     expect(isEmailIntakeReplyEnabled({ EMAIL_INTAKE_REPLY: "true" })).toBe(true);
   });
 
-  it("appHostname trims and applies explicit or default fallback", () => {
+  it("appHostname preserves exact env value when non-empty and falls back when empty", () => {
     expect(appHostname({})).toBe("localhost");
-    expect(appHostname({ APP_HOSTNAME: "   " })).toBe("localhost");
-    expect(appHostname({ APP_HOSTNAME: "" }, "flow.example.com")).toBe("flow.example.com");
-    expect(appHostname({ APP_HOSTNAME: " flow.example.com " })).toBe("flow.example.com");
+    expect(appHostname({ APP_HOSTNAME: "" })).toBe("localhost");
+    expect(appHostname({ APP_HOSTNAME: "" }, "")).toBe("");
+    expect(appHostname({ APP_HOSTNAME: "   " })).toBe("   ");
+    expect(appHostname({ APP_HOSTNAME: "flow.example.com" })).toBe("flow.example.com");
   });
 });

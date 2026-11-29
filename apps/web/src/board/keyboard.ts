@@ -252,24 +252,24 @@ export function modalUp(): boolean {
   return document.querySelector('[role="dialog"][aria-modal="true"]:not([data-board-overlay])') !== null;
 }
 
-const PICKER_KEYS: Record<string, PickerKind> = {
-  s: "status",
-  a: "assignee",
-  p: "priority",
-  d: "due",
-  t: "tags",
-};
+const PICKER_KEYS = new Map<string, PickerKind>([
+  ["s", "status"],
+  ["a", "assignee"],
+  ["p", "priority"],
+  ["d", "due"],
+  ["t", "tags"],
+]);
 
-const NAV_DIRECTIONS: Record<string, "down" | "up" | "left" | "right"> = {
-  j: "down",
-  arrowdown: "down",
-  k: "up",
-  arrowup: "up",
-  h: "left",
-  arrowleft: "left",
-  l: "right",
-  arrowright: "right",
-};
+const NAV_DIRECTIONS = new Map<string, "down" | "up" | "left" | "right">([
+  ["j", "down"],
+  ["arrowdown", "down"],
+  ["k", "up"],
+  ["arrowup", "up"],
+  ["h", "left"],
+  ["arrowleft", "left"],
+  ["l", "right"],
+  ["arrowright", "right"],
+]);
 
 function handleEscapeKey(): boolean {
   // Unwind one layer at a time, outermost first.
@@ -302,7 +302,7 @@ function handleTaskActionKey(ev: KeyboardEvent, key: string, focused: string | n
     assignToMe();
     return true;
   }
-  const picker = PICKER_KEYS[key];
+  const picker = PICKER_KEYS.get(key);
   if (picker) {
     ev.preventDefault();
     openPicker.value = picker;
@@ -340,7 +340,7 @@ export function handleBoardKey(ev: KeyboardEvent): boolean {
   if (openPicker.peek() !== null) return false;
 
   const key = ev.key.toLowerCase();
-  const nav = NAV_DIRECTIONS[key];
+  const nav = NAV_DIRECTIONS.get(key);
   if (nav) {
     ev.preventDefault();
     moveFocus(nav);

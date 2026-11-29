@@ -45,8 +45,7 @@ export function isEmailIntakeReplyEnabled(env: Pick<CoreEnv, "EMAIL_INTAKE_REPLY
   return env.EMAIL_INTAKE_REPLY === "true";
 }
 
-/** Configured deployment hostname, falling back to a neutral address when unset. */
+/** Configured deployment hostname, falling back cleanly when unset or empty. */
 export function appHostname(env: Pick<CoreEnv, "APP_HOSTNAME">, fallback = "localhost"): string {
-  const host = env.APP_HOSTNAME?.trim();
-  return host ? host : fallback;
+  return env.APP_HOSTNAME || fallback;
 }

@@ -117,9 +117,10 @@ export async function createTask(input: CreateTaskInput): Promise<Task | null> {
   }
   const now = Date.now();
   const tempId = rid("tk");
+  const optimistic = buildOptimisticTask(input, list, tempId, now);
 
   beginPending(tempId);
-  putTask(buildOptimisticTask(input, list, tempId, now));
+  putTask(optimistic);
   flush();
   if (input.subtasks) seedOptimisticSubtasks(tempId, input.subtasks, now);
 
