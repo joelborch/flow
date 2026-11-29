@@ -43,24 +43,24 @@ function positionAtEnd(listId: string, statusId: string): number {
   return append(positions);
 }
 
-export async function createTask(input: CreateTaskInput): Promise<Task | null> {
-  const list = listById.value.get(input.listId);
-  if (!list) {
-    toast("That list is gone — reload to catch up", "error");
-    return null;
-  }
+function buildOptimisticTask(
+  input: CreateTaskInput,
+  list: List,
+  tempId: string,
+  now: number
+): Task {
   const status = (input.status ? findStatus(list, input.status) : undefined) ?? openStatus(list);
-  const now = Date.now();
-  const tempId = rid("tk");
-  const optimistic: Task = {
+  const myId = me.value?.id ?? null;
+  const assigned = input.assigneeId !== undefined && input.assigneeId !== null;
+  return {
     id: tempId,
     listId: input.listId,
     title: input.title,
     description: input.description ?? "",
     statusId: status.id,
     assigneeId: input.assigneeId ?? null,
-    assignedBy: input.assigneeId == null ? null : (me.value?.id ?? null),
-    assignedAt: input.assigneeId == null ? null : now,
+    assignedBy: assigned ? myId : null,
+    assignedAt: assigned ? now : null,
     waitingOn: input.waitingOn ?? null,
     priority: input.priority ?? null,
     dueDate: input.dueDate ?? null,
@@ -69,49 +69,71 @@ export async function createTask(input: CreateTaskInput): Promise<Task | null> {
     blockedNote: null,
     tags: input.tags ?? [],
     position: positionAtEnd(input.listId, status.id),
-    createdBy: me.value?.id ?? "us_unknown",
+    createdBy: myId ?? "us_unknown",
     createdAt: now,
     updatedAt: now,
     closedAt: null,
     clickupId: null,
     handoff: null,
   };
+}
+
+function seedOptimisticSubtasks(
+  taskId: string,
+  items: NonNullable<CreateTaskInput["subtasks"]>,
+  now: number
+): void {
+  if (items.length === 0) return;
+  const myId = me.value?.id ?? null;
+  let pos = 0;
+  for (const s of items) {
+    const assigned = s.assigneeId !== undefined && s.assigneeId !== null;
+    putSubtask({
+      id: rid("sb"),
+      taskId,
+      title: s.title,
+      done: false,
+      assigneeId: s.assigneeId ?? null,
+      assignedBy: assigned ? myId : null,
+      assignedAt: assigned ? now : null,
+      dueDate: null,
+      note: null,
+      position: pos++,
+      createdAt: now,
+    });
+  }
+  flush();
+}
+
+function clearTempSubtasks(taskId: string): void {
+  for (const s of subtasks.value.get(taskId) ?? []) removeSubtask(s.id);
+}
+
+export async function createTask(input: CreateTaskInput): Promise<Task | null> {
+  const list = listById.value.get(input.listId);
+  if (!list) {
+    toast("That list is gone — reload to catch up", "error");
+    return null;
+  }
+  const now = Date.now();
+  const tempId = rid("tk");
 
   beginPending(tempId);
-  putTask(optimistic);
+  putTask(buildOptimisticTask(input, list, tempId, now));
   flush();
-
-  if (input.subtasks && input.subtasks.length > 0) {
-    let pos = 0;
-    for (const s of input.subtasks) {
-      putSubtask({
-        id: rid("sb"),
-        taskId: tempId,
-        title: s.title,
-        done: false,
-        assigneeId: s.assigneeId ?? null,
-        assignedBy: s.assigneeId == null ? null : (me.value?.id ?? null),
-        assignedAt: s.assigneeId == null ? null : now,
-        dueDate: null,
-        note: null,
-        position: pos++,
-        createdAt: now,
-      });
-    }
-    flush();
-  }
+  if (input.subtasks) seedOptimisticSubtasks(tempId, input.subtasks, now);
 
   try {
     const created = await api.createTask(input);
     // The server assigns the real id; drop the placeholder and its subtasks.
-    for (const s of subtasks.value.get(tempId) ?? []) removeSubtask(s.id);
+    clearTempSubtasks(tempId);
     removeTask(tempId);
     putTask(created);
     endPending(tempId, false);
     flush();
     return created;
   } catch (err) {
-    for (const s of subtasks.value.get(tempId) ?? []) removeSubtask(s.id);
+    clearTempSubtasks(tempId);
     settleTask(tempId, null, err);
     return null;
   }
@@ -127,6 +149,8 @@ const UNDO_LABEL: Partial<Record<keyof UpdateTaskInput, string>> = {
   snoozedUntil: "Snooze changed",
   tags: "Tags changed",
 };
+
+const SIMPLE_UNDO_FIELDS = ["waitingOn", "priority", "dueDate", "snoozedUntil"] as const;
 
 /**
  * The update that puts a task back as it was before `input`, or null when
@@ -149,21 +173,12 @@ export function undoInputFor(prev: StoreTask, input: UpdateTaskInput, prevStatus
     back.waitingOn = prev.waitingOn;
     note("assigneeId");
   }
-  if (input.waitingOn !== undefined && input.waitingOn !== prev.waitingOn) {
-    back.waitingOn = prev.waitingOn;
-    note("waitingOn");
-  }
-  if (input.priority !== undefined && input.priority !== prev.priority) {
-    back.priority = prev.priority;
-    note("priority");
-  }
-  if (input.dueDate !== undefined && input.dueDate !== prev.dueDate) {
-    back.dueDate = prev.dueDate;
-    note("dueDate");
-  }
-  if (input.snoozedUntil !== undefined && input.snoozedUntil !== prev.snoozedUntil) {
-    back.snoozedUntil = prev.snoozedUntil;
-    note("snoozedUntil");
+  for (const field of SIMPLE_UNDO_FIELDS) {
+    const nextVal = input[field];
+    if (nextVal !== undefined && nextVal !== prev[field]) {
+      (back as Record<string, unknown>)[field] = prev[field];
+      note(field);
+    }
   }
   if (input.tags !== undefined && JSON.stringify(input.tags) !== JSON.stringify(prev.tags)) {
     back.tags = prev.tags;
@@ -173,6 +188,32 @@ export function undoInputFor(prev: StoreTask, input: UpdateTaskInput, prevStatus
   return { input: back, label: labels.length === 1 ? labels[0]! : "Task updated" };
 }
 
+const DIRECT_UPDATE_FIELDS = [
+  "title",
+  "description",
+  "waitingOn",
+  "priority",
+  "dueDate",
+  "startDate",
+  "snoozedUntil",
+  "blockedNote",
+  "tags",
+] as const;
+
+function buildOptimisticUpdate(prev: StoreTask, input: UpdateTaskInput, statusId: string): StoreTask {
+  const next: StoreTask = { ...prev, statusId, updatedAt: Date.now() };
+  for (const field of DIRECT_UPDATE_FIELDS) {
+    const val = input[field];
+    if (val !== undefined) (next as unknown as Record<string, unknown>)[field] = val;
+  }
+  if (input.assigneeId !== undefined) {
+    next.assigneeId = input.assigneeId;
+    next.assignedBy = input.assigneeId === null ? null : (me.value?.id ?? null);
+    next.assignedAt = input.assigneeId === null ? null : next.updatedAt;
+  }
+  return next;
+}
+
 export async function updateTask(input: UpdateTaskInput, opts?: { undoable?: boolean }): Promise<void> {
   const prev = taskIndex.get(input.taskId);
   if (!prev) return;
@@ -180,24 +221,8 @@ export async function updateTask(input: UpdateTaskInput, opts?: { undoable?: boo
   const statusId =
     input.status && list ? (findStatus(list, input.status)?.id ?? prev.statusId) : prev.statusId;
 
-  const next: StoreTask = { ...prev, statusId, updatedAt: Date.now() };
-  if (input.title !== undefined) next.title = input.title;
-  if (input.description !== undefined) next.description = input.description;
-  if (input.assigneeId !== undefined) {
-    next.assigneeId = input.assigneeId;
-    next.assignedBy = input.assigneeId === null ? null : (me.value?.id ?? null);
-    next.assignedAt = input.assigneeId === null ? null : next.updatedAt;
-  }
-  if (input.waitingOn !== undefined) next.waitingOn = input.waitingOn;
-  if (input.priority !== undefined) next.priority = input.priority;
-  if (input.dueDate !== undefined) next.dueDate = input.dueDate;
-  if (input.startDate !== undefined) next.startDate = input.startDate;
-  if (input.snoozedUntil !== undefined) next.snoozedUntil = input.snoozedUntil;
-  if (input.blockedNote !== undefined) next.blockedNote = input.blockedNote;
-  if (input.tags !== undefined) next.tags = input.tags;
-
   beginPending(input.taskId);
-  putTask(next);
+  putTask(buildOptimisticUpdate(prev, input, statusId));
   flush();
 
   // Offer the change back, unless this call is itself an undo.

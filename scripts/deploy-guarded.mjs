@@ -91,36 +91,33 @@ function fail(message) {
  * `-c <path>`, `--env <name>`, `--env=<name>`, `-e <name>`, or
  * `FLOW_WRANGLER_CONFIG` are accepted.
  */
+const DISALLOWED_PROCESS_ENV = [
+  ["CLOUDFLARE_ENV", "CLOUDFLARE_ENV is set; unset it and pass --env <name> explicitly so the target environment is unambiguous"],
+  ["CLOUDFLARE_API_BASE_URL", "CLOUDFLARE_API_BASE_URL is set; unset it so deploy-guarded uses Cloudflare's default API endpoint"],
+  ["CF_API_BASE_URL", "CF_API_BASE_URL is set; unset it so deploy-guarded uses Cloudflare's default API endpoint"],
+  ["CLOUDFLARE_API_HEADERS", "CLOUDFLARE_API_HEADERS is set; unset it before running deploy-guarded"],
+  ["CLOUDFLARE_COMPLIANCE_REGION", "CLOUDFLARE_COMPLIANCE_REGION is set; unset it so deploy-guarded uses Cloudflare's default compliance endpoint"],
+];
+
+function assertNoDisallowedProcessEnv(env) {
+  for (const [key, msg] of DISALLOWED_PROCESS_ENV) {
+    if (env[key]?.trim()) throw new Error(msg);
+  }
+}
+
+function readNextFlagValue(argv, index, current, emptyMsg, dupMsg) {
+  const next = argv[index + 1];
+  if (!next) throw new Error(emptyMsg);
+  if (current !== null) throw new Error(dupMsg);
+  return next;
+}
+
 export function parseDeployArgs(argv, opts = {}) {
   const cwd = opts.cwd ?? process.cwd();
   const env = opts.env ?? process.env;
   const root = opts.root ?? DEFAULT_ROOT;
 
-  if (env.CLOUDFLARE_ENV?.trim()) {
-    throw new Error(
-      "CLOUDFLARE_ENV is set; unset it and pass --env <name> explicitly so the target environment is unambiguous"
-    );
-  }
-  if (env.CLOUDFLARE_API_BASE_URL?.trim()) {
-    throw new Error(
-      "CLOUDFLARE_API_BASE_URL is set; unset it so deploy-guarded uses Cloudflare's default API endpoint"
-    );
-  }
-  if (env.CF_API_BASE_URL?.trim()) {
-    throw new Error(
-      "CF_API_BASE_URL is set; unset it so deploy-guarded uses Cloudflare's default API endpoint"
-    );
-  }
-  if (env.CLOUDFLARE_API_HEADERS?.trim()) {
-    throw new Error(
-      "CLOUDFLARE_API_HEADERS is set; unset it before running deploy-guarded"
-    );
-  }
-  if (env.CLOUDFLARE_COMPLIANCE_REGION?.trim()) {
-    throw new Error(
-      "CLOUDFLARE_COMPLIANCE_REGION is set; unset it so deploy-guarded uses Cloudflare's default compliance endpoint"
-    );
-  }
+  assertNoDisallowedProcessEnv(env);
 
   let cliConfig = null;
   let envName = null;
@@ -128,46 +125,30 @@ export function parseDeployArgs(argv, opts = {}) {
     const arg = argv[i];
     if (arg === "--") continue;
     if (arg === "--config" || arg === "-c") {
-      const next = argv[++i];
-      if (!next) throw new Error(`${arg} requires a path`);
-      if (cliConfig !== null) throw new Error("duplicate config flag");
-      cliConfig = resolve(cwd, next);
-      continue;
-    }
-    if (arg.startsWith("--config=")) {
+      cliConfig = resolve(cwd, readNextFlagValue(argv, i++, cliConfig, `${arg} requires a path`, "duplicate config flag"));
+    } else if (arg.startsWith("--config=")) {
       const val = arg.slice("--config=".length);
       if (!val) throw new Error("--config= requires a non-empty path");
       if (cliConfig !== null) throw new Error("duplicate config flag");
       cliConfig = resolve(cwd, val);
-      continue;
-    }
-    if (arg === "--env" || arg === "-e") {
-      const next = argv[++i];
-      if (!next?.trim()) throw new Error(`${arg} requires an environment name`);
-      if (envName !== null) throw new Error("duplicate env flag");
-      envName = next.trim();
-      continue;
-    }
-    if (arg.startsWith("--env=")) {
+    } else if (arg === "--env" || arg === "-e") {
+      const val = readNextFlagValue(argv, i++, envName, `${arg} requires an environment name`, "duplicate env flag").trim();
+      if (!val) throw new Error(`${arg} requires an environment name`);
+      envName = val;
+    } else if (arg.startsWith("--env=")) {
       const val = arg.slice("--env=".length).trim();
       if (!val) throw new Error("--env= requires a non-empty environment name");
       if (envName !== null) throw new Error("duplicate env flag");
       envName = val;
-      continue;
+    } else {
+      throw new Error(
+        `unexpected argument "${arg}"; deploy-guarded only accepts --config <path> and --env <name>`
+      );
     }
-    throw new Error(
-      `unexpected argument "${arg}"; deploy-guarded only accepts --config <path> and --env <name>`
-    );
   }
 
-  let configPath;
-  if (cliConfig !== null) {
-    configPath = cliConfig;
-  } else {
-    const fromEnv = env.FLOW_WRANGLER_CONFIG?.trim();
-    configPath = fromEnv ? resolve(cwd, fromEnv) : join(root, "apps", "api", "wrangler.jsonc");
-  }
-
+  const fromEnv = env.FLOW_WRANGLER_CONFIG?.trim();
+  const configPath = cliConfig ?? (fromEnv ? resolve(cwd, fromEnv) : join(root, "apps", "api", "wrangler.jsonc"));
   return { configPath, envName };
 }
 
@@ -431,114 +412,100 @@ export function resolveEffectiveConfig(config, envName = null) {
   };
 }
 
-function validateTargetBlock(
-  target,
-  labelPrefix,
-  configDir,
-  inheritedBaseDir,
-  realRoot,
-  requireAssetsExist,
-  checkDefaultSiteEntry = false
-) {
-  let effectiveBaseDir = inheritedBaseDir;
-  if (target.base_dir !== undefined) {
-    effectiveBaseDir = resolveContainedPath(
-      target.base_dir,
-      `${labelPrefix}base_dir`,
+function assertEmptyObjectField(target, field, labelPrefix) {
+  const value = target[field];
+  if (value === undefined) return;
+  if (!isPlainObject(value)) throw new Error(`${labelPrefix}${field} must be an object`);
+  const keys = Object.keys(value);
+  if (keys.length > 0) {
+    throw new Error(`${labelPrefix}${field} is not allowed in guarded deploys (${keys.join(", ")})`);
+  }
+}
+
+function assertEmptyArrayField(target, field, labelPrefix) {
+  const value = target[field];
+  if (value === undefined) return;
+  if (!Array.isArray(value)) throw new Error(`${labelPrefix}${field} must be an array`);
+  if (value.length > 0) throw new Error(`${labelPrefix}${field} is not allowed in guarded deploys`);
+}
+
+function assertDisabledBooleanField(target, field, labelPrefix) {
+  const value = target[field];
+  if (value === undefined) return;
+  if (typeof value !== "boolean") throw new Error(`${labelPrefix}${field} must be a boolean`);
+  if (value) throw new Error(`${labelPrefix}${field} is not allowed in guarded deploys`);
+}
+
+function validateBuildConfig(target, labelPrefix, baseCandidates, realRoot) {
+  if (target.build === undefined) return;
+  if (!isPlainObject(target.build)) throw new Error(`${labelPrefix}build must be an object`);
+  if (target.build.command !== undefined && target.build.command !== null) {
+    throw new Error(`${labelPrefix}build.command is not allowed in guarded deploys`);
+  }
+  if (target.build.cwd !== undefined) {
+    for (const base of baseCandidates) {
+      resolveContainedPath(target.build.cwd, `${labelPrefix}build.cwd`, base, realRoot);
+    }
+  }
+  if (target.build.watch_dir !== undefined) {
+    const dirs = Array.isArray(target.build.watch_dir) ? target.build.watch_dir : [target.build.watch_dir];
+    for (const dir of dirs) {
+      for (const base of baseCandidates) {
+        resolveContainedPath(dir, `${labelPrefix}build.watch_dir`, base, realRoot);
+      }
+    }
+  }
+}
+
+function validateSiteConfig(target, labelPrefix, configDir, realRoot, checkDefaultSiteEntry) {
+  let resolvedSiteBucket = null;
+  let resolvedSiteEntryPoint = null;
+  if (target.site === undefined) return { resolvedSiteBucket, resolvedSiteEntryPoint };
+  if (!isPlainObject(target.site)) throw new Error(`${labelPrefix}site must be an object`);
+
+  if (target.site.bucket !== undefined) {
+    resolvedSiteBucket = resolveContainedPath(
+      target.site.bucket,
+      `${labelPrefix}site.bucket`,
+      configDir,
+      realRoot,
+      { mustExist: checkDefaultSiteEntry }
+    );
+  }
+  const rawEntry = target.site["entry-point"];
+  if (rawEntry !== undefined) {
+    if (typeof rawEntry !== "string" || !rawEntry.trim()) {
+      throw new Error(`${labelPrefix}site["entry-point"] must be a non-empty string`);
+    }
+    resolvedSiteEntryPoint = resolveContainedPath(
+      rawEntry,
+      `${labelPrefix}site["entry-point"]`,
+      configDir,
+      realRoot,
+      { mustExist: true }
+    );
+  } else if (checkDefaultSiteEntry && target.main === undefined) {
+    resolvedSiteEntryPoint = resolveContainedPath(
+      "workers-site",
+      `${labelPrefix}site["entry-point"] (default workers-site)`,
       configDir,
       realRoot,
       { mustExist: true }
     );
   }
-  const baseCandidates = effectiveBaseDir === configDir ? [configDir] : [effectiveBaseDir, configDir];
+  return { resolvedSiteBucket, resolvedSiteEntryPoint };
+}
 
-  if (target.alias !== undefined) {
-    if (!isPlainObject(target.alias)) {
-      throw new Error(`${labelPrefix}alias must be an object`);
-    }
-    if (Object.keys(target.alias).length > 0) {
-      throw new Error(
-        `${labelPrefix}alias is not allowed in guarded deploys (${Object.keys(target.alias).join(", ")})`
-      );
-    }
-  }
-
-  if (target.define !== undefined) {
-    if (!isPlainObject(target.define)) {
-      throw new Error(`${labelPrefix}define must be an object`);
-    }
-    if (Object.keys(target.define).length > 0) {
-      throw new Error(
-        `${labelPrefix}define is not allowed in guarded deploys (${Object.keys(target.define).join(", ")})`
-      );
-    }
-  }
-
-  if (target.rules !== undefined) {
-    if (!Array.isArray(target.rules)) {
-      throw new Error(`${labelPrefix}rules must be an array`);
-    }
-    if (target.rules.length > 0) {
-      throw new Error(`${labelPrefix}rules is not allowed in guarded deploys`);
-    }
-  }
-
-  if (target.find_additional_modules !== undefined) {
-    if (typeof target.find_additional_modules !== "boolean") {
-      throw new Error(`${labelPrefix}find_additional_modules must be a boolean`);
-    }
-    if (target.find_additional_modules) {
-      throw new Error(`${labelPrefix}find_additional_modules is not allowed in guarded deploys`);
-    }
-  }
-
-  if (target.no_bundle !== undefined) {
-    if (typeof target.no_bundle !== "boolean") {
-      throw new Error(`${labelPrefix}no_bundle must be a boolean`);
-    }
-    if (target.no_bundle) {
-      throw new Error(`${labelPrefix}no_bundle is not allowed in guarded deploys`);
-    }
-  }
-
-  if (target.build !== undefined) {
-    if (!isPlainObject(target.build)) {
-      throw new Error(`${labelPrefix}build must be an object`);
-    }
-    if (target.build.command !== undefined && target.build.command !== null) {
-      throw new Error(`${labelPrefix}build.command is not allowed in guarded deploys`);
-    }
-    if (target.build.cwd !== undefined) {
-      for (const base of baseCandidates) {
-        resolveContainedPath(target.build.cwd, `${labelPrefix}build.cwd`, base, realRoot);
-      }
-    }
-    if (target.build.watch_dir !== undefined) {
-      const dirs = Array.isArray(target.build.watch_dir)
-        ? target.build.watch_dir
-        : [target.build.watch_dir];
-      for (const dir of dirs) {
-        for (const base of baseCandidates) {
-          resolveContainedPath(dir, `${labelPrefix}build.watch_dir`, base, realRoot);
-        }
-      }
-    }
-  }
-
+function validateTargetPaths(target, labelPrefix, configDir, realRoot, requireAssetsExist, checkDefaultSiteEntry) {
   // Wrangler always resolves main, assets.directory, tsconfig, and site paths
   // relative to configDir (ignoring base_dir, which only controls moduleRoot).
-  let resolvedMain = null;
-  if (target.main !== undefined) {
-    resolvedMain = resolveContainedPath(target.main, `${labelPrefix}main`, configDir, realRoot, {
-      mustExist: true,
-    });
-  }
+  const resolvedMain = target.main !== undefined
+    ? resolveContainedPath(target.main, `${labelPrefix}main`, configDir, realRoot, { mustExist: true })
+    : null;
 
   let resolvedAssetsDir = null;
   if (target.assets !== undefined) {
-    if (!isPlainObject(target.assets)) {
-      throw new Error(`${labelPrefix}assets must be an object`);
-    }
+    if (!isPlainObject(target.assets)) throw new Error(`${labelPrefix}assets must be an object`);
     if (target.assets.directory !== undefined) {
       resolvedAssetsDir = resolveContainedPath(
         target.assets.directory,
@@ -550,142 +517,110 @@ function validateTargetBlock(
     }
   }
 
-  let resolvedSiteBucket = null;
-  let resolvedSiteEntryPoint = null;
-  if (target.site !== undefined) {
-    if (!isPlainObject(target.site)) {
-      throw new Error(`${labelPrefix}site must be an object`);
-    }
-    if (target.site.bucket !== undefined) {
-      resolvedSiteBucket = resolveContainedPath(
-        target.site.bucket,
-        `${labelPrefix}site.bucket`,
-        configDir,
-        realRoot,
-        { mustExist: checkDefaultSiteEntry }
-      );
-    }
-    const rawEntry = target.site["entry-point"];
-    if (rawEntry !== undefined) {
-      if (typeof rawEntry !== "string" || !rawEntry.trim()) {
-        throw new Error(`${labelPrefix}site["entry-point"] must be a non-empty string`);
-      }
-      resolvedSiteEntryPoint = resolveContainedPath(
-        rawEntry,
-        `${labelPrefix}site["entry-point"]`,
-        configDir,
-        realRoot,
-        { mustExist: true }
-      );
-    } else if (checkDefaultSiteEntry && target.main === undefined) {
-      resolvedSiteEntryPoint = resolveContainedPath(
-        "workers-site",
-        `${labelPrefix}site["entry-point"] (default workers-site)`,
-        configDir,
-        realRoot,
-        { mustExist: true }
-      );
-    }
-  }
+  const { resolvedSiteBucket, resolvedSiteEntryPoint } = validateSiteConfig(
+    target,
+    labelPrefix,
+    configDir,
+    realRoot,
+    checkDefaultSiteEntry
+  );
 
   const resolvedTsconfigs = [];
   if (target.tsconfig !== undefined) {
-    const candidate = resolveContainedPath(target.tsconfig, `${labelPrefix}tsconfig`, configDir, realRoot, {
-      mustExist: true,
-    });
-    resolvedTsconfigs.push(candidate);
+    resolvedTsconfigs.push(
+      resolveContainedPath(target.tsconfig, `${labelPrefix}tsconfig`, configDir, realRoot, { mustExist: true })
+    );
   }
+  return { resolvedMain, resolvedAssetsDir, resolvedSiteBucket, resolvedSiteEntryPoint, resolvedTsconfigs };
+}
 
+function validateBlobMaps(target, labelPrefix, baseCandidates, realRoot) {
   for (const blobField of ["text_blobs", "data_blobs", "wasm_modules"]) {
-    if (target[blobField] !== undefined) {
-      if (!isPlainObject(target[blobField])) {
-        throw new Error(`${labelPrefix}${blobField} must be an object`);
-      }
-      for (const [blobKey, blobPath] of Object.entries(target[blobField])) {
-        for (const base of baseCandidates) {
-          resolveContainedPath(blobPath, `${labelPrefix}${blobField}.${blobKey}`, base, realRoot);
-        }
+    if (target[blobField] === undefined) continue;
+    if (!isPlainObject(target[blobField])) throw new Error(`${labelPrefix}${blobField} must be an object`);
+    for (const [blobKey, blobPath] of Object.entries(target[blobField])) {
+      for (const base of baseCandidates) {
+        resolveContainedPath(blobPath, `${labelPrefix}${blobField}.${blobKey}`, base, realRoot);
       }
     }
   }
+}
 
-  for (const arrayField of ["tail_consumers", "streaming_tail_consumers", "services", "containers"]) {
-    if (target[arrayField] !== undefined) {
-      if (!Array.isArray(target[arrayField])) {
-        throw new Error(`${labelPrefix}${arrayField} must be an array`);
-      }
-      if (target[arrayField].length > 0) {
-        throw new Error(`${labelPrefix}${arrayField} is not allowed in guarded deploys`);
-      }
-    }
+function validateDurableObjectsConfig(target, labelPrefix) {
+  if (target.durable_objects === undefined) return;
+  if (!isPlainObject(target.durable_objects)) {
+    throw new Error(`${labelPrefix}durable_objects must be an object`);
   }
-
-  if (target.unsafe !== undefined) {
-    if (!isPlainObject(target.unsafe)) {
-      throw new Error(`${labelPrefix}unsafe must be an object`);
+  if (target.durable_objects.script_name !== undefined && target.durable_objects.script_name !== null) {
+    throw new Error(`${labelPrefix}durable_objects.script_name is not allowed in guarded deploys`);
+  }
+  const bindings = target.durable_objects.bindings;
+  if (bindings === undefined) return;
+  if (!Array.isArray(bindings)) {
+    throw new Error(`${labelPrefix}durable_objects.bindings must be an array`);
+  }
+  for (let i = 0; i < bindings.length; i++) {
+    const binding = bindings[i];
+    if (!isPlainObject(binding)) {
+      throw new Error(`${labelPrefix}durable_objects.bindings[${i}] must be an object`);
     }
-    if (Object.keys(target.unsafe).length > 0) {
+    if (binding.script_name !== undefined && binding.script_name !== null && String(binding.script_name).trim() !== "") {
       throw new Error(
-        `${labelPrefix}unsafe is not allowed in guarded deploys (${Object.keys(target.unsafe).join(", ")})`
+        `${labelPrefix}durable_objects.bindings[${i}].script_name is not allowed in guarded deploys`
       );
     }
   }
+}
 
-  if (target.durable_objects !== undefined) {
-    if (!isPlainObject(target.durable_objects)) {
-      throw new Error(`${labelPrefix}durable_objects must be an object`);
-    }
-    if (target.durable_objects.script_name !== undefined && target.durable_objects.script_name !== null) {
-      throw new Error(`${labelPrefix}durable_objects.script_name is not allowed in guarded deploys`);
-    }
-    if (target.durable_objects.bindings !== undefined) {
-      if (!Array.isArray(target.durable_objects.bindings)) {
-        throw new Error(`${labelPrefix}durable_objects.bindings must be an array`);
+function validateMigrationsConfig(target, labelPrefix) {
+  if (target.migrations === undefined) return;
+  if (!Array.isArray(target.migrations)) throw new Error(`${labelPrefix}migrations must be an array`);
+  for (let i = 0; i < target.migrations.length; i++) {
+    const migration = target.migrations[i];
+    if (!isPlainObject(migration)) throw new Error(`${labelPrefix}migrations[${i}] must be an object`);
+    if (migration.deleted_classes !== undefined) {
+      if (!Array.isArray(migration.deleted_classes)) {
+        throw new Error(`${labelPrefix}migrations[${i}].deleted_classes must be an array`);
       }
-      for (let i = 0; i < target.durable_objects.bindings.length; i++) {
-        const binding = target.durable_objects.bindings[i];
-        if (!isPlainObject(binding)) {
-          throw new Error(`${labelPrefix}durable_objects.bindings[${i}] must be an object`);
-        }
-        if (binding.script_name !== undefined && binding.script_name !== null && String(binding.script_name).trim() !== "") {
-          throw new Error(
-            `${labelPrefix}durable_objects.bindings[${i}].script_name is not allowed in guarded deploys`
-          );
-        }
+      if (migration.deleted_classes.length > 0) {
+        throw new Error(`${labelPrefix}migrations[${i}].deleted_classes is not allowed in guarded deploys`);
       }
     }
   }
+}
 
-  if (target.migrations !== undefined) {
-    if (!Array.isArray(target.migrations)) {
-      throw new Error(`${labelPrefix}migrations must be an array`);
-    }
-    for (let i = 0; i < target.migrations.length; i++) {
-      const migration = target.migrations[i];
-      if (!isPlainObject(migration)) {
-        throw new Error(`${labelPrefix}migrations[${i}] must be an object`);
-      }
-      if (migration.deleted_classes !== undefined) {
-        if (!Array.isArray(migration.deleted_classes)) {
-          throw new Error(`${labelPrefix}migrations[${i}].deleted_classes must be an array`);
-        }
-        if (migration.deleted_classes.length > 0) {
-          throw new Error(
-            `${labelPrefix}migrations[${i}].deleted_classes is not allowed in guarded deploys`
-          );
-        }
-      }
-    }
+function validateTargetBlock(
+  target,
+  labelPrefix,
+  configDir,
+  inheritedBaseDir,
+  realRoot,
+  requireAssetsExist,
+  checkDefaultSiteEntry = false
+) {
+  const effectiveBaseDir = target.base_dir !== undefined
+    ? resolveContainedPath(target.base_dir, `${labelPrefix}base_dir`, configDir, realRoot, { mustExist: true })
+    : inheritedBaseDir;
+  const baseCandidates = effectiveBaseDir === configDir ? [configDir] : [effectiveBaseDir, configDir];
+
+  assertEmptyObjectField(target, "alias", labelPrefix);
+  assertEmptyObjectField(target, "define", labelPrefix);
+  assertEmptyArrayField(target, "rules", labelPrefix);
+  assertDisabledBooleanField(target, "find_additional_modules", labelPrefix);
+  assertDisabledBooleanField(target, "no_bundle", labelPrefix);
+  validateBuildConfig(target, labelPrefix, baseCandidates, realRoot);
+
+  const paths = validateTargetPaths(target, labelPrefix, configDir, realRoot, requireAssetsExist, checkDefaultSiteEntry);
+  validateBlobMaps(target, labelPrefix, baseCandidates, realRoot);
+
+  for (const arrayField of ["tail_consumers", "streaming_tail_consumers", "services", "containers"]) {
+    assertEmptyArrayField(target, arrayField, labelPrefix);
   }
+  assertEmptyObjectField(target, "unsafe", labelPrefix);
+  validateDurableObjectsConfig(target, labelPrefix);
+  validateMigrationsConfig(target, labelPrefix);
 
-  return {
-    resolvedMain,
-    resolvedAssetsDir,
-    resolvedSiteBucket,
-    resolvedSiteEntryPoint,
-    resolvedBaseDir: effectiveBaseDir,
-    resolvedTsconfigs,
-  };
+  return { ...paths, resolvedBaseDir: effectiveBaseDir };
 }
 
 /**
@@ -1385,6 +1320,60 @@ export async function humanApproval(summary, opts = {}) {
  * hooks so automated tests can drive every gate cleanly without calling
  * live Cloudflare APIs.
  */
+function verifyCheckoutClean(realRoot, expectedHead, git) {
+  const branch = git("branch", "--show-current");
+  if (branch !== "main") throw new Error(`on branch "${branch}"; deploy from main`);
+  if (git("-c", "core.quotePath=false", "status", "--porcelain", "-unormal") !== "") {
+    throw new Error("working tree has uncommitted or untracked changes");
+  }
+  assertNoHiddenGitFlags(realRoot);
+  assertNoIgnoredSourceFiles(realRoot);
+  const current = git("rev-parse", "HEAD");
+  if (current !== git("rev-parse", "origin/main")) {
+    throw new Error("HEAD is not origin/main; push or pull first");
+  }
+  if (expectedHead && current !== expectedHead) {
+    throw new Error("HEAD moved while checks were running");
+  }
+  return current;
+}
+
+function verifyConfigUnchanged(configPath, realRoot, envName, expectedSha256) {
+  const verified = validateDeployConfig(configPath, realRoot, { envName, requireAssetsExist: true });
+  if (verified.configSha256 !== expectedSha256) {
+    throw new Error("wrangler config changed while deploy checks were running");
+  }
+  assertDeployConfigAuthVars(verified.effectiveConfig);
+  assertDeployConfigEmailVars(verified.effectiveConfig);
+  return verified;
+}
+
+function runWranglerDryRun(apiDir, configPath, envFlags, wranglerEnv, run) {
+  const dryRunDir = mkdtempSync(join(tmpdir(), "flow-deploy-"));
+  try {
+    run(
+      "wrangler dry run",
+      "pnpm",
+      ["exec", "wrangler", "deploy", "--dry-run", "--config", configPath, ...envFlags, "--outdir", dryRunDir],
+      apiDir,
+      wranglerEnv
+    );
+  } finally {
+    rmSync(dryRunDir, { recursive: true, force: true });
+  }
+}
+
+async function probeDeployedHealth(effectiveConfig, fetchFn, log, errLog) {
+  for (const host of extractEffectiveRoutes(effectiveConfig)) {
+    try {
+      const res = await fetchFn(`https://${host.replace(/\/\*$/, "")}/api/health`);
+      log(`\n✓ ${host}/api/health → ${res.status} ${await res.text()}`);
+    } catch (err) {
+      errLog(`\n! ${host}/api/health unreachable: ${err instanceof Error ? err.message : err}`);
+    }
+  }
+}
+
 export async function runDeploy(opts = {}) {
   const root = opts.root ?? DEFAULT_ROOT;
   const realRoot = realpathSync(root);
@@ -1419,39 +1408,10 @@ export async function runDeploy(opts = {}) {
     const result = spawnFn(cmd, args, { cwd: runCwd, env: runEnv, stdio: "inherit" });
     if (result.status !== 0) throw new Error(`${label} failed`);
   };
-  const assertCheckout = (expectedHead) => {
-    const branch = git("branch", "--show-current");
-    if (branch !== "main") throw new Error(`on branch "${branch}"; deploy from main`);
-    if (git("-c", "core.quotePath=false", "status", "--porcelain", "-unormal") !== "") {
-      throw new Error("working tree has uncommitted or untracked changes");
-    }
-    assertNoHiddenGitFlags(realRoot);
-    assertNoIgnoredSourceFiles(realRoot);
-    const current = git("rev-parse", "HEAD");
-    if (current !== git("rev-parse", "origin/main")) {
-      throw new Error("HEAD is not origin/main; push or pull first");
-    }
-    if (expectedHead && current !== expectedHead) {
-      throw new Error("HEAD moved while checks were running");
-    }
-    return current;
-  };
-  const assertConfigUnchanged = (expectedSha256) => {
-    const verified = validateDeployConfig(initial.configPath, realRoot, {
-      envName,
-      requireAssetsExist: true,
-    });
-    if (verified.configSha256 !== expectedSha256) {
-      throw new Error("wrangler config changed while deploy checks were running");
-    }
-    assertDeployConfigAuthVars(verified.effectiveConfig);
-    assertDeployConfigEmailVars(verified.effectiveConfig);
-    return verified;
-  };
 
   log("→ fetching origin/main");
   git("fetch", "--quiet", "origin", "main");
-  const head = assertCheckout(null);
+  const head = verifyCheckoutClean(realRoot, null, git);
 
   run("install (frozen lockfile)", "pnpm", ["install", "--frozen-lockfile"]);
   run("typecheck", "pnpm", ["typecheck"]);
@@ -1463,29 +1423,13 @@ export async function runDeploy(opts = {}) {
     run(`web ${buildScript}`, "pnpm", ["--filter", "@flow/web", buildScript], realRoot, webBuildEnv);
   }
 
-  const afterBuild = assertConfigUnchanged(initial.configSha256);
+  const afterBuild = verifyConfigUnchanged(initial.configPath, realRoot, envName, initial.configSha256);
   const expectedAssetsHash = afterBuild.resolvedAssetsDir ? hashDirectory(afterBuild.resolvedAssetsDir) : null;
 
   const whoami = queryWranglerWhoami(apiDir, wranglerEnv, spawnFn);
-  const account = resolveCloudflareAccount({
-    config: afterBuild.effectiveConfig,
-    env: wranglerEnv,
-    whoami,
-  });
-
+  const account = resolveCloudflareAccount({ config: afterBuild.effectiveConfig, env: wranglerEnv, whoami });
   const envFlags = envName ? ["--env", envName] : [];
-  const dryRunDir = mkdtempSync(join(tmpdir(), "flow-deploy-"));
-  try {
-    run(
-      "wrangler dry run",
-      "pnpm",
-      ["exec", "wrangler", "deploy", "--dry-run", "--config", afterBuild.configPath, ...envFlags, "--outdir", dryRunDir],
-      apiDir,
-      wranglerEnv
-    );
-  } finally {
-    rmSync(dryRunDir, { recursive: true, force: true });
-  }
+  runWranglerDryRun(apiDir, afterBuild.configPath, envFlags, wranglerEnv, run);
 
   const relConfig = relative(realRoot, afterBuild.configPath);
   const gitignored = spawnFn("git", ["check-ignore", "-q", relConfig], { cwd: realRoot }).status === 0;
@@ -1501,30 +1445,17 @@ export async function runDeploy(opts = {}) {
   log(`\n${formatResolvedConfig(info)}\n\n→ waiting for approval (macOS dialog via ${OSASCRIPT_PATH})`);
   if (!(await approveFn(formatDialogSummary(info)))) throw new Error("not approved");
 
-  assertCheckout(head);
-  const preDeploy = assertConfigUnchanged(initial.configSha256);
-  if (expectedAssetsHash !== null) {
-    if (!preDeploy.resolvedAssetsDir || hashDirectory(preDeploy.resolvedAssetsDir) !== expectedAssetsHash) {
-      throw new Error("built assets changed while waiting for deploy approval");
-    }
+  verifyCheckoutClean(realRoot, head, git);
+  const preDeploy = verifyConfigUnchanged(initial.configPath, realRoot, envName, initial.configSha256);
+  if (
+    expectedAssetsHash !== null &&
+    (!preDeploy.resolvedAssetsDir || hashDirectory(preDeploy.resolvedAssetsDir) !== expectedAssetsHash)
+  ) {
+    throw new Error("built assets changed while waiting for deploy approval");
   }
-  run(
-    "wrangler deploy",
-    "pnpm",
-    ["exec", "wrangler", "deploy", "--config", afterBuild.configPath, ...envFlags],
-    apiDir,
-    wranglerEnv
-  );
 
-  const hosts = extractEffectiveRoutes(afterBuild.effectiveConfig);
-  for (const host of hosts) {
-    try {
-      const res = await fetchFn(`https://${host.replace(/\/\*$/, "")}/api/health`);
-      log(`\n✓ ${host}/api/health → ${res.status} ${await res.text()}`);
-    } catch (err) {
-      errLog(`\n! ${host}/api/health unreachable: ${err instanceof Error ? err.message : err}`);
-    }
-  }
+  run("wrangler deploy", "pnpm", ["exec", "wrangler", "deploy", "--config", afterBuild.configPath, ...envFlags], apiDir, wranglerEnv);
+  await probeDeployedHealth(afterBuild.effectiveConfig, fetchFn, log, errLog);
 }
 
 const isEntrypoint = (() => {
