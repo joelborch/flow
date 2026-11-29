@@ -10,7 +10,7 @@ import type {
 import { armAlarm, getBackupStatus, handleAlarm, runBackupNow, runJob, scheduleJob } from "./alarm.js";
 import { deleteAutomation, listAutomationRuns, upsertAutomation } from "./automation-apply.js";
 import type { JobRow } from "./rows.js";
-import type { CoreEnv } from "./env.js";
+import { isSandbox, type CoreEnv } from "./env.js";
 import {
   type BackupStatus, type CreateApiKeyInput, type CreateAttachmentInput,
   type ParsedCommentInput, type ParsedListInput, type ParsedSpaceInput, type ParsedSubtaskInput,
@@ -65,6 +65,7 @@ export {
   type CoreEnv, type CreateApiKeyInput, type CreateAttachmentInput, type SetAttachmentDriveStorageInput,
   type UpsertUserInput,
 } from "./db-helpers.js";
+export { appHostname, isEmailDryRun, isEmailIntakeReplyEnabled, isSandbox } from "./env.js";
 
 /** Full Worker/DO environment combining internal `CoreEnv` with the `WORKSPACE` binding. */
 export interface Env extends CoreEnv {
@@ -142,10 +143,10 @@ export class Workspace extends DurableObject<Env> implements WorkspaceRpc {
           bumpResyncFloor(this.sql, this.maxSeq());
         }
         seedIfEmpty(this.sql);
-        if (env.SANDBOX !== "true") seedJobs(this.sql);
+        if (!isSandbox(env)) seedJobs(this.sql);
         await armAlarm(this.host);
       });
-    } else if (env.SANDBOX !== "true" && seedJobs(this.sql) > 0) {
+    } else if (!isSandbox(env) && seedJobs(this.sql) > 0) {
       // A job kind added after this workspace last migrated (seedJobs used to
       // run only on an empty scheduled_jobs table, which left new kinds dead
       // on existing workspaces). Re-arm so the new job's run_at is honored.

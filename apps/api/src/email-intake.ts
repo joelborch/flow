@@ -14,7 +14,7 @@ import { id, ID_PREFIX } from "@flow/core/id";
 import { errorMessage, LIMITS, type Actor } from "@flow/shared";
 import { findOwnerActor } from "./auth.js";
 import { workspace } from "./do.js";
-import type { Env } from "./env.js";
+import { isEmailDryRun, isEmailIntakeAckEnabled, type Env } from "./env.js";
 import { contentDisposition, mimeEssence, sanitizeFilename } from "./routes/attachments.js";
 import {
   assertLiveEmailSender,
@@ -952,7 +952,7 @@ function senderLabel(from: EmailMessageBuilder["from"]): string {
 
 /** Send through SEND_EMAIL, retrying once without custom headers if the binding refuses them. */
 export async function sendAcknowledgement(env: Env, ack: Acknowledgement, taskId: string): Promise<void> {
-  if (env.EMAIL_DRY_RUN !== "false") {
+  if (isEmailDryRun(env)) {
     console.log(
       "[EMAIL_DRY_RUN] would send email intake acknowledgement:\n" +
         `  from:     ${senderLabel(ack.base.from)}\n` +
@@ -1207,7 +1207,7 @@ export async function handleEmail(
     result.status === "created" &&
     kind === "personal" &&
     auth.authenticated &&
-    env.EMAIL_INTAKE_ACK === "true";
+    isEmailIntakeAckEnabled(env);
   logOutcome({
     alias,
     status: result.status,

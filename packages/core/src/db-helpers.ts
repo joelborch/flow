@@ -53,7 +53,7 @@ import {
   privateSpaceError,
   roleOf,
 } from "./visibility.js";
-import type { CoreEnv } from "./env.js";
+import { isEmailIntakeReplyEnabled, type CoreEnv } from "./env.js";
 
 export type { CoreEnv };
 
@@ -591,7 +591,7 @@ export function emailIntakeForList(sql: SqlStorage, listId: string): EmailIntake
  * forging it never sees the reply; its real owner does.
  */
 export function emailReplyTarget(host: WorkspaceHost, task: Task): EmailReplyTarget | null {
-  if (host.env.EMAIL_INTAKE_REPLY !== "true") return null;
+  if (!isEmailIntakeReplyEnabled(host.env)) return null;
   const rows = host.sql
     .exec<{ message_id: string; alias: string; sender: string; comment_id: string | null }>(
       `SELECT message_id, alias, sender, comment_id FROM email_messages

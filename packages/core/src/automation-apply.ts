@@ -13,6 +13,7 @@ import {
   requireTaskRow,
   taskRow,
 } from "./db-helpers.js";
+import { appHostname, isEmailDryRun } from "./env.js";
 import { id } from "./id.js";
 import { type ListRow, type RuleRow, type SpaceRow, type TaskRowSql, toRule, toTask } from "./rows.js";
 import { getStatus } from "./statuses.js";
@@ -26,9 +27,9 @@ export function automationContext(host: WorkspaceHost, t: Turn, depth: number): 
     now: t.now,
     // Same fallback as sendNotification: APP_HOSTNAME is required config,
     // "localhost" is a neutral stand-in that can never leak traffic.
-    appHostname: env.APP_HOSTNAME ?? "localhost",
+    appHostname: appHostname(env),
     depth,
-    emailDryRun: env.EMAIL_DRY_RUN !== "false",
+    emailDryRun: isEmailDryRun(env),
     loadTaskFacts: (taskId: string) => loadTaskFacts(sql, taskId),
     statusNameById: (statusId: string) => getStatus(sql, statusId)?.name ?? null,
     applyAction: (action: Action, taskId: string, d: number, ruleId?: string) =>

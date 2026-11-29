@@ -41,6 +41,7 @@ import {
 } from "./db-helpers.js";
 import { replySubject, type EmailReplyTarget } from "./email-intake.js";
 import { handoffStateForStatusMove, handoffTurnHolder } from "./handoffs.js";
+import { isEmailIntakeReplyEnabled } from "./env.js";
 import { id } from "./id.js";
 import {
   columnHasCollapsed,
@@ -677,7 +678,7 @@ function requireEmailReply(
       "Email replies need an API key allowed to email requesters (PATCH /api/api-keys/:id), and never go over MCP."
     );
   }
-  if (host.env.EMAIL_INTAKE_REPLY !== "true") throw new Error("Email replies are turned off.");
+  if (!isEmailIntakeReplyEnabled(host.env)) throw new Error("Email replies are turned off.");
   const task = toTask(requireTaskRow(host.sql, taskId));
   const target = emailReplyTarget(host, task);
   if (target === null) {

@@ -27,6 +27,7 @@
 
 import { z } from "zod";
 import { isPlaceholderEmail } from "@flow/shared/placeholder-email";
+import { appHostname, isEmailDryRun } from "@flow/core/env";
 import type { SideEffectPayload } from "@flow/core/automation";
 import type { WebhookPayload } from "@flow/shared";
 import {
@@ -58,7 +59,7 @@ export class EmailConfigError extends Error {
  * are intentionally ignored and `EMAIL_REQUESTER_FROM_NAME` stays optional.
  */
 export function assertLiveEmailSender(env: Pick<SideEffectEnv, "EMAIL_DRY_RUN" | "EMAIL_FROM">): void {
-  if (env.EMAIL_DRY_RUN !== "false") return;
+  if (isEmailDryRun(env)) return;
   const sender = env.EMAIL_FROM?.trim() ?? "";
   if (!sender) {
     throw new EmailConfigError("EMAIL_DRY_RUN is off but EMAIL_FROM is not set");
@@ -422,15 +423,14 @@ export async function deliverEmail(
   const from = emailFrom(env);
   const html = renderEmailHtml(payload.body, {
     audience,
-    appHostname: env.APP_HOSTNAME ?? "localhost",
+    appHostname: appHostname(env),
     brandName: emailBrandName(env),
   });
 
   // Default-on dry run: log exactly what would have gone out, then ack.
   // Fail closed — only an exact "false" enables real sending, so a typo'd
   // value ("True", "1", "yes") keeps dry-run on instead of silently mailing.
-  const dryRun = env.EMAIL_DRY_RUN !== "false";
-  if (dryRun) {
+  if (isEmailDryRun(env)) {
     console.log(
       "[EMAIL_DRY_RUN] would send:\n" +
         `  from:    ${from.name} <${from.email}>\n` +
@@ -485,7 +485,7 @@ export async function deliverEmailReply(
   const html = renderEmailHtml(payload.body, {
     // External shell: clients can't sign in to Flow, so nothing links to it.
     audience: "external",
-    appHostname: env.APP_HOSTNAME ?? "flow.example.com",
+    appHostname: appHostname(env, "flow.example.com"),
     brandName: emailBrandName(env),
   });
   const headers =
@@ -497,7 +497,7 @@ export async function deliverEmailReply(
         );
 
   // Fail closed like every other send: only an exact "false" sends.
-  if (env.EMAIL_DRY_RUN !== "false") {
+  if (isEmailDryRun(env)) {
     console.log(
       "[EMAIL_DRY_RUN] would send email reply:\n" +
         `  from:     ${from.name} <${from.email}>\n` +

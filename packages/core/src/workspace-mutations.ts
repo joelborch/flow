@@ -15,6 +15,7 @@ import {
   requireSpace,
   sqlPatch,
 } from "./db-helpers.js";
+import { isSandbox } from "./env.js";
 import { id, token } from "./id.js";
 import { nextPosition } from "./position.js";
 import { getUserByEmail } from "./reads.js";
@@ -521,7 +522,7 @@ export function setApiKeyEmailRequesters(
 }
 
 export async function wipeSandbox(host: WorkspaceHost): Promise<{ ok: true }> {
-  if (host.env.SANDBOX !== "true") {
+  if (!isSandbox(host.env)) {
     throw new Error('wipeSandbox only runs on the sandbox Worker (SANDBOX="true").');
   }
   await host.ctx.storage.deleteAlarm();
@@ -530,7 +531,7 @@ export async function wipeSandbox(host: WorkspaceHost): Promise<{ ok: true }> {
 }
 
 export function seedSandbox(host: WorkspaceHost, now: number = Date.now()): { ok: true } {
-  if (host.env.SANDBOX !== "true") {
+  if (!isSandbox(host.env)) {
     throw new Error('seedSandbox only runs on the sandbox Worker (SANDBOX="true").');
   }
   const owner = host.sql

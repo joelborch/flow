@@ -20,6 +20,7 @@ import {
   taskUrl,
   writeNotificationPrefs,
 } from "./notifications.js";
+import { appHostname, isSandbox } from "./env.js";
 import { toTask } from "./rows.js";
 import { SIDE_EFFECTS_MESSAGE_BYTES, chunkSideEffects } from "./side-effect-size.js";
 import { getStatus } from "./statuses.js";
@@ -38,7 +39,7 @@ export function executeTurn<T>(
   silent = false
 ): T {
   // Before anything is written, so a refused turn changes nothing.
-  if (host.env.SANDBOX === "true") host.sandboxWrites.take();
+  if (isSandbox(host.env)) host.sandboxWrites.take();
   const t = new Turn(host.sql, actor, Date.now(), silent, (entity, entityId, taskId) =>
     spaceIdForDelta(host.sql, entity, entityId, taskId)
   );
@@ -267,7 +268,7 @@ function sendNotification(
     taskTitle: facts.task.title,
     // APP_HOSTNAME is required deployment config; "localhost" keeps links
     // well-formed (never a real domain) if a deployment forgets to set it.
-    taskUrl: taskUrl(env.APP_HOSTNAME ?? "localhost", facts.task.id),
+    taskUrl: taskUrl(appHostname(env), facts.task.id),
     actorName: actor?.name ?? "Someone",
     ...(extra.statusName !== undefined ? { statusName: extra.statusName } : {}),
     ...(extra.commentBody !== undefined ? { commentBody: extra.commentBody } : {}),
