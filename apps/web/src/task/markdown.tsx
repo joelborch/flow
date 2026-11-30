@@ -91,6 +91,62 @@ function unescapeMd(text: string): string {
   return text.replace(/\\([\\`*_{}\[\]()#+\-.!~<>|])/g, "$1");
 }
 
+function renderAnchor(key: string, href: string | undefined, content: string | (string | VNode)[]): VNode {
+  return href
+    ? <a key={key} href={href} target="_blank" rel="noopener noreferrer nofollow" class={S.a}>{content}</a>
+    : <span key={key}>{content}</span>;
+}
+
+function renderInlineLink(m: RegExpExecArray, key: string): { node: VNode; end: number } {
+  const fullEnd = m.index + m[0].length;
+  if (m[11] !== undefined) {
+    return { node: renderAnchor(key, safeUrl(m[11]), inline(m[10] ?? "", key, true)), end: fullEnd };
+  }
+  if (m[12] !== undefined) {
+    // An autolinked address reads as the address, not as "mailto:…".
+    return { node: renderAnchor(key, safeUrl(m[12]), m[12].replace(/^mailto:/i, "")), end: fullEnd };
+  }
+  // Trailing sentence punctuation belongs to the prose, not to the address,
+  // so it is handed back to the scan rather than swallowed by the anchor.
+  const raw = m[13] ?? "";
+  const tail = URL_TAIL.exec(raw)?.[0] ?? "";
+  const url = tail === "" ? raw : raw.slice(0, raw.length - tail.length);
+  return { node: renderAnchor(key, safeUrl(url), url), end: fullEnd - tail.length };
+}
+
+function renderInlineMatch(m: RegExpExecArray, key: string, noLinks: boolean): { node: string | VNode; end: number } {
+  const fullEnd = m.index + m[0].length;
+
+  // Inside a link label, nested anchors are both invalid HTML and actively
+  // harmful: ClickUp exports `[escaped-url](url)`, and linkifying the
+  // escaped label would put the backslashes into the clickable href.
+  if (m[11] !== undefined || m[12] !== undefined || m[13] !== undefined) {
+    return noLinks ? { node: unescapeMd(m[0]), end: fullEnd } : renderInlineLink(m, key);
+  }
+  if (m[1] !== undefined) {
+    return { node: <code key={key} class={S.inlineCode}>{(m[2] ?? "").replace(/^ | $/g, "")}</code>, end: fullEnd };
+  }
+  const strong = m[3] ?? m[4];
+  if (strong !== undefined) {
+    return { node: <strong key={key} class="font-semibold text-text">{inline(strong, key)}</strong>, end: fullEnd };
+  }
+  const em = m[5] ?? m[6];
+  if (em !== undefined) {
+    return { node: <em key={key} class="italic">{inline(em, key)}</em>, end: fullEnd };
+  }
+  if (m[7] !== undefined) {
+    return { node: <s key={key} class="text-faint">{inline(m[7], key)}</s>, end: fullEnd };
+  }
+  const alt = m[8] ?? "";
+  const imgSrc = safeUrl(m[9]);
+  return {
+    node: imgSrc
+      ? <img key={key} src={imgSrc} alt={alt} loading="lazy" class={S.img} />
+      : <span key={key} class="text-faint">{alt}</span>,
+    end: fullEnd,
+  };
+}
+
 export function inline(src: string, key: string, noLinks = false): (string | VNode)[] {
   // A fresh regex per call: recursion into inline() would otherwise reset
   // lastIndex on a shared global regex and truncate the outer scan.
@@ -106,65 +162,9 @@ export function inline(src: string, key: string, noLinks = false): (string | VNo
       continue;
     }
     if (m.index > last) out.push(unescapeMd(src.slice(last, m.index)));
-    const k = `${key}.${n++}`;
-
-    // Inside a link label, nested anchors are both invalid HTML and actively
-    // harmful: ClickUp exports `[escaped-url](url)`, and linkifying the
-    // escaped label would put the backslashes into the clickable href.
-    if (noLinks && (m[11] !== undefined || m[12] !== undefined || m[13] !== undefined)) {
-      out.push(unescapeMd(m[0]));
-      last = m.index + m[0].length;
-      continue;
-    }
-
-    if (m[1] !== undefined) {
-      out.push(<code key={k} class={S.inlineCode}>{(m[2] ?? "").replace(/^ | $/g, "")}</code>);
-    } else if (m[3] !== undefined || m[4] !== undefined) {
-      out.push(<strong key={k} class="font-semibold text-text">{inline(m[3] ?? m[4] ?? "", k)}</strong>);
-    } else if (m[5] !== undefined || m[6] !== undefined) {
-      out.push(<em key={k} class="italic">{inline(m[5] ?? m[6] ?? "", k)}</em>);
-    } else if (m[7] !== undefined) {
-      out.push(<s key={k} class="text-faint">{inline(m[7], k)}</s>);
-    } else if (m[9] !== undefined) {
-      const src2 = safeUrl(m[9]);
-      out.push(
-        src2
-          ? <img key={k} src={src2} alt={m[8] ?? ""} loading="lazy" class={S.img} />
-          : <span key={k} class="text-faint">{m[8] ?? ""}</span>
-      );
-    } else if (m[11] !== undefined) {
-      const href = safeUrl(m[11]);
-      const label = inline(m[10] ?? "", k, true);
-      out.push(
-        href
-          ? <a key={k} href={href} target="_blank" rel="noopener noreferrer nofollow" class={S.a}>{label}</a>
-          : <span key={k}>{label}</span>
-      );
-    } else if (m[12] !== undefined) {
-      const href = safeUrl(m[12]);
-      // An autolinked address reads as the address, not as "mailto:…".
-      const shown = m[12].replace(/^mailto:/i, "");
-      out.push(
-        href
-          ? <a key={k} href={href} target="_blank" rel="noopener noreferrer nofollow" class={S.a}>{shown}</a>
-          : <span key={k}>{shown}</span>
-      );
-    } else if (m[13] !== undefined) {
-      // Trailing sentence punctuation belongs to the prose, not to the address,
-      // so it is handed back to the scan rather than swallowed by the anchor.
-      const raw = m[13];
-      const tail = URL_TAIL.exec(raw)?.[0] ?? "";
-      const url = tail === "" ? raw : raw.slice(0, raw.length - tail.length);
-      const href = safeUrl(url);
-      out.push(
-        href
-          ? <a key={k} href={href} target="_blank" rel="noopener noreferrer nofollow" class={S.a}>{url}</a>
-          : <span key={k}>{url}</span>
-      );
-      last = m.index + m[0].length - tail.length;
-      continue;
-    }
-    last = m.index + m[0].length;
+    const { node, end } = renderInlineMatch(m, `${key}.${n++}`, noLinks);
+    out.push(node);
+    last = end;
   }
   if (last < src.length) out.push(unescapeMd(src.slice(last)));
   return out;
@@ -210,234 +210,274 @@ function indentOf(ws: string): number {
 
 type Item = { marker: "bullet" | "ordered"; checked: boolean | null; lines: string[] };
 
+type BlockStep = { node: VNode; next: number };
+
+function consumeFence(lines: string[], start: number, fence: RegExpExecArray, key: string): BlockStep {
+  const close = fence[1] ?? "```";
+  const body: string[] = [];
+  let i = start + 1;
+  while (i < lines.length) {
+    const l = lines[i] ?? "";
+    if (l.trimEnd().startsWith(close) && l.trim().replace(/[`~]/g, "") === "") {
+      i++;
+      break;
+    }
+    body.push(l);
+    i++;
+  }
+  const lang = fence[2] ?? "";
+  return {
+    node: (
+      <pre key={key} class={S.code}>
+        {lang && <span class="mb-1.5 block select-none text-[11px] font-semibold uppercase tracking-[0.07em] text-faint">{lang}</span>}
+        <code>{body.join("\n")}</code>
+      </pre>
+    ),
+    next: i,
+  };
+}
+
+function renderHeading(heading: RegExpExecArray, key: string): VNode {
+  const depth = (heading[1] ?? "#").length;
+  const kids = inline(heading[2] ?? "", key);
+  if (depth === 1) return <h1 key={key} class={S.h1}>{kids}</h1>;
+  if (depth === 2) return <h2 key={key} class={S.h2}>{kids}</h2>;
+  if (depth === 3) return <h3 key={key} class={S.h3}>{kids}</h3>;
+  return <h4 key={key} class={S.h4}>{kids}</h4>;
+}
+
+function consumeBlockquote(lines: string[], start: number, key: string): BlockStep {
+  const inner: string[] = [];
+  let i = start;
+  while (i < lines.length) {
+    const l = lines[i] ?? "";
+    const q = RE_QUOTE.exec(l);
+    if (q) {
+      inner.push(q[1] ?? "");
+      i++;
+      continue;
+    }
+    if (l.trim() === "") break;
+    inner.push(l); // lazy continuation
+    i++;
+  }
+  return { node: <blockquote key={key} class={S.quote}>{blocks(inner, key)}</blockquote>, next: i };
+}
+
+function consumeTable(lines: string[], start: number, key: string): BlockStep {
+  const head = tableCells(lines[start] ?? "");
+  const width = head.length;
+  let i = start + 2;
+  const body: string[][] = [];
+  while (i < lines.length && RE_TABLE_ROW.test(lines[i] ?? "")) {
+    const cells = tableCells(lines[i] ?? "");
+    while (cells.length < width) cells.push("");
+    body.push(cells.slice(0, width));
+    i++;
+  }
+  return {
+    node: (
+      <div key={key} class={S.tableWrap}>
+        <table class={S.table}>
+          <thead>
+            <tr>
+              {head.map((cell, c) => (
+                <th key={`${key}.h${c}`} class={S.th}>
+                  {inline(cell, `${key}.h${c}`)}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {body.map((row, r) => (
+              <tr key={`${key}.r${r}`}>
+                {row.map((cell, c) => (
+                  <td key={`${key}.r${r}c${c}`} class={S.td}>
+                    {inline(cell, `${key}.r${r}c${c}`)}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    ),
+    next: i,
+  };
+}
+
+type ListMarkerMatch = { kind: Item["marker"]; indent: number; rawContent: string };
+
+function matchListMarker(line: string): ListMarkerMatch | null {
+  const bullet = RE_BULLET.exec(line);
+  if (bullet) {
+    return { kind: "bullet", indent: indentOf(bullet[1] ?? ""), rawContent: bullet[3] ?? "" };
+  }
+  const ordered = RE_ORDERED.exec(line);
+  if (ordered) {
+    return { kind: "ordered", indent: indentOf(ordered[1] ?? ""), rawContent: ordered[3] ?? "" };
+  }
+  return null;
+}
+
+function parseListItem(match: ListMarkerMatch): Item {
+  const task = RE_TASK.exec(match.rawContent);
+  if (!task) return { marker: match.kind, checked: null, lines: [match.rawContent] };
+  return {
+    marker: match.kind,
+    checked: (task[1] ?? " ").toLowerCase() === "x",
+    lines: [task[2] ?? ""],
+  };
+}
+
+function parseListItems(
+  lines: string[],
+  start: number,
+  baseIndent: number,
+  kind: Item["marker"]
+): { items: Item[]; next: number } {
+  const items: Item[] = [];
+  let i = start;
+  while (i < lines.length) {
+    const l = lines[i] ?? "";
+    if (l.trim() === "") {
+      // A blank line ends the list unless the next line continues it.
+      const cont = matchListMarker(lines[i + 1] ?? "");
+      if (!cont || cont.indent < baseIndent) break;
+      i++;
+      continue;
+    }
+    const match = matchListMarker(l);
+    const ind = match ? match.indent : indentOf(/^[ \t]*/.exec(l)?.[0] ?? "");
+    if (match && ind <= baseIndent + 1) {
+      if (match.kind !== kind) break;
+      items.push(parseListItem(match));
+      i++;
+      continue;
+    }
+    if (items.length > 0 && ind > baseIndent) {
+      // Continuation / nested content belonging to the current item.
+      items[items.length - 1]?.lines.push(l.slice(Math.min(l.length, baseIndent + 2)));
+      i++;
+      continue;
+    }
+    break;
+  }
+  return { items, next: i };
+}
+
+function renderTaskList(items: Item[], key: string): VNode {
+  return (
+    <ul key={key} class={S.tasks}>
+      {items.map((it, idx) => (
+        <li key={`${key}.t${idx}`} class="flex items-start gap-2.5 text-[15px] leading-[1.6] text-text">
+          <span
+            aria-hidden="true"
+            class={
+              it.checked
+                ? "mt-[3px] flex h-[15px] w-[15px] shrink-0 items-center justify-center rounded bg-accent text-white"
+                : "mt-[3px] h-[15px] w-[15px] shrink-0 rounded border border-line-strong"
+            }
+          >
+            {it.checked && (
+              <svg viewBox="0 0 16 16" class="h-2.5 w-2.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3.5 8.5 6.2 11.2 12.5 5" />
+              </svg>
+            )}
+          </span>
+          <span class={it.checked ? "text-faint line-through decoration-line-strong" : undefined}>
+            {itemChildren(it, `${key}.t${idx}`)}
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function consumeList(
+  lines: string[],
+  start: number,
+  first: RegExpExecArray,
+  kind: Item["marker"],
+  key: string
+): BlockStep {
+  const { items, next } = parseListItems(lines, start, indentOf(first[1] ?? ""), kind);
+  if (items.length > 0 && items.every((it) => it.checked !== null)) {
+    return { node: renderTaskList(items, key), next };
+  }
+  const listItems = items.map((it, idx) => (
+    <li key={`${key}.i${idx}`} class={S.li}>{itemChildren(it, `${key}.i${idx}`)}</li>
+  ));
+  if (kind === "ordered") {
+    const startAttr = Number(first[2] ?? "1");
+    return {
+      node: <ol key={key} class={S.ol} start={startAttr === 1 ? undefined : startAttr}>{listItems}</ol>,
+      next,
+    };
+  }
+  return { node: <ul key={key} class={S.ul}>{listItems}</ul>, next };
+}
+
+function startsNewBlock(lines: string[], index: number): boolean {
+  const line = lines[index] ?? "";
+  return (
+    RE_HEADING.test(line) ||
+    RE_FENCE.test(line) ||
+    RE_HR.test(line) ||
+    RE_QUOTE.test(line) ||
+    RE_BULLET.test(line) ||
+    RE_ORDERED.test(line) ||
+    (RE_TABLE_ROW.test(line) && RE_TABLE_RULE.test(lines[index + 1] ?? ""))
+  );
+}
+
+function consumeParagraph(lines: string[], start: number, key: string): BlockStep {
+  const para: string[] = [];
+  let i = start;
+  while (i < lines.length) {
+    const l = lines[i] ?? "";
+    if (l.trim() === "") break;
+    if (para.length > 0 && startsNewBlock(lines, i)) break;
+    para.push(l);
+    i++;
+  }
+  return { node: <p key={key} class={S.p}>{inlineWithBreaks(para.join("\n"), key)}</p>, next: i };
+}
+
+function consumeBlock(lines: string[], i: number, key: string): BlockStep {
+  const line = lines[i] ?? "";
+  const fence = RE_FENCE.exec(line);
+  if (fence) return consumeFence(lines, i, fence, key);
+  if (RE_HR.test(line)) return { node: <hr key={key} class={S.hr} />, next: i + 1 };
+
+  const heading = RE_HEADING.exec(line);
+  if (heading) return { node: renderHeading(heading, key), next: i + 1 };
+  if (RE_QUOTE.test(line)) return consumeBlockquote(lines, i, key);
+  // Tables. Imported ClickUp descriptions carry them, and without this branch
+  // the whole grid lands in a paragraph as a wall of pipe characters.
+  if (RE_TABLE_ROW.test(line) && RE_TABLE_RULE.test(lines[i + 1] ?? "")) {
+    return consumeTable(lines, i, key);
+  }
+  const bullet = RE_BULLET.exec(line);
+  if (bullet) return consumeList(lines, i, bullet, "bullet", key);
+  const ordered = RE_ORDERED.exec(line);
+  if (ordered) return consumeList(lines, i, ordered, "ordered", key);
+  return consumeParagraph(lines, i, key);
+}
+
 function blocks(lines: string[], key: string): VNode[] {
   const out: VNode[] = [];
   let i = 0;
   let n = 0;
-  const nextKey = () => `${key}.${n++}`;
 
   while (i < lines.length) {
-    const line = lines[i] ?? "";
-
-    if (line.trim() === "") {
+    if ((lines[i] ?? "").trim() === "") {
       i++;
       continue;
     }
-
-    // Fenced code.
-    const fence = RE_FENCE.exec(line);
-    if (fence) {
-      const close = fence[1] ?? "```";
-      const body: string[] = [];
-      i++;
-      while (i < lines.length) {
-        const l = lines[i] ?? "";
-        if (l.trimEnd().startsWith(close) && l.trim().replace(/[`~]/g, "") === "") { i++; break; }
-        body.push(l);
-        i++;
-      }
-      const lang = fence[2] ?? "";
-      out.push(
-        <pre key={nextKey()} class={S.code}>
-          {lang && <span class="mb-1.5 block select-none text-[11px] font-semibold uppercase tracking-[0.07em] text-faint">{lang}</span>}
-          <code>{body.join("\n")}</code>
-        </pre>
-      );
-      continue;
-    }
-
-    if (RE_HR.test(line)) {
-      out.push(<hr key={nextKey()} class={S.hr} />);
-      i++;
-      continue;
-    }
-
-    const heading = RE_HEADING.exec(line);
-    if (heading) {
-      const depth = (heading[1] ?? "#").length;
-      const text = heading[2] ?? "";
-      const k = nextKey();
-      const kids = inline(text, k);
-      out.push(
-        depth === 1 ? <h1 key={k} class={S.h1}>{kids}</h1>
-        : depth === 2 ? <h2 key={k} class={S.h2}>{kids}</h2>
-        : depth === 3 ? <h3 key={k} class={S.h3}>{kids}</h3>
-        : <h4 key={k} class={S.h4}>{kids}</h4>
-      );
-      i++;
-      continue;
-    }
-
-    // Blockquote: consume the contiguous run, strip markers, recurse.
-    if (RE_QUOTE.test(line)) {
-      const inner: string[] = [];
-      while (i < lines.length) {
-        const q = RE_QUOTE.exec(lines[i] ?? "");
-        if (q) { inner.push(q[1] ?? ""); i++; continue; }
-        if ((lines[i] ?? "").trim() === "") break;
-        inner.push(lines[i] ?? ""); // lazy continuation
-        i++;
-      }
-      const k = nextKey();
-      out.push(<blockquote key={k} class={S.quote}>{blocks(inner, k)}</blockquote>);
-      continue;
-    }
-
-    // Tables. Imported ClickUp descriptions carry them, and without this branch
-    // the whole grid lands in a paragraph as a wall of pipe characters.
-    if (RE_TABLE_ROW.test(line) && RE_TABLE_RULE.test(lines[i + 1] ?? "")) {
-      const head = tableCells(line);
-      const width = head.length;
-      i += 2;
-      const body: string[][] = [];
-      while (i < lines.length && RE_TABLE_ROW.test(lines[i] ?? "")) {
-        const cells = tableCells(lines[i] ?? "");
-        while (cells.length < width) cells.push("");
-        body.push(cells.slice(0, width));
-        i++;
-      }
-      const k = nextKey();
-      out.push(
-        <div key={k} class={S.tableWrap}>
-          <table class={S.table}>
-            <thead>
-              <tr>
-                {head.map((cell, c) => (
-                  <th key={`${k}.h${c}`} class={S.th}>
-                    {inline(cell, `${k}.h${c}`)}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {body.map((row, r) => (
-                <tr key={`${k}.r${r}`}>
-                  {row.map((cell, c) => (
-                    <td key={`${k}.r${r}c${c}`} class={S.td}>
-                      {inline(cell, `${k}.r${r}c${c}`)}
-                    </td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      );
-      continue;
-    }
-
-    // Lists.
-    const bullet = RE_BULLET.exec(line);
-    const ordered = bullet ? null : RE_ORDERED.exec(line);
-    if (bullet || ordered) {
-      const first = bullet ?? ordered!;
-      const baseIndent = indentOf(first[1] ?? "");
-      const kind: Item["marker"] = bullet ? "bullet" : "ordered";
-      const items: Item[] = [];
-
-      while (i < lines.length) {
-        const l = lines[i] ?? "";
-        if (l.trim() === "") {
-          // A blank line ends the list unless the next line continues it.
-          const peek = lines[i + 1] ?? "";
-          const cont = RE_BULLET.exec(peek) ?? RE_ORDERED.exec(peek);
-          if (!cont || indentOf(cont[1] ?? "") < baseIndent) break;
-          i++;
-          continue;
-        }
-        const b = RE_BULLET.exec(l);
-        const o = b ? null : RE_ORDERED.exec(l);
-        const match = b ?? o;
-        const ind = match ? indentOf(match[1] ?? "") : indentOf(/^[ \t]*/.exec(l)?.[0] ?? "");
-
-        if (match && ind <= baseIndent + 1) {
-          const isSameKind = (b ? "bullet" : "ordered") === kind;
-          if (!isSameKind) break;
-          let content = match[3] ?? "";
-          let checked: boolean | null = null;
-          const task = RE_TASK.exec(content);
-          if (task) {
-            checked = (task[1] ?? " ").toLowerCase() === "x";
-            content = task[2] ?? "";
-          }
-          items.push({ marker: kind, checked, lines: [content] });
-          i++;
-          continue;
-        }
-        if (items.length > 0 && ind > baseIndent) {
-          // Continuation / nested content belonging to the current item.
-          const current = items[items.length - 1];
-          if (current) current.lines.push(l.slice(Math.min(l.length, baseIndent + 2)));
-          i++;
-          continue;
-        }
-        break;
-      }
-
-      const k = nextKey();
-      const isTaskList = items.length > 0 && items.every((it) => it.checked !== null);
-
-      if (isTaskList) {
-        out.push(
-          <ul key={k} class={S.tasks}>
-            {items.map((it, idx) => (
-              <li key={`${k}.t${idx}`} class="flex items-start gap-2.5 text-[15px] leading-[1.6] text-text">
-                <span
-                  aria-hidden="true"
-                  class={
-                    it.checked
-                      ? "mt-[3px] flex h-[15px] w-[15px] shrink-0 items-center justify-center rounded bg-accent text-white"
-                      : "mt-[3px] h-[15px] w-[15px] shrink-0 rounded border border-line-strong"
-                  }
-                >
-                  {it.checked && (
-                    <svg viewBox="0 0 16 16" class="h-2.5 w-2.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
-                      <path d="M3.5 8.5 6.2 11.2 12.5 5" />
-                    </svg>
-                  )}
-                </span>
-                <span class={it.checked ? "text-faint line-through decoration-line-strong" : undefined}>
-                  {itemChildren(it, `${k}.t${idx}`)}
-                </span>
-              </li>
-            ))}
-          </ul>
-        );
-      } else if (kind === "ordered") {
-        const startAttr = Number(first[2] ?? "1");
-        out.push(
-          <ol key={k} class={S.ol} start={startAttr === 1 ? undefined : startAttr}>
-            {items.map((it, idx) => <li key={`${k}.i${idx}`} class={S.li}>{itemChildren(it, `${k}.i${idx}`)}</li>)}
-          </ol>
-        );
-      } else {
-        out.push(
-          <ul key={k} class={S.ul}>
-            {items.map((it, idx) => <li key={`${k}.i${idx}`} class={S.li}>{itemChildren(it, `${k}.i${idx}`)}</li>)}
-          </ul>
-        );
-      }
-      continue;
-    }
-
-    // Paragraph: everything up to a blank line or the start of another block.
-    const para: string[] = [];
-    while (i < lines.length) {
-      const l = lines[i] ?? "";
-      if (l.trim() === "") break;
-      const startsTable = RE_TABLE_ROW.test(l) && RE_TABLE_RULE.test(lines[i + 1] ?? "");
-      if (
-        para.length > 0 &&
-        (RE_HEADING.test(l) || RE_FENCE.test(l) || RE_HR.test(l) || RE_QUOTE.test(l) ||
-          RE_BULLET.test(l) || RE_ORDERED.test(l) || startsTable)
-      ) {
-        break;
-      }
-      para.push(l);
-      i++;
-    }
-    const k = nextKey();
-    out.push(<p key={k} class={S.p}>{inlineWithBreaks(para.join("\n"), k)}</p>);
+    const step = consumeBlock(lines, i, `${key}.${n++}`);
+    out.push(step.node);
+    i = step.next;
   }
 
   return out;

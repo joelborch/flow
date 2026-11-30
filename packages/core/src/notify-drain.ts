@@ -20,6 +20,7 @@ import {
   taskUrl,
   writeNotificationPrefs,
 } from "./notifications.js";
+import { appHostname, isSandbox } from "./env.js";
 import { toTask } from "./rows.js";
 import { SIDE_EFFECTS_MESSAGE_BYTES, chunkSideEffects } from "./side-effect-size.js";
 import { getStatus } from "./statuses.js";
@@ -38,7 +39,7 @@ export function executeTurn<T>(
   silent = false
 ): T {
   // Before anything is written, so a refused turn changes nothing.
-  if (host.env.SANDBOX === "true") host.sandboxWrites.take();
+  if (isSandbox(host.env)) host.sandboxWrites.take();
   const t = new Turn(host.sql, actor, Date.now(), silent, (entity, entityId, taskId) =>
     spaceIdForDelta(host.sql, entity, entityId, taskId)
   );
@@ -112,76 +113,82 @@ function drainNotifications(host: WorkspaceHost, t: Turn): void {
   }
 }
 
-function notifyForDelta(host: WorkspaceHost, t: Turn, delta: AutomationDelta): void {
-  const actorId = delta.actorUserId;
+function notifyTaskCreate(host: WorkspaceHost, t: Turn, delta: AutomationDelta): void {
   const data = delta.data ?? {};
+  // Only handoffs: an ordinary task created with an assignee has never emailed
+  // anyone (assignment notifications ride the update path).
+  if (data["handoff"] == null) return;
+  const facts = loadTaskFacts(host.sql, delta.id);
+  if (facts === null) return;
+  const newAssigneeId = (data["assigneeId"] as string | null) ?? null;
+  for (const rid of recipientsFor("assigned", { assigneeId: null, creatorId: facts.task.createdBy, newAssigneeId }, delta.actorUserId)) {
+    sendNotification(host, t, "assigned", facts, rid, delta.actorUserId, {});
+  }
+}
 
-  // A new handoff tells its recipient. Only handoffs: an ordinary task
-  // created with an assignee has never emailed anyone (assignment
-  // notifications ride the update path below), and changing that for every
-  // create is a separate decision from filing a request for a teammate.
-  if (delta.entity === "task" && delta.op === "create") {
-    if (data["handoff"] == null) return;
-    const facts = loadTaskFacts(host.sql, delta.id);
-    if (facts === null) return;
+function notifyTaskUpdate(host: WorkspaceHost, t: Turn, delta: AutomationDelta): void {
+  const data = delta.data ?? {};
+  const facts = loadTaskFacts(host.sql, delta.id);
+  if (facts === null) return;
+  const actorId = delta.actorUserId;
+
+  if ("assigneeId" in data) {
     const newAssigneeId = (data["assigneeId"] as string | null) ?? null;
     for (const rid of recipientsFor("assigned", { assigneeId: null, creatorId: facts.task.createdBy, newAssigneeId }, actorId)) {
       sendNotification(host, t, "assigned", facts, rid, actorId, {});
     }
-    return;
   }
-
-  if (delta.entity === "task" && delta.op === "update") {
-    const facts = loadTaskFacts(host.sql, delta.id);
-    if (facts === null) return;
-
-    if ("assigneeId" in data) {
-      const newAssigneeId = (data["assigneeId"] as string | null) ?? null;
-      for (const rid of recipientsFor("assigned", { assigneeId: null, creatorId: facts.task.createdBy, newAssigneeId }, actorId)) {
-        sendNotification(host, t, "assigned", facts, rid, actorId, {});
+  // The ball landing on someone tells them, unless the same change also
+  // assigned them (one email, not two) or the task is closed.
+  if ("waitingOn" in data && facts.task.closedAt === null) {
+    const newWaitingOn = (data["waitingOn"] as string | null) ?? null;
+    const alreadyTold = "assigneeId" in data && data["assigneeId"] === newWaitingOn;
+    if (!alreadyTold) {
+      const commentBody = turnCommentBody(t, delta.id, actorId);
+      for (const rid of recipientsFor("turn", { assigneeId: null, creatorId: facts.task.createdBy, newWaitingOn }, actorId)) {
+        sendNotification(host, t, "turn", facts, rid, actorId, commentBody === null ? {} : { commentBody });
       }
     }
-    // The ball landing on someone tells them, unless the same change also
-    // assigned them (one email, not two) or the task is closed.
-    if ("waitingOn" in data && facts.task.closedAt === null) {
-      const newWaitingOn = (data["waitingOn"] as string | null) ?? null;
-      const alreadyTold = "assigneeId" in data && data["assigneeId"] === newWaitingOn;
-      if (!alreadyTold) {
-        const commentBody = turnCommentBody(t, delta.id, actorId);
-        for (const rid of recipientsFor("turn", { assigneeId: null, creatorId: facts.task.createdBy, newWaitingOn }, actorId)) {
-          sendNotification(host, t, "turn", facts, rid, actorId, commentBody === null ? {} : { commentBody });
-        }
-      }
-    }
-    if ("statusId" in data) {
-      const statusName = getStatus(host.sql, String(data["statusId"]))?.name ?? facts.statusName;
-      // Status ids are per-list: a cross-list move from "Done" to "Done" swaps
-      // the id but is not a status change anyone should be emailed about.
-      const prevStatusId = delta.prev?.["statusId"];
-      const prevName =
-        typeof prevStatusId === "string" ? getStatus(host.sql, prevStatusId)?.name : undefined;
-      if (prevName?.toLowerCase() !== statusName.toLowerCase()) {
-        for (const rid of recipientsFor("status", { assigneeId: facts.task.assigneeId, creatorId: facts.task.createdBy }, actorId)) {
-          sendNotification(host, t, "status", facts, rid, actorId, { statusName });
-        }
-      }
-    }
-    return;
   }
-
-  if (delta.entity === "comment" && delta.op === "create") {
-    const taskId = (delta.taskId ?? (data["taskId"] as string | undefined)) ?? undefined;
-    if (taskId === undefined) return;
-    const facts = loadTaskFacts(host.sql, taskId);
-    if (facts === null) return;
-    const commentBody = String(data["body"] ?? "");
-    // Whoever this same change passed the turn to reads the comment in their
-    // "Your turn" email, so they aren't sent it twice.
-    const toldByTurn = turnEmailRecipient(host.sql, t, taskId, actorId, facts);
-    for (const rid of recipientsFor("comment", { assigneeId: facts.task.assigneeId, creatorId: facts.task.createdBy }, actorId)) {
-      if (rid === toldByTurn) continue;
-      sendNotification(host, t, "comment", facts, rid, actorId, { commentBody });
+  if ("statusId" in data) {
+    const statusName = getStatus(host.sql, String(data["statusId"]))?.name ?? facts.statusName;
+    // Status ids are per-list: a cross-list move from "Done" to "Done" swaps
+    // the id but is not a status change anyone should be emailed about.
+    const prevStatusId = delta.prev?.["statusId"];
+    const prevName =
+      typeof prevStatusId === "string" ? getStatus(host.sql, prevStatusId)?.name : undefined;
+    if (prevName?.toLowerCase() !== statusName.toLowerCase()) {
+      for (const rid of recipientsFor("status", { assigneeId: facts.task.assigneeId, creatorId: facts.task.createdBy }, actorId)) {
+        sendNotification(host, t, "status", facts, rid, actorId, { statusName });
+      }
     }
+  }
+}
+
+function notifyCommentCreate(host: WorkspaceHost, t: Turn, delta: AutomationDelta): void {
+  const data = delta.data ?? {};
+  const taskId = delta.taskId ?? (data["taskId"] as string | undefined);
+  if (taskId === undefined) return;
+  const facts = loadTaskFacts(host.sql, taskId);
+  if (facts === null) return;
+  const actorId = delta.actorUserId;
+  const commentBody = String(data["body"] ?? "");
+  // Whoever this same change passed the turn to reads the comment in their
+  // "Your turn" email, so they aren't sent it twice.
+  const toldByTurn = turnEmailRecipient(host.sql, t, taskId, actorId, facts);
+  for (const rid of recipientsFor("comment", { assigneeId: facts.task.assigneeId, creatorId: facts.task.createdBy }, actorId)) {
+    if (rid === toldByTurn) continue;
+    sendNotification(host, t, "comment", facts, rid, actorId, { commentBody });
+  }
+}
+
+function notifyForDelta(host: WorkspaceHost, t: Turn, delta: AutomationDelta): void {
+  if (delta.entity === "task" && delta.op === "create") {
+    notifyTaskCreate(host, t, delta);
+  } else if (delta.entity === "task" && delta.op === "update") {
+    notifyTaskUpdate(host, t, delta);
+  } else if (delta.entity === "comment" && delta.op === "create") {
+    notifyCommentCreate(host, t, delta);
   }
 }
 
@@ -267,7 +274,7 @@ function sendNotification(
     taskTitle: facts.task.title,
     // APP_HOSTNAME is required deployment config; "localhost" keeps links
     // well-formed (never a real domain) if a deployment forgets to set it.
-    taskUrl: taskUrl(env.APP_HOSTNAME ?? "localhost", facts.task.id),
+    taskUrl: taskUrl(appHostname(env), facts.task.id),
     actorName: actor?.name ?? "Someone",
     ...(extra.statusName !== undefined ? { statusName: extra.statusName } : {}),
     ...(extra.commentBody !== undefined ? { commentBody: extra.commentBody } : {}),

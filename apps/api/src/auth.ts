@@ -3,7 +3,13 @@ import type { Context, MiddlewareHandler } from "hono";
 import type { Actor, User } from "@flow/shared";
 import { ACCESS_JWT_HEADER, AccessJwtError, verifyAccessJwt } from "./access-jwt.js";
 import { findApiKeyByName, findUserByEmail, resolveMemberEmail, workspace } from "./do.js";
-import type { AppEnv, AuthContext, Env } from "./env.js";
+import {
+  isDevNoAuth,
+  isMcpAccessOAuthEnabled,
+  type AppEnv,
+  type AuthContext,
+  type Env,
+} from "./env.js";
 import { forbidden, unauthorized } from "./errors.js";
 import { hashToken, looksLikeApiToken, parseBearer } from "./tokens.js";
 
@@ -40,7 +46,7 @@ export function isPublicPath(pathname: string): boolean {
 export function signInMode(
   env: Pick<Env, "ACCESS_TEAM_DOMAIN" | "ACCESS_AUD" | "DEV_NO_AUTH">
 ): "access" | "dev" | "unconfigured" {
-  if (env.DEV_NO_AUTH === "true") return "dev";
+  if (isDevNoAuth(env)) return "dev";
   const aud = (env.ACCESS_AUD ?? "").trim();
   const team = (env.ACCESS_TEAM_DOMAIN ?? "").trim().toLowerCase();
   const teamSet = team.endsWith(".cloudflareaccess.com") && team !== "your-team.cloudflareaccess.com";
@@ -171,7 +177,7 @@ export async function resolveAuth(c: Context<AppEnv>): Promise<AuthContext> {
   // MCP audience, never the browser app's audience or a cookie fallback.
   if (
     c.req.path === "/mcp/oauth" &&
-    c.env.MCP_ACCESS_OAUTH_ENABLED === "true" &&
+    isMcpAccessOAuthEnabled(c.env) &&
     (bearer === null || (bearer.startsWith("oauth:") && bearer.length > "oauth:".length))
   ) {
     const jwt = c.req.header(ACCESS_JWT_HEADER);
@@ -215,7 +221,7 @@ export async function resolveAuth(c: Context<AppEnv>): Promise<AuthContext> {
     return authenticateAccess(c, cookieJwt);
   }
 
-  if (c.env.DEV_NO_AUTH === "true") return authenticateDev(c);
+  if (isDevNoAuth(c.env)) return authenticateDev(c);
 
   throw unauthorized(
     `unauthenticated: send Authorization: Bearer flow_<token>, or reach this API through Cloudflare Access (${ACCESS_JWT_HEADER})`

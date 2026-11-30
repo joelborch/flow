@@ -2,14 +2,16 @@
 // chips. One accent (#5b5bd6) is used across the whole app; everything else is
 // restrained neutrals.
 import type { ComponentChildren, RefObject, VNode } from "preact";
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { Priority, User } from "@flow/shared";
-import { avatarHue, initials, PRIORITY_COLOR, PRIORITY_LABEL } from "../lib/fmt.js";
+import {
+  avatarHue, initials, PRIORITY_COLOR, PRIORITY_LABEL, PRIORITY_ORDER,
+} from "../lib/fmt.js";
 import { cn } from "./format.js";
 
 // Priority colour/label and the avatar hue come from lib/fmt so a chip in the
 // panel and the same chip on a board card are identical.
-export { PRIORITY_COLOR, PRIORITY_LABEL };
+export { PRIORITY_COLOR, PRIORITY_LABEL, PRIORITY_ORDER as PRIORITIES };
 
 // --- dialog focus ------------------------------------------------------------
 
@@ -218,11 +220,12 @@ export function Avatar({
   title,
 }: {
   user: User | null | undefined;
-  size?: "xs" | "sm" | "md";
+  size?: "xs" | "card" | "sm" | "md";
   title?: string;
 }) {
   const dims =
     size === "xs" ? "h-4 w-4 text-[8px]"
+    : size === "card" ? "h-[18px] w-[18px] shrink-0 text-[9px] tracking-wide"
     : size === "sm" ? "h-5 w-5 text-[9px]"
     : "h-6 w-6 text-[10px]";
 
@@ -259,8 +262,6 @@ export function Avatar({
 }
 
 // --- priority --------------------------------------------------------------
-
-export const PRIORITIES: Priority[] = ["urgent", "high", "normal", "low"];
 
 export function PriorityFlag({ priority, class: cls }: { priority: Priority; class?: string }) {
   return (
@@ -584,6 +585,92 @@ export function Button({
     >
       {children}
     </button>
+  );
+}
+
+// --- notices & copyable blocks ---------------------------------------------
+
+/** The one failure surface. Never a crash: the API being unreachable is normal
+ *  in `vite dev`, and the signal-backed parts of the page must stay usable. */
+export function ErrorNote({ message, onRetry }: { message: string; onRetry?: () => void }) {
+  return (
+    <div class="m-3 flex items-start gap-3 rounded-lg border border-danger/30 bg-danger-soft px-3 py-2">
+      <p class="min-w-0 flex-1 text-[13px] leading-relaxed text-danger">{message}</p>
+      {onRetry && (
+        <button
+          type="button"
+          onClick={onRetry}
+          class="shrink-0 rounded-md px-1.5 py-0.5 text-[12px] font-medium text-danger underline-offset-2 hover:underline"
+        >
+          Retry
+        </button>
+      )}
+    </div>
+  );
+}
+
+export function useCopy(): [boolean, (text: string) => void] {
+  const [copied, setCopied] = useState(false);
+  const copy = useCallback((text: string) => {
+    const done = () => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    };
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text).then(done, () => setCopied(false));
+      return;
+    }
+    // Older/insecure-context fallback so the value is never simply unobtainable.
+    const el = document.createElement("textarea");
+    el.value = text;
+    el.style.position = "fixed";
+    el.style.opacity = "0";
+    document.body.append(el);
+    el.select();
+    try {
+      document.execCommand("copy");
+      done();
+    } finally {
+      el.remove();
+    }
+  }, []);
+  return [copied, copy];
+}
+
+/** Monospace block with a copy button. `warning` is for values shown once. */
+export function CopyBlock({
+  value,
+  label,
+  warning,
+}: {
+  value: string;
+  label: string;
+  warning?: string;
+}) {
+  const [copied, copy] = useCopy();
+  return (
+    <div class="rounded-lg border border-line bg-raised">
+      <div class="flex items-center gap-2 border-b border-line px-2.5 py-1.5">
+        <span class="min-w-0 flex-1 truncate text-[11px] font-semibold uppercase tracking-[0.07em] text-faint">
+          {label}
+        </span>
+        <Button size="xs" onClick={() => copy(value)}>
+          {copied ? (
+            <>
+              <Check class="h-3 w-3 text-ok" /> Copied
+            </>
+          ) : (
+            "Copy"
+          )}
+        </Button>
+      </div>
+      <pre class="scroll-y max-h-40 overflow-x-auto px-2.5 py-2 font-mono text-[12px] leading-relaxed text-text">
+        {value}
+      </pre>
+      {warning && (
+        <p class="border-t border-line px-2.5 py-1.5 text-[12px] font-medium text-warn">{warning}</p>
+      )}
+    </div>
   );
 }
 

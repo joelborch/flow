@@ -50,7 +50,7 @@ import {
   truncateWithNote,
   type MessageNotes,
   type RawHeader,
-} from "./email-intake.js";
+} from "./email-intake/index.js";
 import { DEFAULT_EMAIL_FROM } from "./side-effects/index.js";
 
 const VERIFIED: MessageNotes = { authenticated: true, skippedAttachments: 0 };

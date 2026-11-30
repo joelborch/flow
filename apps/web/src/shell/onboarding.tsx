@@ -12,12 +12,11 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { signal } from "@preact/signals";
-import { APP_ORIGIN, settingsApi, type CreatedApiKey } from "../lib/api.js";
-import { Button, CopyBlock, ErrorNote, errorMessage } from "../settings/ui.js";
+import { APP_ORIGIN, errorMessage, settingsApi, type CreatedApiKey } from "../lib/api.js";
 import { me } from "../store/index.js";
 import { DEMO } from "../lib/demo.js";
 import { canUseQuickAdd } from "./quick-add.js";
-import { X } from "./ui.js";
+import { Button, CopyBlock, ErrorNote, X } from "./ui.js";
 
 /** Bump the suffix to show a rewritten welcome to people who saw the old one. */
 export const ONBOARDED_KEY = "flow.onboarded.v1";

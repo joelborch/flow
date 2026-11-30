@@ -3,21 +3,16 @@ import { useEffect } from "preact/hooks";
 import { Board } from "./board/index.js";
 import { readBootCache, readCachedMe, setBootUserId } from "./lib/boot-cache.js";
 import { MY_WORK_PATH, listPath, navigate, route, routeListId, routeTaskId } from "./lib/router.js";
-import { registerShell, shell, shellExists, shellModule } from "./lib/shell-bridge.js";
 import { DEMO, DEMO_EMBED, DEPLOY_URL, REPO_URL } from "./lib/demo.js";
 import { setupNeeded } from "./lib/setup.js";
 import { dismissToast, toasts, undoLast } from "./lib/toast.js";
 import { settingsOpen } from "./settings/route.js";
-import * as shellMod from "./shell/index.js";
+import Shell, { activeListId } from "./shell/index.js";
 import { SetupScreen } from "./shell/SetupScreen.js";
 import {
-  bootDemo, connect, connected, firstList, hydrate, hydrated, listById, listsBySpace, me, spaces, tasks,
+  bootDemo, connect, firstList, hydrate, hydrated, listById, me, tasks,
 } from "./store/index.js";
 import "./styles.css";
-
-// The shell owns the chrome and navigation. It is registered before the first
-// render, so the board never paints its fallback sidebar first.
-registerShell(shellMod);
 
 // --- cached boot -----------------------------------------------------------
 // Painting the real board is a local operation: last load's snapshot is sitting
@@ -40,51 +35,7 @@ if (DEMO) {
   }
 }
 
-// --- fallback chrome -------------------------------------------------------
-// Used until src/shell/index.tsx lands (that module owns navigation and the
-// task detail panel). Keeps the board usable on its own.
-
-function FallbackSidebar({ activeListId }: { activeListId: string | null }) {
-  const bySpace = listsBySpace.value;
-  return (
-    <nav class="flex h-full w-[212px] shrink-0 flex-col border-r border-line bg-surface">
-      <div class="flex items-center gap-2 px-3 py-3">
-        <span class="h-[7px] w-[7px] rounded-full bg-accent" />
-        <span class="text-[13px] font-semibold tracking-[-0.01em]">Flow</span>
-        {!connected.value ? (
-          <span class="ml-auto text-[11px] uppercase tracking-[0.07em] text-faint">offline</span>
-        ) : null}
-      </div>
-      <div class="scroll-y flex-1 px-1.5 pb-3">
-        {spaces.value.map((space) => (
-          <div key={space.id} class="mb-3">
-            <p class="px-1.5 pb-1 text-[11px] font-semibold uppercase tracking-[0.07em] text-faint">
-              {space.name}
-            </p>
-            {(bySpace.get(space.id) ?? []).map((list) => {
-              const active = list.id === activeListId;
-              return (
-                <a
-                  key={list.id}
-                  href={listPath(space.id, list.id)}
-                  onClick={(ev) => {
-                    ev.preventDefault();
-                    navigate(listPath(space.id, list.id));
-                  }}
-                  class={`block truncate rounded px-1.5 py-1 text-[13px] ${
-                    active ? "bg-accent-soft font-medium text-accent" : "text-muted hover:bg-raised"
-                  }`}
-                >
-                  {list.name}
-                </a>
-              );
-            })}
-          </div>
-        ))}
-      </div>
-    </nav>
-  );
-}
+// --- toasts ----------------------------------------------------------------
 
 export function Toasts() {
   // Cmd/Ctrl+Z reverses the newest change while its toast is up. A field with
@@ -166,10 +117,9 @@ function App() {
 
   const fallbackList = firstList.value;
   const routed = routeListId.value;
-  const mod = shellModule.value;
-  // The shell's view signal wins when it is mounted: it returns null while its
-  // My Work overlay is up, and the URL's list id otherwise.
-  const shellList = mod?.activeListId ? mod.activeListId.value : undefined;
+  // The shell's view signal wins: it returns null while My Work is up, and
+  // the URL's list id otherwise.
+  const shellList = activeListId.value;
 
   // Default route: My Work. /settings and /my-work carry no list id and are
   // legitimate destinations, so they opt out of the redirect — otherwise a
@@ -212,23 +162,9 @@ function App() {
     </div>
   );
 
-  const Shell = shell.value;
-  if (Shell || shellExists) {
-    return (
-      <>
-        {Shell ? <Shell>{content}</Shell> : <div class="h-screen w-screen" />}
-        <Toasts />
-        {DEMO && !DEMO_EMBED && <DemoBadge />}
-      </>
-    );
-  }
-
   return (
     <>
-      <div class="flex h-screen w-screen overflow-hidden">
-        <FallbackSidebar activeListId={listId} />
-        <main class="min-w-0 flex-1">{content}</main>
-      </div>
+      <Shell>{content}</Shell>
       <Toasts />
       {DEMO && !DEMO_EMBED && <DemoBadge />}
     </>

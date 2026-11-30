@@ -1,12 +1,11 @@
 import { describe, expect, it } from "vitest";
-import type { Subtask, User } from "@flow/shared";
+import type { BoardTask, Subtask, User } from "@flow/shared";
 import { devSnapshot } from "./dev-snapshot.js";
 import { demoRequest, demoTaskDetail, type DemoSource } from "./demo.js";
-import type { StoreTask } from "../store/state.js";
 
-function source(): DemoSource & { all: StoreTask[]; subtasksOf: (id: string) => Subtask[]; people: User[] } {
+function source(): DemoSource & { all: BoardTask[]; subtasksOf: (id: string) => Subtask[]; people: User[] } {
   const snap = devSnapshot(48);
-  const tasks = new Map(snap.tasks.map((t) => [t.id, t as StoreTask]));
+  const tasks = new Map(snap.tasks.map((t) => [t.id, t as BoardTask]));
   return {
     all: [...tasks.values()],
     people: snap.users,

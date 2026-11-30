@@ -14,7 +14,7 @@
 import { signal, type Signal } from "@preact/signals";
 import type { Priority } from "@flow/shared";
 import { me, tasks, updateTask } from "../store/index.js";
-import { openTask } from "../lib/shell-bridge.js";
+import { openTask } from "../shell/nav.js";
 
 export type PickerKind = "status" | "assignee" | "priority" | "due" | "tags";
 
@@ -244,21 +244,72 @@ function typing(el: EventTarget | Element | null): boolean {
 
 /**
  * Anything modal that is not ours — the palette, the task panel, the mobile
- * drawer's overlay. Asking the DOM rather than importing the shell keeps the
- * board compiling on its own, which is the whole point of lib/shell-bridge.
+ * drawer's overlay. Asking the DOM avoids coupling focus handling to every
+ * overlay component.
  */
 export function modalUp(): boolean {
   if (typeof document === "undefined") return false;
   return document.querySelector('[role="dialog"][aria-modal="true"]:not([data-board-overlay])') !== null;
 }
 
-const PICKER_KEYS: Record<string, PickerKind> = {
-  s: "status",
-  a: "assignee",
-  p: "priority",
-  d: "due",
-  t: "tags",
-};
+const PICKER_KEYS = new Map<string, PickerKind>([
+  ["s", "status"],
+  ["a", "assignee"],
+  ["p", "priority"],
+  ["d", "due"],
+  ["t", "tags"],
+]);
+
+const NAV_DIRECTIONS = new Map<string, "down" | "up" | "left" | "right">([
+  ["j", "down"],
+  ["arrowdown", "down"],
+  ["k", "up"],
+  ["arrowup", "up"],
+  ["h", "left"],
+  ["arrowleft", "left"],
+  ["l", "right"],
+  ["arrowright", "right"],
+]);
+
+function handleEscapeKey(): boolean {
+  // Unwind one layer at a time, outermost first.
+  if (openPicker.peek() !== null) {
+    openPicker.value = null;
+    return true;
+  }
+  if (selectedIds.peek().size > 0) {
+    clearSelection();
+    return true;
+  }
+  if (focusedTaskId.peek() !== null) {
+    setFocused(null, false);
+    return true;
+  }
+  return false;
+}
+
+function handleTaskActionKey(ev: KeyboardEvent, key: string, focused: string | null): boolean {
+  if (ev.key === "Enter" || key === "x" || key === "c") {
+    if (focused === null) return false;
+    ev.preventDefault();
+    if (ev.key === "Enter") openTask(focused);
+    else if (key === "x") ev.shiftKey ? rangeSelect(focused) : toggleSelect(focused);
+    else openTask(focused, { focus: "comment" });
+    return true;
+  }
+  if (key === "i") {
+    ev.preventDefault();
+    assignToMe();
+    return true;
+  }
+  const picker = PICKER_KEYS.get(key);
+  if (picker) {
+    ev.preventDefault();
+    openPicker.value = picker;
+    return true;
+  }
+  return false;
+}
 
 /**
  * Returns true when the key was consumed. The board calls this first and falls
@@ -280,94 +331,23 @@ export function handleBoardKey(ev: KeyboardEvent): boolean {
   }
 
   if (modalUp()) return false;
-
   if (ev.key === "?") {
     ev.preventDefault();
     cheatSheetOpen.value = true;
     return true;
   }
-
-  if (ev.key === "Escape") {
-    // Unwind one layer at a time, outermost first.
-    if (openPicker.peek() !== null) {
-      openPicker.value = null;
-      return true;
-    }
-    if (selectedIds.peek().size > 0) {
-      clearSelection();
-      return true;
-    }
-    if (focusedTaskId.peek() !== null) {
-      setFocused(null, false);
-      return true;
-    }
-    return false;
-  }
-
+  if (ev.key === "Escape") return handleEscapeKey();
   if (openPicker.peek() !== null) return false;
 
   const key = ev.key.toLowerCase();
-
-  switch (key) {
-    case "j":
-    case "arrowdown":
-      ev.preventDefault();
-      moveFocus("down");
-      return true;
-    case "k":
-    case "arrowup":
-      ev.preventDefault();
-      moveFocus("up");
-      return true;
-    case "h":
-    case "arrowleft":
-      ev.preventDefault();
-      moveFocus("left");
-      return true;
-    case "l":
-    case "arrowright":
-      ev.preventDefault();
-      moveFocus("right");
-      return true;
+  const nav = NAV_DIRECTIONS.get(key);
+  if (nav) {
+    ev.preventDefault();
+    moveFocus(nav);
+    return true;
   }
 
   const focused = focusedTaskId.peek();
   if (focused === null && targetIds().length === 0) return false;
-
-  if (ev.key === "Enter") {
-    if (focused === null) return false;
-    ev.preventDefault();
-    openTask(focused);
-    return true;
-  }
-
-  if (key === "x") {
-    if (focused === null) return false;
-    ev.preventDefault();
-    if (ev.shiftKey) rangeSelect(focused);
-    else toggleSelect(focused);
-    return true;
-  }
-
-  if (key === "c") {
-    if (focused === null) return false;
-    ev.preventDefault();
-    openTask(focused, { focus: "comment" });
-    return true;
-  }
-
-  if (key === "i") {
-    ev.preventDefault();
-    assignToMe();
-    return true;
-  }
-
-  const picker = PICKER_KEYS[key];
-  if (picker) {
-    ev.preventDefault();
-    openPicker.value = picker;
-    return true;
-  }
-
-  return false;
+  return handleTaskActionKey(ev, key, focused);
 }

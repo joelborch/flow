@@ -1,6 +1,14 @@
 /// <reference types="@cloudflare/workers-types" />
 import type { Env as CoreEnv } from "@flow/core";
+import {
+  appHostname,
+  isEmailDryRun,
+  isEmailIntakeReplyEnabled,
+  isSandbox,
+} from "@flow/core/env";
 import type { Actor, ApiKey, User } from "@flow/shared";
+
+export { appHostname, isEmailDryRun, isEmailIntakeReplyEnabled, isSandbox };
 
 /**
  * Worker environment. CoreEnv supplies the bindings (WORKSPACE, ATTACHMENTS,
@@ -85,7 +93,22 @@ export const SANDBOX_PERIOD_MS = 3_600_000;
  * on a fresh instance is the reset; the cron then wipes the old one.
  */
 export function workspaceName(env: { SANDBOX?: string }, now: number = Date.now()): string {
-  return env.SANDBOX === "true" ? `sandbox-${Math.floor(now / SANDBOX_PERIOD_MS)}` : WORKSPACE_NAME;
+  return isSandbox(env) ? `sandbox-${Math.floor(now / SANDBOX_PERIOD_MS)}` : WORKSPACE_NAME;
+}
+
+/** True only when intake acknowledgements are explicitly enabled (`EMAIL_INTAKE_ACK === "true"`). */
+export function isEmailIntakeAckEnabled(env: Pick<Env, "EMAIL_INTAKE_ACK">): boolean {
+  return env.EMAIL_INTAKE_ACK === "true";
+}
+
+/** True only when Access Managed OAuth on `/mcp/oauth` is explicitly enabled. */
+export function isMcpAccessOAuthEnabled(env: Pick<Env, "MCP_ACCESS_OAUTH_ENABLED">): boolean {
+  return env.MCP_ACCESS_OAUTH_ENABLED === "true";
+}
+
+/** Fail closed: local dev auth bypass activates only when `DEV_NO_AUTH === "true"`. */
+export function isDevNoAuth(env: Pick<Env, "DEV_NO_AUTH">): boolean {
+  return env.DEV_NO_AUTH === "true";
 }
 
 /** Header the Worker uses to hand the resolved user id to the DO on /ws. */

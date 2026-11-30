@@ -10,8 +10,9 @@ import type {
 import { armAlarm, getBackupStatus, handleAlarm, runBackupNow, runJob, scheduleJob } from "./alarm.js";
 import { deleteAutomation, listAutomationRuns, upsertAutomation } from "./automation-apply.js";
 import type { JobRow } from "./rows.js";
+import { isSandbox, type CoreEnv } from "./env.js";
 import {
-  type BackupStatus, type CreateApiKeyInput, type CreateAttachmentInput, type Env,
+  type BackupStatus, type CreateApiKeyInput, type CreateAttachmentInput,
   type ParsedCommentInput, type ParsedListInput, type ParsedSpaceInput, type ParsedSubtaskInput,
   type ParsedToggleInput, type SetAttachmentDriveStorageInput, type UpsertUserInput,
   type WorkspaceHost, getAttachment, listAttachments, listAutomations, listComments, listSubtasks,
@@ -61,9 +62,15 @@ export { HANDOFF_TAG, OPEN_HANDOFF_STATES } from "./handoffs.js";
 export {
   AUDIT_PRUNE_BATCH, AUDIT_PRUNE_MAX_BATCHES, AUDIT_RETENTION_DAYS, AUTOMATION_RUNS_RETENTION,
   BACKUP_RETENTION, BACKUP_STALE_MS, CHANGES_RETENTION, SNAPSHOT_CLOSED_WINDOW_MS, type BackupStatus,
-  type CreateApiKeyInput, type CreateAttachmentInput, type Env, type SetAttachmentDriveStorageInput,
+  type CoreEnv, type CreateApiKeyInput, type CreateAttachmentInput, type SetAttachmentDriveStorageInput,
   type UpsertUserInput,
 } from "./db-helpers.js";
+export { appHostname, isEmailDryRun, isEmailIntakeReplyEnabled, isSandbox } from "./env.js";
+
+/** Full Worker/DO environment combining internal `CoreEnv` with the `WORKSPACE` binding. */
+export interface Env extends CoreEnv {
+  WORKSPACE: DurableObjectNamespace<Workspace>;
+}
 // Queues' per-message (128KB) and per-sendBatch (100 msgs / 256KB) limits:
 // oversized payloads are truncated to fit, and chunking respects both caps.
 export {
@@ -136,10 +143,10 @@ export class Workspace extends DurableObject<Env> implements WorkspaceRpc {
           bumpResyncFloor(this.sql, this.maxSeq());
         }
         seedIfEmpty(this.sql);
-        if (env.SANDBOX !== "true") seedJobs(this.sql);
+        if (!isSandbox(env)) seedJobs(this.sql);
         await armAlarm(this.host);
       });
-    } else if (env.SANDBOX !== "true" && seedJobs(this.sql) > 0) {
+    } else if (!isSandbox(env) && seedJobs(this.sql) > 0) {
       // A job kind added after this workspace last migrated (seedJobs used to
       // run only on an empty scheduled_jobs table, which left new kinds dead
       // on existing workspaces). Re-arm so the new job's run_at is honored.

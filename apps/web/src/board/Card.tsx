@@ -1,14 +1,12 @@
 import { isClosed } from "../shell/data.js";
 import { cn } from "../shell/format.js";
 import { useEffect, useRef } from "preact/hooks";
-import type { User } from "@flow/shared";
 import {
-  avatarHue, dueLabel, initials, isOverdue, isSnoozed, PRIORITY_LABEL, snoozeLabel,
-  visibleTags,
+  dueLabel, isOverdue, isSnoozed, PRIORITY_LABEL, snoozeLabel, visibleTags,
 } from "../lib/fmt.js";
-import { openTask } from "../lib/shell-bridge.js";
 import { titleLink } from "../lib/title-link.js";
-import { PILL_SM, PILL_TONE, PriorityFlag, TitleLinkIcon } from "../shell/ui.js";
+import { openTask } from "../shell/nav.js";
+import { Avatar, PILL_SM, PILL_TONE, PriorityFlag, TitleLinkIcon } from "../shell/ui.js";
 import { me, prefetchTaskDetail, subtaskProgress, userById, type StoreTask } from "../store/index.js";
 import { consumedByDrag, onCardPointerDown } from "./dnd.js";
 import { focusCard, rangeSelect } from "./keyboard.js";
@@ -16,19 +14,6 @@ import { focusCard, rangeSelect } from "./keyboard.js";
 /** Pointer dwell before a card's detail is warmed. Long enough that a sweep
  *  across a column costs nothing, short enough to cover most of the fetch. */
 const HOVER_PREFETCH_MS = 80;
-
-function Avatar({ user }: { user: User }) {
-  const hue = avatarHue(user);
-  return (
-    <span
-      class="grid h-[18px] w-[18px] shrink-0 place-items-center rounded-full text-[9px] font-semibold tracking-wide text-white"
-      style={{ backgroundColor: `hsl(${hue} 45% 36%)` }}
-      title={user.name}
-    >
-      {initials(user.name)}
-    </span>
-  );
-}
 
 function SubtaskProgress({ done, total }: { done: number; total: number }) {
   return (
@@ -56,17 +41,51 @@ function SubtaskProgress({ done, total }: { done: number; total: number }) {
   );
 }
 
-export function Card({ task }: { task: StoreTask }) {
+function CardTags({ tags }: { tags: string[] }) {
+  if (tags.length === 0) return null;
+  return (
+    <span class="flex min-w-0 items-center gap-1">
+      {tags.slice(0, 2).map((tag) => (
+        <span key={tag} class={cn(PILL_SM, PILL_TONE.neutral, "min-w-0 shrink truncate")}>
+          {tag}
+        </span>
+      ))}
+      {tags.length > 2 ? <span class="text-faint">+{tags.length - 2}</span> : null}
+    </span>
+  );
+}
+
+function CardTurnAndAssignee({
+  ballHolder,
+  myTurn,
+  assignee,
+}: {
+  ballHolder: ReturnType<typeof userById.value.get>;
+  myTurn: boolean;
+  assignee: ReturnType<typeof userById.value.get>;
+}) {
+  return (
+    <span class="ml-auto flex shrink-0 items-center gap-1.5">
+      {ballHolder ? (
+        <span
+          class={cn(PILL_SM, myTurn ? PILL_TONE.accent : PILL_TONE.outline)}
+          title={`${ballHolder.name}'s turn`}
+        >
+          {myTurn ? "Your turn" : `${ballHolder.name.split(" ")[0] ?? ballHolder.name}'s turn`}
+        </span>
+      ) : null}
+      {assignee ? <Avatar user={assignee} size="card" /> : null}
+    </span>
+  );
+}
+
+function CardMetaRow({ task, snoozed }: { task: StoreTask; snoozed: boolean }) {
   const assignee = task.assigneeId ? userById.value.get(task.assigneeId) : undefined;
   const closed = isClosed(task);
   const ballHolder = !closed && task.waitingOn != null ? userById.value.get(task.waitingOn) : undefined;
-  const myTurn = !closed && task.waitingOn != null && task.waitingOn === me.value?.id;
+  const myTurn = ballHolder !== undefined && task.waitingOn === me.value?.id;
   const progress = subtaskProgress(task.id);
   const overdue = task.dueDate !== null && isOverdue(task.dueDate) && !closed;
-  // A snoozed card is normally filtered out entirely; it only reaches here when
-  // "Show snoozed" is on, so it renders dimmed and says why.
-  const snoozed = isSnoozed(task.snoozedUntil);
-  const link = titleLink(task.title);
   const tags = visibleTags(task.tags);
   const hasMeta =
     snoozed ||
@@ -76,6 +95,51 @@ export function Card({ task }: { task: StoreTask }) {
     progress.total > 0 ||
     tags.length > 0 ||
     assignee !== undefined;
+
+  if (!hasMeta) return null;
+
+  return (
+    <div class="mt-2 flex min-w-0 items-center gap-2 overflow-hidden text-[11px] text-muted">
+      {task.priority ? (
+        // The same flag My Work and the panel use, so priority reads one way.
+        <span class="shrink-0" title={`${PRIORITY_LABEL[task.priority]} priority`}>
+          <PriorityFlag priority={task.priority} class="[&>svg]:h-3 [&>svg]:w-3" />
+        </span>
+      ) : null}
+
+      {snoozed && task.snoozedUntil !== null ? (
+        <span
+          class={cn(PILL_SM, PILL_TONE.neutral, "tabular-nums")}
+          title={
+            task.blockedNote
+              ? `Snoozed — blocked on ${task.blockedNote}`
+              : "Snoozed — hidden until this date"
+          }
+        >
+          {snoozeLabel(task.snoozedUntil)}
+        </span>
+      ) : null}
+
+      {task.dueDate !== null ? (
+        <span class={overdue ? cn(PILL_SM, PILL_TONE.danger, "tabular-nums") : "shrink-0 tabular-nums"}>
+          {dueLabel(task.dueDate)}
+        </span>
+      ) : null}
+
+      {progress.total > 0 ? <SubtaskProgress {...progress} /> : null}
+      <CardTags tags={tags} />
+
+      {/* Whose turn sits with the owner's avatar, always in the same place. */}
+      <CardTurnAndAssignee ballHolder={ballHolder} myTurn={myTurn} assignee={assignee} />
+    </div>
+  );
+}
+
+export function Card({ task }: { task: StoreTask }) {
+  // A snoozed card is normally filtered out entirely; it only reaches here when
+  // "Show snoozed" is on, so it renders dimmed and says why.
+  const snoozed = isSnoozed(task.snoozedUntil);
+  const link = titleLink(task.title);
 
   // Shift-click extends the selection instead of opening: on a board, holding
   // Shift has meant "and this one too" long before it meant anything else.
@@ -133,70 +197,7 @@ export function Card({ task }: { task: StoreTask }) {
         {link ? <TitleLinkIcon url={link} class="-mr-1 -mt-px" /> : null}
       </div>
 
-      {hasMeta ? (
-        <div class="mt-2 flex min-w-0 items-center gap-2 overflow-hidden text-[11px] text-muted">
-          {task.priority ? (
-            // The same flag My Work and the panel use, so priority reads one way.
-            <span class="shrink-0" title={`${PRIORITY_LABEL[task.priority]} priority`}>
-              <PriorityFlag priority={task.priority} class="[&>svg]:h-3 [&>svg]:w-3" />
-            </span>
-          ) : null}
-
-          {snoozed && task.snoozedUntil !== null ? (
-            <span
-              class={cn(PILL_SM, PILL_TONE.neutral, "tabular-nums")}
-              title={
-                task.blockedNote
-                  ? `Snoozed — blocked on ${task.blockedNote}`
-                  : "Snoozed — hidden until this date"
-              }
-            >
-              {snoozeLabel(task.snoozedUntil)}
-            </span>
-          ) : null}
-
-          {task.dueDate !== null ? (
-            <span
-              class={
-                overdue ? cn(PILL_SM, PILL_TONE.danger, "tabular-nums") : "shrink-0 tabular-nums"
-              }
-            >
-              {dueLabel(task.dueDate)}
-            </span>
-          ) : null}
-
-          {progress.total > 0 ? <SubtaskProgress {...progress} /> : null}
-
-          {tags.length > 0 ? (
-            <span class="flex min-w-0 items-center gap-1">
-              {tags.slice(0, 2).map((tag) => (
-                <span
-                  key={tag}
-                  class={cn(PILL_SM, PILL_TONE.neutral, "min-w-0 shrink truncate")}
-                >
-                  {tag}
-                </span>
-              ))}
-              {tags.length > 2 ? (
-                <span class="text-faint">+{tags.length - 2}</span>
-              ) : null}
-            </span>
-          ) : null}
-
-          {/* Whose turn sits with the owner's avatar, always in the same place. */}
-          <span class="ml-auto flex shrink-0 items-center gap-1.5">
-            {ballHolder ? (
-              <span
-                class={cn(PILL_SM, myTurn ? PILL_TONE.accent : PILL_TONE.outline)}
-                title={`${ballHolder.name}'s turn`}
-              >
-                {myTurn ? "Your turn" : `${ballHolder.name.split(" ")[0] ?? ballHolder.name}'s turn`}
-              </span>
-            ) : null}
-            {assignee ? <Avatar user={assignee} /> : null}
-          </span>
-        </div>
-      ) : null}
+      <CardMetaRow task={task} snoozed={snoozed} />
     </div>
   );
 }

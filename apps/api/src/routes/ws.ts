@@ -2,7 +2,7 @@
 import type { Context } from "hono";
 import { resolveAuth } from "../auth.js";
 import { workspaceStub } from "../do.js";
-import { WS_USER_HEADER, type AppEnv } from "../env.js";
+import { appHostname, WS_USER_HEADER, type AppEnv } from "../env.js";
 import { badRequest, forbidden } from "../errors.js";
 
 /**
@@ -37,8 +37,8 @@ export async function handleWebSocketUpgrade(c: Context<AppEnv>): Promise<Respon
     // localhost — the one way a browser can produce that Origin — no longer
     // gets a socket.
     const selfHost = new URL(c.req.url).hostname.toLowerCase();
-    const allowedHost = c.env.APP_HOSTNAME?.toLowerCase();
-    const isAllowed = host === allowedHost || host === selfHost;
+    const allowedHost = appHostname(c.env, "").toLowerCase();
+    const isAllowed = (allowedHost !== "" && host === allowedHost) || host === selfHost;
     if (!isAllowed) {
       throw forbidden(`cross-origin websocket connection rejected from ${origin}`);
     }

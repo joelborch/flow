@@ -5,7 +5,7 @@
 // workerd treats every named export of an entry module as a handler.
 import { Workspace } from "@flow/core";
 import flow from "./index.js";
-import type { Env } from "./env.js";
+import { isSandbox, type Env } from "./env.js";
 import { ensureSeeded, json, landingPage, oversizedWrite, refused, wipeOldWorkspaces } from "./sandbox-core.js";
 
 export { Workspace };
@@ -14,7 +14,7 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     // Without SANDBOX the workspace name falls back to "main", so this entry
     // would seed sample data into a real workspace. Refuse instead.
-    if (env.SANDBOX !== "true") return json(500, "the sandbox entry needs SANDBOX=\"true\"");
+    if (!isSandbox(env)) return json(500, "the sandbox entry needs SANDBOX=\"true\"");
     const url = new URL(request.url);
     const isApp = url.pathname.startsWith("/api/") || url.pathname === "/mcp" || url.pathname.startsWith("/mcp/") || url.pathname === "/ws";
     if (!isApp) return landingPage(url.origin, env.SANDBOX_TOKEN ?? "flow_…");
@@ -44,7 +44,7 @@ export default {
 
   /** Hourly: wipe the hours that just ended and seed the new one before anyone asks. */
   async scheduled(_event: ScheduledController, env: Env): Promise<void> {
-    if (env.SANDBOX !== "true") return;
+    if (!isSandbox(env)) return;
     await wipeOldWorkspaces(env);
     await ensureSeeded(env);
   },

@@ -70,6 +70,17 @@ export const SnapshotTask = Task.omit({
 });
 export type SnapshotTask = z.infer<typeof SnapshotTask>;
 
+type TaskDetailField = "description" | "clickupId" | "startDate" | "createdBy" | "closedAt";
+
+/**
+ * Client-side board task shape: starts from `SnapshotTask` and accepts
+ * full `Task` detail fields in place without casts.
+ */
+export type BoardTask = Omit<Task, TaskDetailField> &
+  Partial<Pick<Task, TaskDetailField>> & {
+    hasDescription?: boolean;
+  };
+
 export const BoardSnapshot = z.object({
   seq: z.number().int(),
   spaces: z.array(Space),

@@ -13,6 +13,7 @@ import {
   requireTaskRow,
   taskRow,
 } from "./db-helpers.js";
+import { appHostname, isEmailDryRun } from "./env.js";
 import { id } from "./id.js";
 import { type ListRow, type RuleRow, type SpaceRow, type TaskRowSql, toRule, toTask } from "./rows.js";
 import { getStatus } from "./statuses.js";
@@ -26,9 +27,9 @@ export function automationContext(host: WorkspaceHost, t: Turn, depth: number): 
     now: t.now,
     // Same fallback as sendNotification: APP_HOSTNAME is required config,
     // "localhost" is a neutral stand-in that can never leak traffic.
-    appHostname: env.APP_HOSTNAME ?? "localhost",
+    appHostname: appHostname(env),
     depth,
-    emailDryRun: env.EMAIL_DRY_RUN !== "false",
+    emailDryRun: isEmailDryRun(env),
     loadTaskFacts: (taskId: string) => loadTaskFacts(sql, taskId),
     statusNameById: (statusId: string) => getStatus(sql, statusId)?.name ?? null,
     applyAction: (action: Action, taskId: string, d: number, ruleId?: string) =>
@@ -93,6 +94,130 @@ export function loadTaskFacts(sql: SqlStorage, taskId: string): TaskFacts | null
  * whatever text arrives on a create_task/create_subtask action is used
  * verbatim.
  */
+function addRuleTags(host: WorkspaceHost, t: Turn, taskId: string, tags: readonly string[]): void {
+  const current = toTask(requireTaskRow(host.sql, taskId)).tags;
+  const seen = new Set(current.map((x) => x.toLowerCase()));
+  const merged = [...current];
+  for (const tag of tags) {
+    const clean = tag.trim();
+    if (clean !== "" && !seen.has(clean.toLowerCase())) {
+      seen.add(clean.toLowerCase());
+      merged.push(clean);
+    }
+  }
+  if (merged.length !== current.length) {
+    applyTaskUpdate(host, t, { taskId, tags: merged }, "automation.add_tags");
+  }
+}
+
+function removeRuleTags(host: WorkspaceHost, t: Turn, taskId: string, tags: readonly string[]): void {
+  const current = toTask(requireTaskRow(host.sql, taskId)).tags;
+  const removed = new Set(tags.map((tag) => tag.trim().toLowerCase()));
+  const filtered = current.filter((tag) => !removed.has(tag.toLowerCase()));
+  if (filtered.length !== current.length) {
+    applyTaskUpdate(host, t, { taskId, tags: filtered }, "automation.remove_tags");
+  }
+}
+
+function applyRecurringTaskCreate(
+  host: WorkspaceHost,
+  t: Turn,
+  taskId: string,
+  action: Extract<Action, { kind: "create_next_recurring_task" }>
+): void {
+  const { sql } = host;
+  const source = toTask(requireTaskRow(sql, taskId));
+  if (source.dueDate === null) {
+    throw new Error(`Recurring task ${taskId} has no due date.`);
+  }
+  const idLower = action.identityTag.toLowerCase();
+  if (!source.tags.some((tag) => tag.toLowerCase() === idLower)) {
+    throw new Error(`Recurring task ${taskId} is missing identity tag ${action.identityTag}.`);
+  }
+  const dueDate = nextRecurringDue(source.dueDate, action.recurrence, action.timeZone);
+  const duplicate = sql
+    .exec<TaskRowSql>(
+      `SELECT ${TASK_COLUMNS} FROM tasks WHERE list_id = ? AND due_date = ?`,
+      source.listId,
+      dueDate
+    )
+    .toArray()
+    .map(toTask)
+    .some((task) => task.tags.some((tag) => tag.toLowerCase() === idLower));
+  if (duplicate) return;
+
+  applyTaskCreate(host, t, {
+    listId: source.listId,
+    title: source.title,
+    description: source.description,
+    ...(action.statusName === null ? {} : { status: action.statusName }),
+    assigneeId: source.assigneeId,
+    priority: source.priority,
+    dueDate,
+    tags: source.tags,
+  });
+}
+
+function dispatchAction(host: WorkspaceHost, t: Turn, action: Action, taskId: string): void {
+  switch (action.kind) {
+    case "set_status":
+      applyTaskUpdate(host, t, { taskId, status: action.statusName }, "automation.set_status");
+      break;
+    case "set_assignee":
+      applyTaskUpdate(host, t, { taskId, assigneeId: action.userId }, "automation.set_assignee");
+      break;
+    case "set_priority":
+      applyTaskUpdate(host, t, { taskId, priority: action.priority }, "automation.set_priority");
+      break;
+    case "set_due_date": {
+      const dueDate = dueDateWithCutoff(t.now, action.cutoffHour, action.timeZone, action.businessDays);
+      applyTaskUpdate(host, t, { taskId, dueDate }, "automation.set_due_date");
+      break;
+    }
+    case "add_tags":
+      addRuleTags(host, t, taskId, action.tags);
+      break;
+    case "remove_tags":
+      removeRuleTags(host, t, taskId, action.tags);
+      break;
+    case "create_next_recurring_task":
+      applyRecurringTaskCreate(host, t, taskId, action);
+      break;
+    case "create_task":
+      applyTaskCreate(host, t, {
+        listId: action.listId,
+        title: action.title,
+        description: action.description,
+        ...(action.statusName === null ? {} : { status: action.statusName }),
+        assigneeId: action.assigneeId,
+        priority: action.priority,
+        dueDate: action.dueInDays === null ? null : t.now + action.dueInDays * DAY_MS,
+        tags: action.tags,
+      });
+      break;
+    case "create_subtask":
+      applySubtaskCreate(host, t, {
+        taskId,
+        title: action.title,
+        assigneeId: action.assigneeId,
+        dueDate:
+          action.dueInDays === null || action.dueInDays === undefined
+            ? null
+            : t.now + action.dueInDays * DAY_MS,
+      });
+      break;
+    case "move_to_list":
+      applyTaskMove(host, t, { taskId, listId: action.listId }, "automation.move_to_list");
+      break;
+    case "call_webhook":
+    case "send_email":
+      // Outbound I/O never happens inline; the engine enqueues these
+      // directly, so reaching here means a rule was mis-routed.
+      console.error("applyAction received an outbound action", action.kind);
+      break;
+  }
+}
+
 export function applyAction(
   host: WorkspaceHost,
   t: Turn,
@@ -101,7 +226,6 @@ export function applyAction(
   depth: number,
   ruleId?: string
 ): void {
-  const { sql } = host;
   if (depth > AUTOMATION_MAX_DEPTH) {
     throw new Error(
       `Automation depth cap of ${AUTOMATION_MAX_DEPTH} reached for task ${taskId}; ` +
@@ -116,115 +240,7 @@ export function applyAction(
   // plain API call. Saved and restored because rules nest.
   t.automationRuleId = ruleId ?? outerRule;
   try {
-    switch (action.kind) {
-      case "set_status":
-        applyTaskUpdate(host, t, { taskId, status: action.statusName }, "automation.set_status");
-        break;
-      case "set_assignee":
-        applyTaskUpdate(host, t, { taskId, assigneeId: action.userId }, "automation.set_assignee");
-        break;
-      case "set_priority":
-        applyTaskUpdate(host, t, { taskId, priority: action.priority }, "automation.set_priority");
-        break;
-      case "set_due_date": {
-        const dueDate = dueDateWithCutoff(t.now, action.cutoffHour, action.timeZone, action.businessDays);
-        applyTaskUpdate(host, t, { taskId, dueDate }, "automation.set_due_date");
-        break;
-      }
-      case "add_tags": {
-        const current = toTask(requireTaskRow(sql, taskId)).tags;
-        const seen = new Set(current.map((x) => x.toLowerCase()));
-        const merged = [...current];
-        for (const tag of action.tags) {
-          const clean = tag.trim();
-          if (clean !== "" && !seen.has(clean.toLowerCase())) {
-            seen.add(clean.toLowerCase());
-            merged.push(clean);
-          }
-        }
-        if (merged.length !== current.length) {
-          applyTaskUpdate(host, t, { taskId, tags: merged }, "automation.add_tags");
-        }
-        break;
-      }
-      case "remove_tags": {
-        const current = toTask(requireTaskRow(sql, taskId)).tags;
-        const removed = new Set(action.tags.map((tag) => tag.trim().toLowerCase()));
-        const filtered = current.filter((tag) => !removed.has(tag.toLowerCase()));
-        if (filtered.length !== current.length) {
-          applyTaskUpdate(host, t, { taskId, tags: filtered }, "automation.remove_tags");
-        }
-        break;
-      }
-      case "create_next_recurring_task": {
-        const source = toTask(requireTaskRow(sql, taskId));
-        if (source.dueDate === null) {
-          throw new Error(`Recurring task ${taskId} has no due date.`);
-        }
-        if (!source.tags.some((tag) => tag.toLowerCase() === action.identityTag.toLowerCase())) {
-          throw new Error(
-            `Recurring task ${taskId} is missing identity tag ${action.identityTag}.`
-          );
-        }
-        const dueDate = nextRecurringDue(source.dueDate, action.recurrence, action.timeZone);
-        const duplicate = sql
-          .exec<TaskRowSql>(
-            `SELECT ${TASK_COLUMNS} FROM tasks WHERE list_id = ? AND due_date = ?`,
-            source.listId,
-            dueDate
-          )
-          .toArray()
-          .map(toTask)
-          .some((task) =>
-            task.tags.some((tag) => tag.toLowerCase() === action.identityTag.toLowerCase())
-          );
-        if (!duplicate) {
-          applyTaskCreate(host, t, {
-            listId: source.listId,
-            title: source.title,
-            description: source.description,
-            ...(action.statusName === null ? {} : { status: action.statusName }),
-            assigneeId: source.assigneeId,
-            priority: source.priority,
-            dueDate,
-            tags: source.tags,
-          });
-        }
-        break;
-      }
-      case "create_task":
-        applyTaskCreate(host, t, {
-          listId: action.listId,
-          title: action.title,
-          description: action.description,
-          ...(action.statusName === null ? {} : { status: action.statusName }),
-          assigneeId: action.assigneeId,
-          priority: action.priority,
-          dueDate: action.dueInDays === null ? null : t.now + action.dueInDays * DAY_MS,
-          tags: action.tags,
-        });
-        break;
-      case "create_subtask":
-        applySubtaskCreate(host, t, {
-          taskId,
-          title: action.title,
-          assigneeId: action.assigneeId,
-          dueDate:
-            action.dueInDays === null || action.dueInDays === undefined
-              ? null
-              : t.now + action.dueInDays * DAY_MS,
-        });
-        break;
-      case "move_to_list":
-        applyTaskMove(host, t, { taskId, listId: action.listId }, "automation.move_to_list");
-        break;
-      case "call_webhook":
-      case "send_email":
-        // Outbound I/O never happens inline; the engine enqueues these
-        // directly, so reaching here means a rule was mis-routed.
-        console.error("applyAction received an outbound action", action.kind);
-        break;
-    }
+    dispatchAction(host, t, action, taskId);
   } finally {
     t.depth = outer;
     t.automationRuleId = outerRule;

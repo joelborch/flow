@@ -8,6 +8,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./automation": "./src/automation/index.ts",
+    "./env": "./src/env.ts",
     "./id": "./src/id.ts",
     "./email-intake": "./src/email-intake.ts",
     "./query": "./src/query.ts"

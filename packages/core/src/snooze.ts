@@ -25,9 +25,7 @@ export const WAKE_SWEEP_LIMIT = 500;
  * as expired, which is the same boundary `wakeCandidates` uses — a task can
  * never be both awake by one rule and asleep by the other.
  */
-export function isSnoozed(snoozedUntil: number | null, now: number): boolean {
-  return snoozedUntil !== null && snoozedUntil > now;
-}
+export { isSnoozed } from "@flow/shared";
 
 /** Ids whose snooze has run out at `now`, in the order they were read. */
 export function wakeCandidates(rows: readonly SnoozedRow[], now: number): string[] {

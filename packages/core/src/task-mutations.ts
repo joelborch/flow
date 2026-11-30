@@ -41,6 +41,7 @@ import {
 } from "./db-helpers.js";
 import { replySubject, type EmailReplyTarget } from "./email-intake.js";
 import { handoffStateForStatusMove, handoffTurnHolder } from "./handoffs.js";
+import { isEmailIntakeReplyEnabled } from "./env.js";
 import { id } from "./id.js";
 import {
   columnHasCollapsed,
@@ -157,6 +158,68 @@ export function updateTask(host: WorkspaceHost, input: UpdateTaskInput, actor: s
   });
 }
 
+function patchStatusChange(
+  sql: SqlStorage,
+  t: Turn,
+  p: ReturnType<typeof sqlPatch>,
+  before: Task,
+  statusName: string | undefined,
+  explicitHandoff: Handoff | undefined
+): { endsClosed: boolean; handoff: Handoff | undefined } {
+  if (statusName === undefined) {
+    return { endsClosed: before.closedAt !== null, handoff: explicitHandoff };
+  }
+  const status = resolveStatusName(sql, before.listId, statusName);
+  if (status.id === before.statusId) {
+    return { endsClosed: before.closedAt !== null, handoff: explicitHandoff };
+  }
+  p.set("status_id", status.id);
+  // Closed-type membership is what drives closedAt, both directions.
+  const closing = status.type === "closed";
+  if (closing && before.closedAt === null) p.set("closed_at", t.now);
+  else if (!closing && before.closedAt !== null) p.set("closed_at", null);
+  // The task joins the end of its new column.
+  p.set("position", nextTaskPosition(sql, before.listId, status.id));
+  const handoff =
+    explicitHandoff !== undefined ? explicitHandoff : impliedHandoff(t, before, closing);
+  return { endsClosed: closing, handoff };
+}
+
+/**
+ * Resolve who holds the turn after an update. Closed tasks clear it; an explicit
+ * waitingOn wins otherwise; changing a handoff or owner updates it by state rules.
+ */
+function resolveNextWaitingOn(
+  explicitWaitingOn: string | null | undefined,
+  before: Task,
+  finalAssigneeId: string | null,
+  finalHandoff: Handoff | null,
+  endsClosed: boolean
+): string | null {
+  if (endsClosed) return null;
+  if (explicitWaitingOn !== undefined) return explicitWaitingOn ?? null;
+  const assigneeChanged = finalAssigneeId !== before.assigneeId;
+  const handoffMoved = finalHandoff !== null && finalHandoff.state !== before.handoff?.state;
+  if (finalHandoff !== null && (handoffMoved || assigneeChanged)) {
+    return handoffTurnHolder(finalHandoff.state, finalAssigneeId, finalHandoff.requestedBy);
+  }
+  return assigneeChanged ? null : before.waitingOn;
+}
+
+function patchHandoffColumns(
+  p: ReturnType<typeof sqlPatch>,
+  handoff: Handoff | undefined,
+  beforeHandoff: Handoff | null
+): void {
+  if (handoff === undefined || JSON.stringify(handoff) === JSON.stringify(beforeHandoff)) return;
+  const [requestedBy, state, returnFormat, context, stateChangedAt] = handoffValues(handoff);
+  p.set("handoff_requested_by", requestedBy);
+  p.set("handoff_state", state);
+  p.set("handoff_return", returnFormat);
+  p.set("handoff_context", context);
+  p.set("handoff_state_changed_at", stateChangedAt);
+}
+
 /**
  * `handoff` is internal (replyHandoff), for the same reason as on
  * applyTaskCreate: UpdateTaskInput cannot carry it. It lands in the same
@@ -170,13 +233,9 @@ export function applyTaskUpdate(
   explicitHandoff?: Handoff
 ): Task {
   const { sql } = host;
-  const row = requireTaskRow(sql, input.taskId);
-  const before = toTask(row);
-  // replyHandoff passes the handoff it decided on; any other status change
-  // to a handoff task may imply one (see handoffStateForStatusMove).
-  let handoff = explicitHandoff;
-
+  const before = toTask(requireTaskRow(sql, input.taskId));
   const p = sqlPatch();
+
   p.setIf(input.title, before.title, "title");
   p.setIf(input.description, before.description, "description");
   if (input.assigneeId !== undefined && (input.assigneeId ?? null) !== before.assigneeId) {
@@ -188,8 +247,7 @@ export function applyTaskUpdate(
     p.set("assigned_at", assignedBy === null ? null : t.now);
   }
   if (input.waitingOn !== undefined) requireAssignee(sql, input.waitingOn, "waitingOn");
-  // Whether the task ends this update closed; the status block below updates it.
-  let endsClosed = before.closedAt !== null;
+
   p.setNullable(input.priority, before.priority, "priority");
   p.setNullable(input.dueDate, before.dueDate, "due_date");
   p.setNullable(input.startDate, before.startDate, "start_date");
@@ -205,41 +263,24 @@ export function applyTaskUpdate(
       p.set("tags_text", tagsText(tags));
     }
   }
-  if (input.status !== undefined) {
-    const status = resolveStatusName(sql, before.listId, input.status);
-    if (status.id !== before.statusId) {
-      p.set("status_id", status.id);
-      // Closed-type membership is what drives closedAt, both directions.
-      if (status.type === "closed" && before.closedAt === null) p.set("closed_at", t.now);
-      else if (status.type !== "closed" && before.closedAt !== null) p.set("closed_at", null);
-      endsClosed = status.type === "closed";
-      // The task joins the end of its new column.
-      p.set("position", nextTaskPosition(sql, before.listId, status.id));
-      if (handoff === undefined) handoff = impliedHandoff(t, before, status.type === "closed");
-    }
-  }
 
-  // A closed task is nobody's turn: closing clears it, and a turn can't be
-  // set on a closed task, so a reopened task never comes back pointing at
-  // whoever held it last.
-  //
-  // Otherwise an explicit waitingOn wins. Without one, a handoff whose state
-  // or recipient just changed puts the turn where that state says, and
-  // reassigning an ordinary task clears a turn left on someone else, so the
-  // new owner starts with it.
+  const { endsClosed, handoff } = patchStatusChange(
+    sql,
+    t,
+    p,
+    before,
+    input.status,
+    explicitHandoff
+  );
   const finalAssigneeId = input.assigneeId !== undefined ? (input.assigneeId ?? null) : before.assigneeId;
   const finalHandoff = handoff ?? before.handoff;
-  const assigneeChanged = finalAssigneeId !== before.assigneeId;
-  const handoffMoved = finalHandoff !== null && finalHandoff.state !== before.handoff?.state;
-  let wantedWaitingOn = before.waitingOn;
-  if (input.waitingOn !== undefined) {
-    wantedWaitingOn = input.waitingOn ?? null;
-  } else if (finalHandoff !== null && (handoffMoved || assigneeChanged)) {
-    wantedWaitingOn = handoffTurnHolder(finalHandoff.state, finalAssigneeId, finalHandoff.requestedBy);
-  } else if (assigneeChanged) {
-    wantedWaitingOn = null;
-  }
-  const nextWaitingOn = endsClosed ? null : wantedWaitingOn;
+  const nextWaitingOn = resolveNextWaitingOn(
+    input.waitingOn,
+    before,
+    finalAssigneeId,
+    finalHandoff,
+    endsClosed
+  );
   if (nextWaitingOn !== before.waitingOn) p.set("waiting_on", nextWaitingOn);
 
   // A turn note says what the next person needs to do, so it only makes
@@ -252,14 +293,7 @@ export function applyTaskUpdate(
         : `The turn is already on ${nextWaitingOn}, so there is nothing to pass. Use a comment to add a note.`
     );
   }
-  if (handoff !== undefined && JSON.stringify(handoff) !== JSON.stringify(before.handoff)) {
-    const [requestedBy, state, returnFormat, context, stateChangedAt] = handoffValues(handoff);
-    p.set("handoff_requested_by", requestedBy);
-    p.set("handoff_state", state);
-    p.set("handoff_return", returnFormat);
-    p.set("handoff_context", context);
-    p.set("handoff_state_changed_at", stateChangedAt);
-  }
+  patchHandoffColumns(p, handoff, before.handoff);
 
   if (p.sets.length === 0) return before;
 
@@ -677,7 +711,7 @@ function requireEmailReply(
       "Email replies need an API key allowed to email requesters (PATCH /api/api-keys/:id), and never go over MCP."
     );
   }
-  if (host.env.EMAIL_INTAKE_REPLY !== "true") throw new Error("Email replies are turned off.");
+  if (!isEmailIntakeReplyEnabled(host.env)) throw new Error("Email replies are turned off.");
   const task = toTask(requireTaskRow(host.sql, taskId));
   const target = emailReplyTarget(host, task);
   if (target === null) {
