@@ -63,7 +63,7 @@ Every mutation runs synchronously without yielding (`await`):
 
 Mutating methods take `actor: string | Actor` (a bare string expands to `via: "api"`). Pass the full `Actor` so `via` (`ui`, `api`, `mcp`, `webhook`, `automation`) and `apiKeyId` reach the audit trail.
 
-Spaces default to `visibility: "workspace"` or can be set `"private"`. Owners and admins see everything; members see workspace-visible spaces plus private spaces they belong to in `space_members`.
+Newly created spaces default to `visibility: "private"` (with the creator added as the first member); pass `visibility: "workspace"` to make a space visible to every member. The `"workspace"` default on the stored `Space` entity is a compatibility fallback for legacy rows with no visibility value. Owners and admins see everything; members see workspace-visible spaces plus private spaces they belong to in `space_members`.
 
 - **Reads filter**: `getSnapshot`, `getWorkspaceMap`, `getTaskDetail(s)`, `searchTasks`, and `runQuery` drop or refuse rows outside the caller's visible spaces.
 - **Writes throw**: Mutations check space access before writing (`Space sp_x is private; ask an owner/admin for access.`). System actors (`via: "automation"`) are exempt so automations still run.
