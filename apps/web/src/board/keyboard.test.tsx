@@ -92,3 +92,17 @@ it.each(["Enter", " "])("keeps %j activation after Escape clears the highlight",
   await press(key);
   expect(openTaskId.value).toBe("b");
 });
+
+it.each(["Add task", "link"])("leaves Enter to the focused %s after leaving a card", async (control) => {
+  const link = document.createElement("a");
+  link.href = "#help";
+  root.append(link);
+  const add = root.querySelector<HTMLButtonElement>('button[aria-label^="Add task to"]')!;
+  const target = control === "link" ? link : add;
+  target.focus();
+  expect(document.activeElement).toBe(target);
+  const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+  await act(() => { target.dispatchEvent(enter); });
+  expect(enter.defaultPrevented).toBe(false);
+  expect(openTaskId.value).toBeNull();
+});
