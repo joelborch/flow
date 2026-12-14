@@ -3,7 +3,7 @@
 // pointer moves. The lifted card is a cloned node driven by `transform`, the
 // insertion point is a single fixed-position rule, and hit testing runs off
 // cached rects — transform/opacity only, no layout writes in the hot path.
-import { moveTask, statusById, tasksByListAndStatus } from "../store/index.js";
+import { moveTask, statusById, tasksByListAndStatus, type StoreTask } from "../store/index.js";
 import { between } from "../lib/frac.js";
 
 type Column = { el: HTMLElement; listId: string; statusId: string };
@@ -290,36 +290,54 @@ function cancelDrag(): void {
   teardown();
 }
 
+// Prefer the gap just before the next visible card, or just after the last
+// one. If positions tie, try the other gaps inside the same visible interval.
+function dropPosition(column: readonly StoreTask[], left: number, right: number): number | null {
+  const hasNext = right < column.length;
+  const step = hasNext ? -1 : 1;
+  for (let i = hasNext ? right : left + 1; i > left && i <= right; i += step) {
+    const before = column[i - 1]?.position;
+    const after = column[i]?.position;
+    const position = between(before, after);
+    if (position !== null && position > (before ?? -Infinity) && position < (after ?? Infinity)) {
+      return position;
+    }
+  }
+  return null;
+}
+
 function onDragUp(): void {
   const d = drag;
   if (!d) return;
   const statusId = d.overStatusId;
   const col = statusId ? columns.get(statusId) : null;
-  const index = d.index;
+  const rects = d.cache?.rects;
   const taskId = d.taskId;
   teardown();
-  if (!col || !statusId) return;
+  if (!col || !statusId || !rects) return;
 
   const status = statusById.value.get(statusId);
   if (!status) return;
 
-  // Neighbours come from the store, not the DOM, so the fractional key is
-  // computed against authoritative positions.
+  // The drop rule counts visible cards only. Locate its two anchors in the
+  // full column so filtered and snoozed cards keep their positions.
   const column = tasksByListAndStatus(col.listId).peek().get(statusId) ?? [];
-  const others = column.filter((t) => t.id !== taskId);
-  const clamped = Math.min(Math.max(index, 0), others.length);
-  const before = others[clamped - 1];
-  const after = others[clamped];
+  const prev = rects[d.index - 1];
+  const next = rects[d.index];
+  const left = prev ? column.findIndex((t) => t.id === prev.id) : -1;
+  const right = next ? column.findIndex((t) => t.id === next.id) : column.length;
+  if ((prev && left < 0) || left >= right) return; // Anchors vanished or crossed.
 
-  // Removing the card first means "insert at its own index" is the no-op.
+  // A drop in the original visible gap is a no-op even with hidden neighbours.
   const origIndex = column.findIndex((t) => t.id === taskId);
-  if (origIndex !== -1 && col.listId === d.fromListId && origIndex === clamped) return;
+  if (col.listId === d.fromListId && left < origIndex && origIndex < right) return;
 
-  const position = between(before?.position, after?.position);
+  const position = dropPosition(column, left, right);
+  if (position === null) return; // Omitting position would append outside the drop interval.
   void moveTask({
     taskId,
     listId: col.listId,
     status: status.name,
-    ...(position === null ? {} : { position }),
+    position,
   });
 }
