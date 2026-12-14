@@ -9,7 +9,7 @@ import { openTask } from "../shell/nav.js";
 import { Avatar, PILL_SM, PILL_TONE, PriorityFlag, TitleLinkIcon } from "../shell/ui.js";
 import { me, prefetchTaskDetail, subtaskProgress, userById, type StoreTask } from "../store/index.js";
 import { consumedByDrag, onCardPointerDown } from "./dnd.js";
-import { focusCard, rangeSelect } from "./keyboard.js";
+import { focusCard, focusedTaskId, rangeSelect } from "./keyboard.js";
 
 /** Pointer dwell before a card's detail is warmed. Long enough that a sweep
  *  across a column costs nothing, short enough to cover most of the fetch. */
@@ -168,6 +168,7 @@ export function Card({ task }: { task: StoreTask }) {
   return (
     <div
       data-task-id={task.id}
+      onFocus={() => focusCard(task.id)}
       onPointerDown={(ev) => onCardPointerDown(ev, task.id, task.listId)}
       onPointerEnter={(ev) => {
         // Touch "enter" fires on tap, which is already opening the card —
@@ -180,6 +181,9 @@ export function Card({ task }: { task: StoreTask }) {
       onPointerLeave={cancelHover}
       onClick={open}
       onKeyDown={(ev) => {
+        // Let the board handle Enter once, including after J/K has moved
+        // the highlight. Escape can clear it while the card still has focus.
+        if (ev.key === "Enter" && focusedTaskId.peek() && !ev.metaKey && !ev.ctrlKey && !ev.altKey) return;
         if (ev.key === "Enter" || ev.key === " ") {
           ev.preventDefault();
           openTask(task.id);
