@@ -318,6 +318,11 @@ function handleTaskActionKey(ev: KeyboardEvent, key: string, focused: string | n
 export function handleBoardKey(ev: KeyboardEvent): boolean {
   if (ev.metaKey || ev.ctrlKey || ev.altKey) return false;
   if (typing(ev.target) || typing(document.activeElement)) return false;
+  // Tab can leave a card highlighted while a native control owns Enter.
+  if (ev.key === "Enter") {
+    const target = ev.target instanceof Element ? ev.target : document.activeElement;
+    if (target?.closest("button, a[href]")) return false;
+  }
 
   // The cheat sheet is ours, so it answers before the modal guard rather than
   // being locked out by it.
