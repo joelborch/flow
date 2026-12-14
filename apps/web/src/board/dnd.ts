@@ -3,7 +3,7 @@
 // pointer moves. The lifted card is a cloned node driven by `transform`, the
 // insertion point is a single fixed-position rule, and hit testing runs off
 // cached rects — transform/opacity only, no layout writes in the hot path.
-import { moveTask, statusById, tasksByListAndStatus } from "../store/index.js";
+import { moveTask, statusById, tasksByListAndStatus, type StoreTask } from "../store/index.js";
 import { between } from "../lib/frac.js";
 
 type Column = { el: HTMLElement; listId: string; statusId: string };
@@ -290,6 +290,22 @@ function cancelDrag(): void {
   teardown();
 }
 
+// Prefer the gap just before the next visible card, or just after the last
+// one. If positions tie, try the other gaps inside the same visible interval.
+function dropPosition(column: readonly StoreTask[], left: number, right: number): number | null {
+  const hasNext = right < column.length;
+  const step = hasNext ? -1 : 1;
+  for (let i = hasNext ? right : left + 1; i > left && i <= right; i += step) {
+    const before = column[i - 1]?.position;
+    const after = column[i]?.position;
+    const position = between(before, after);
+    if (position !== null && position > (before ?? -Infinity) && position < (after ?? Infinity)) {
+      return position;
+    }
+  }
+  return null;
+}
+
 function onDragUp(): void {
   const d = drag;
   if (!d) return;
@@ -316,13 +332,12 @@ function onDragUp(): void {
   const origIndex = column.findIndex((t) => t.id === taskId);
   if (col.listId === d.fromListId && left < origIndex && origIndex < right) return;
 
-  // Insert just before the next visible card, or just after the last one.
-  const index = next ? right : left + 1;
-  const position = between(column[index - 1]?.position, column[index]?.position);
+  const position = dropPosition(column, left, right);
+  if (position === null) return; // Omitting position would append outside the drop interval.
   void moveTask({
     taskId,
     listId: col.listId,
     status: status.name,
-    ...(position === null ? {} : { position }),
+    position,
   });
 }

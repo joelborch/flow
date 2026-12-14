@@ -41,6 +41,11 @@ it.each([
   { from: "HABC", expected: "HBCA" },
   { from: "SABC", expected: "SBCA" },
   { from: "ABHC", before: "C", expected: "BHAC" },
+  { from: "ABHCD", positions: [100, 200, 300, 300, 400], before: "C", expected: "BAHCD" },
+  { from: "ABHSCD", positions: [100, 200, 200, 300, 300, 400], before: "C", expected: "BHASCD" },
+  { from: "HCDA", positions: [100, 100, 200, 300], before: "C", expected: "AHCD" },
+  { from: "ABCSH", positions: [100, 200, 300, 300, 400], expected: "BCSAH" },
+  { from: "ABHCD", positions: [100, 200, 200, 200, 400], before: "C", expected: "ABHCD", unchanged: true },
   { from: "HBCA", before: "B", expected: "HABC" },
   { from: "ABCS", expected: "BCAS" },
   { from: "BHASC", before: "C", expected: "BHASC", unchanged: true },
@@ -48,13 +53,13 @@ it.each([
   { from: "A", to: "HBC", before: "C", expected: "HBAC" },
   { from: "A", to: "HS", expected: "AHS" },
   { from: "ABC", expected: "BCA" },
-])("drops A from $from into $expected, including after reload", async ({ from, to, before, expected, unchanged }) => {
+])("drops A from $from into $expected, including after reload", async ({ from, to, positions, before, expected, unchanged }) => {
   const snapshot = devSnapshot(1);
   const list = snapshot.lists[0]!;
   snapshot.subtasks = [];
   snapshot.tasks = [from, to ?? ""].flatMap((ids, col) => Array.from(ids, (id, i) => ({
     ...snapshot.tasks[0]!, id, title: id === "H" ? "Hidden" : `Show ${id}`,
-    listId: list.id, statusId: list.statuses[col]!.id, position: (i + 1) * 1024,
+    listId: list.id, statusId: list.statuses[col]!.id, createdAt: i, position: positions?.[i] ?? (i + 1) * 1024,
     snoozedUntil: id === "S" ? Date.now() + 86_400_000 : null,
   })));
   const move = vi.spyOn(api, "moveTask").mockImplementation(async ({ taskId, status, position }) => {
@@ -87,5 +92,7 @@ it.each([
     showSnoozed.value = true;
   });
   expect(order(destination)).toBe(expected);
-  expect(new Set(snapshot.tasks.map((t) => t.position)).size).toBe(snapshot.tasks.length);
+  // Existing ties are valid, but the drop must not introduce a new one.
+  const moved = snapshot.tasks.find((t) => t.id === "A")!;
+  expect(snapshot.tasks.filter((t) => t.position === moved.position)).toEqual([moved]);
 });
