@@ -14,7 +14,7 @@ Everything below uses placeholder values — substitute your own:
 ## Prerequisites
 
 - A Cloudflare account with a **zone** (domain) on it. The free plan is enough: Workers, Durable Objects (SQLite-backed DOs are on the free tier), R2, Queues, and Cloudflare Access (free for up to 50 users) all work without a paid plan. R2 needs a card on file even at $0 usage.
-- Node 20+, [pnpm](https://pnpm.io).
+- Node 22.12+, [pnpm](https://pnpm.io).
 - `wrangler` — installed as a dev dependency, so `pnpm install` provides it. Authenticate once with `pnpm exec wrangler login`.
 
 ```bash
