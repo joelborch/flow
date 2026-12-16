@@ -113,7 +113,7 @@ Every mutation runs as one synchronous turn inside the DO: write rows, append on
 
 **One click.** The [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/joelborch/flow) button copies the repo into your GitHub account, creates the Durable Object, R2 bucket and queues in your own Cloudflare account, and deploys a separate `flow-selfhost-example` Worker to a `*.workers.dev` address. Because `pnpm run deploy` is the macOS-only guarded deploy script for maintainers' production checkouts, set **Build command** to `pnpm run build` and **Deploy command** to `pnpm --filter @flow/api exec wrangler deploy --config ../../wrangler.jsonc` on the button's setup screen (that raw command is only for deploying the `flow-selfhost-example` template to a self-hoster's own Cloudflare account, never this checkout's production Worker). Until sign-in is set up, Flow shows the remaining steps: create two Cloudflare Access applications, then set `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD` and `OWNER_EMAIL` under the Worker's Settings → Variables ([details](docs/SELF_HOSTING.md#5-cloudflare-access)). The button deploys from the root `wrangler.jsonc` (`flow-selfhost-example`); for a custom domain and email, use the manual setup below. If your Cloudflare account already runs another Flow instance, rename the Worker, bucket, and both queues on the button's setup page so it cannot collide with existing resources.
 
-**By hand.** Prerequisites: Node 20+, [pnpm](https://pnpm.io), a Cloudflare account, `wrangler` (installed as a dev dependency).
+**By hand.** Prerequisites: Node 22.12+, [pnpm](https://pnpm.io), a Cloudflare account, `wrangler` (installed as a dev dependency).
 
 ```bash
 git clone https://github.com/joelborch/flow.git

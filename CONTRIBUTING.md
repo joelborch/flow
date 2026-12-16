@@ -8,7 +8,7 @@ it's the contract for how changes flow through this codebase.
 
 ## Dev environment
 
-- **Node 20+** (22 recommended) and **pnpm 11** (`corepack enable` gives you
+- **Node 22.12+** and **pnpm 11** (`corepack enable` gives you
   the version pinned in `package.json`'s `packageManager` field).
 - `pnpm install` at the repo root. The workspace covers `packages/*` and
   `apps/*`; everything imports `@flow/shared` and `@flow/core` by workspace
