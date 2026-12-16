@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "preact/test-utils";
 import { render } from "preact";
+import type { Editor } from "@tiptap/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../store/index.js", async (importOriginal) => {
@@ -106,6 +107,45 @@ describe("Description component", () => {
     expect(root.textContent).toContain("⌘↵ to save · esc to cancel");
   });
 
+  it.each(["Done", "shortcut", "blur"])("preserves formatted Markdown after editing, saving via %s and reopening", async (via) => {
+    const description = [
+      "## Draft",
+      "**Bold** [Guide](https://example.com/guide)",
+      "- [x] Plan\n- [ ] Ship",
+      "| Stage | Owner |\n| --- | --- |\n| Review | Team |",
+      "![Diagram](/api/attachments/example)",
+    ].join("\n\n");
+    const button = (name: string) => Array.from(root.querySelectorAll("button")).find(b => b.textContent === name);
+    await act(() => render(<Description task={{ ...sampleTask, description }} />, root));
+    await enterEditMode(button("Edit"));
+    const el = root.querySelector<HTMLElement & { editor: Editor }>(".tiptap")!;
+    // Use the mounted editor's real transaction and Markdown serializer.
+    await act(() => { el.editor.commands.insertContentAt(1, "New "); });
+    await act(() => {
+      if (via === "Done") button("Done")!.click();
+      else if (via === "blur") el.dispatchEvent(new FocusEvent("blur"));
+      else el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true }));
+    });
+
+    expect(root.querySelector(".tiptap")).toBeNull();
+    expect(updateTask).toHaveBeenCalledTimes(1);
+    const saved = vi.mocked(updateTask).mock.calls[0]![0];
+    expect(saved.taskId).toBe(sampleTask.id);
+    expect(saved.description).toContain("## New Draft");
+    expect(saved.description).toContain("![Diagram](/api/attachments/example)");
+    await act(() => render(<Description task={{ ...sampleTask, description: saved.description }} />, root));
+    expect(root.querySelector("h2")?.textContent).toBe("New Draft");
+    await enterEditMode(button("Edit"));
+    const reopened = root.querySelector(".tiptap")!;
+    expect(reopened.querySelector("h2")?.textContent).toBe("New Draft");
+    expect(reopened.querySelector("strong")?.textContent).toBe("Bold");
+    expect(reopened.querySelector("a")?.getAttribute("href")).toBe("https://example.com/guide");
+    expect(reopened.querySelector('img[alt="Diagram"]')?.getAttribute("src")).toBe("/api/attachments/example");
+    expect(Array.from(reopened.querySelectorAll("td"), cell => cell.textContent)).toEqual(["Review", "Team"]);
+    expect(Array.from(reopened.querySelectorAll<HTMLInputElement>("input[type=checkbox]"), box => box.checked))
+      .toEqual([true, false]);
+  });
+
   it("exits edit mode on Escape and stops event propagation", async () => {
     act(() => {
       render(<Description task={sampleTask} />, root);
@@ -116,8 +156,9 @@ describe("Description component", () => {
     );
     await enterEditMode(editBtn);
 
-    const editorEl = root.querySelector(".tiptap");
+    const editorEl = root.querySelector<HTMLElement & { editor: Editor }>(".tiptap");
     expect(editorEl).not.toBeNull();
+    await act(() => { editorEl!.editor.commands.insertContentAt(1, "Discard "); });
 
     let documentEscHeard = false;
     const docListener = (e: KeyboardEvent) => {
