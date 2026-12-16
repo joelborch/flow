@@ -7,7 +7,8 @@ import { demoTaskDetail } from "../lib/demo.js";
 import { devSnapshot } from "../lib/dev-snapshot.js";
 import { closeTask, openList, openTaskId } from "../shell/nav.js";
 import { invalidateBootCache } from "../store/apply.js";
-import { hydrate, me, tasks } from "../store/index.js";
+import { applyDeltas, hydrate, me, tasks } from "../store/index.js";
+import { clearFilters } from "./filters.js";
 import { Board } from "./index.js";
 
 const snapshot = devSnapshot(2);
@@ -39,6 +40,7 @@ afterEach(async () => {
   await act(() => render(null, root));
   root.remove();
   closeTask();
+  clearFilters();
   invalidateBootCache();
   vi.restoreAllMocks();
 });
@@ -60,6 +62,25 @@ it("opens only the tabbed-to card after hovering a different card", async () => 
   await press("Enter");
   expect(openTaskId.value).toBe("b");
   expect(push).toHaveBeenCalledTimes(1);
+});
+
+it("keeps the keyboard target in sync when a live edit brings a card into the search results", async () => {
+  const search = root.querySelector<HTMLInputElement>('input[type="search"]')!;
+  await act(() => {
+    search.value = "incoming edit";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(root.querySelector("[data-task-id]")).toBeNull();
+  await act(() => applyDeltas([{
+    seq: snapshot.seq + 1, entity: "task", op: "update", id: "b",
+    data: { title: "Incoming edit" }, actorUserId: "us_other", at: Date.now(),
+  }]));
+  const visible = root.querySelectorAll<HTMLElement>("[data-task-id]");
+  expect(visible).toHaveLength(1);
+  expect(visible[0]!.textContent).toContain("Incoming edit");
+  visible[0]!.focus();
+  await press("Enter");
+  expect(openTaskId.value).toBe("b");
 });
 
 it("assigns the tabbed-to card when there is no selection", async () => {
