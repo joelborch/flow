@@ -63,18 +63,20 @@ Actions run in order. The first ten mutate the workspace **in the same turn**; t
 | `create_subtask` | Add a checklist step. | `title` (template), `assigneeId`, `dueInDays` (due date = now + n days) |
 | `move_to_list` | Move the task to another list. | `listId` |
 | `call_webhook` | Enqueue a POST of the standard event envelope + full task snapshot; optional HMAC-SHA256 signature in `X-Flow-Signature`. See [AGENTS_AND_MCP.md](AGENTS_AND_MCP.md#outbound-webhooks-hmac-signed). | `url`, `secret` |
-| `send_email` | Enqueue an email; markdown body rendered to HTML. Subject and body are templates; `to` accepts addresses or `"{{task.assignee}}"`. | `to`, `subject`, `body` |
+| `send_email` | Enqueue an email; markdown body rendered to HTML. `subject`, `body`, and recipient addresses (`to`, `cc`, `bcc`) are templates (including `"{{task.assignee}}"`); `to` requires at least one resolvable address. | `to`, `cc` (optional), `bcc` (optional), `subject`, `body` |
 
 ### Template strings
 
-`create_subtask` titles and `send_email` subjects/bodies support:
+The engine renders `create_subtask.title`, `create_task.title` and `.description`, and `send_email.subject`, `.body`, and recipient addresses (`to`, `cc`, `bcc`) using:
 
 ```
 {{task.title}}  {{task.status}}  {{task.url}}  {{task.assignee}}
 {{task.dueDate}}  {{task.description}}  {{list.name}}  {{space.name}}
 ```
 
-`{{task.url}}` is built from `APP_HOSTNAME`, so emailed links land on your deployment.
+- `{{task.assignee}}` renders as the assignee's **email address** in `send_email` recipient lists (`to`, `cc`, `bcc`), and as their **display name** everywhere else (`create_subtask.title`, `create_task.title` / `.description`, `send_email.subject` / `.body`) — or empty string if unassigned. Recipient entries are trimmed and dropped if empty or missing `@`; if `to` has no resolvable addresses left, the action fails with `no resolvable recipients`.
+- `{{task.url}}` is built from `APP_HOSTNAME`, so emailed links land on your deployment.
+- `{{task.dueDate}}` formats as `YYYY-MM-DD` in UTC (empty if unset), and unknown placeholders are left verbatim so typos stay visible in the run log.
 
 ## The depth cap
 
