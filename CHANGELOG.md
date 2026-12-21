@@ -8,6 +8,10 @@
 - **Public sandbox** (`sandbox/wrangler.jsonc`, `pnpm deploy:sandbox`). A live workspace anyone can point an agent at with a published key. The key acts as a member, so the app's normal permissions fence it in. Each hour gets a fresh workspace seeded with sample data, and the hour before it is wiped. Uploads, email and webhooks are off, and requests are rate-limited per IP. Self-hosted deployments are unaffected: without `SANDBOX="true"` the workspace is always `main`.
 - **Bulk task details** (`POST /api/tasks/details`). Up to 200 task details in one Durable Object turn, with the same visibility as `GET /api/tasks/:id`; missing or hidden ids come back in `errors`.
 
+### Fixed
+
+- **Sign-in no longer fails after an abandoned request.** Requests used to share one pending download of the Cloudflare Access signing keys. If the request that started it ended early, the others failed with a 500. Each request now does its own download until the keys are cached.
+
 ## 0.2.0 (2026-10-20)
 
 The first tagged release. It covers everything since the initial publish in July 2026. Migrations `core-0009` through `core-0014` run automatically the first time the Durable Object starts on the new code, and every new column is nullable or defaulted, so existing workspaces need no manual steps.
