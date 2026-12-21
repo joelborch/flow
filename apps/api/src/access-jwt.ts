@@ -31,11 +31,11 @@ type CacheEntry = {
 /**
  * Module-level cache, keyed by team domain. This is immutable configuration
  * (public signing keys), never request-scoped state, so it is safe to share
- * across requests in an isolate.
+ * across requests in an isolate. Share only the resolved entry, never a pending
+ * fetch: a promise dies with the request that created it, so if that request
+ * ends early, every request waiting on it fails and it is never cleared.
  */
 const jwksCache = new Map<string, CacheEntry>();
-/** In-flight dedupe so concurrent requests share one JWKS fetch. */
-const inflight = new Map<string, Promise<CacheEntry>>();
 
 export type AccessClaims = {
   email: string;
@@ -107,21 +107,10 @@ async function getKeySet(teamDomain: string, forceRefresh: boolean): Promise<Cac
 
   if (cached && !stale && !(forceRefresh && mayRefetch)) return cached;
 
-  const existing = inflight.get(teamDomain);
-  if (existing) return existing;
-
-  const pending = fetchJwks(teamDomain)
-    .then((entry) => {
-      jwksCache.set(teamDomain, entry);
-      return entry;
-    })
-    .finally(() => {
-      inflight.delete(teamDomain);
-    });
-  inflight.set(teamDomain, pending);
-
   try {
-    return await pending;
+    const entry = await fetchJwks(teamDomain);
+    jwksCache.set(teamDomain, entry);
+    return entry;
   } catch (err) {
     // Serve a stale-but-valid key set rather than locking everyone out when the
     // certs endpoint blips.
