@@ -2,7 +2,7 @@ packages:
   - "packages/*"
   - "apps/*"
 overrides:
-  'css-select@5>css-what': ^8.1.0
+  'vite-prerender-plugin@0.5.13>node-html-parser': 9.0.22
   markdown-it: 14.3.3
   nanoid: 3.3.18
   source-map-js: 1.2.2
