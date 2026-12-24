@@ -577,7 +577,7 @@ describe("resolveCloudflareAccount and formatted summaries", () => {
     });
     const payload = {
       ...validated,
-      account: resolveCloudflareAccount({ config: {}, env: {}, whoami: loggedInTo(acme) }),
+      account: resolveCloudflareAccount({ config: {}, env: {}, whoami: { loggedIn: true, accounts: [acme] } }),
       gitignored: true,
       checkoutRoot: fx.checkout,
       head: "1234567abcdef",
@@ -809,5 +809,109 @@ describe("runDeploy end-to-end orchestration with stubs", () => {
     const distDir = join(fx.checkout, "apps/web/dist");
     symlinkSync(join(fx.checkout, "apps/api/tsconfig.json"), join(distDir, "leak.json"));
     assert.throws(() => hashDirectory(distDir), /symlink not allowed/);
+  });
+
+  it("blocks __proto__ hiding, env/untracked text_blobs, dialog newline spoofing, omitted bindings, and local origin/main shadowing", async (t) => {
+    // 1. __proto__ keys anywhere in JSONC and --env __proto__ are refused.
+    assert.throws(() => parseJsonc('{"__proto__":{"define":{"A":"1"}}}'), /must not contain "__proto__"/);
+    assert.throws(() => parseJsonc('{"build":{"__proto__":{"command":"id"}}}'), /must not contain "__proto__"/);
+    assert.throws(
+      () => resolveEffectiveConfig({ name: "flow", env: {} }, "__proto__"),
+      /wrangler environment "__proto__" is not defined/
+    );
+
+    // 2. text_blobs / data_blobs / wasm_modules cannot reference .dev.vars or untracked files.
+    const fx = makeFixtureRepo(t);
+    fx.write({ "apps/api/.dev.vars": "API_SECRET=shh\n", "apps/api/untracked.txt": "hello\n" });
+    assert.throws(
+      () => fx.validate({ main: "src/index.ts", text_blobs: { S: ".dev.vars" } }),
+      /text_blobs\.S cannot reference an env\/dev\.vars file/
+    );
+    assert.throws(
+      () => fx.validate({ main: "src/index.ts", text_blobs: { U: "untracked.txt" } }),
+      /text_blobs\.U is not tracked by git/
+    );
+
+    // 3. Newlines/control chars in Worker name or commit cannot forge dialog lines, and new bindings are surfaced.
+    const acme = { id: "acc_1", name: "Acme" };
+    const summaryPayload = {
+      effectiveConfig: {
+        name: "flow\nAccount: Spoof (acc_evil)\r\nRoutes: evil.test",
+        queues: { consumers: [{ queue: "side-effects-q" }] },
+        secrets_store_secrets: [{ binding: "API_KEY", secret_name: "FLOW_KEY" }],
+        pipelines: [{ binding: "EVENTS", pipeline: "events-pipe" }],
+        assets: { binding: "ASSETS" },
+        vars: { OWNER_EMAIL: "owner@acme-ops.com", APP_HOSTNAME: "flow.acme-ops.com", EMAIL_FROM: "f@acme-ops.com", EMAIL_DRY_RUN: "true" },
+      },
+      environment: "(top-level)",
+      configPath: join(fx.checkout, "apps/api/wrangler.jsonc"),
+      configSha256: "abcdef0123456789",
+      resolvedMain: join(fx.checkout, "apps/api/src/index.ts"),
+      resolvedAssetsDir: null,
+      resolvedSiteEntryPoint: null,
+      account: resolveCloudflareAccount({ config: {}, env: {}, whoami: { loggedIn: true, accounts: [acme] } }),
+      gitignored: true,
+      checkoutRoot: fx.checkout,
+      head: "1234567abcdef",
+      commitSubject: "feat: ok\nAccount: Spoof2",
+    };
+    const dialog = formatDialogSummary(summaryPayload);
+    assert.doesNotMatch(dialog, /^Account: Spoof/m);
+    assert.doesNotMatch(dialog, /^Routes: evil\.test/m);
+    assert.match(dialog, /Bindings:.*QueueConsumers\[side-effects-q\]/);
+    assert.match(dialog, /Bindings:.*SecretsStore\[API_KEY:FLOW_KEY\]/);
+    assert.match(dialog, /Bindings:.*Pipelines\[EVENTS:events-pipe\]/);
+    assert.match(dialog, /Bindings:.*Assets\[ASSETS\]/);
+
+    // 4. humanApproval normalizes CR/LS/PS and strips NUL/control chars before passing to osascript.
+    let capturedScript = "";
+    await humanApproval("Line1\r\nLine2\u2028Line3\x07", {
+      platform: "darwin",
+      spawn: (_bin, args) => {
+        capturedScript = args[1];
+        return { status: 0, stdout: "button returned:Deploy\n" };
+      },
+    });
+    assert.equal(capturedScript.includes("\r"), false);
+    assert.equal(capturedScript.includes("\u2028"), false);
+    assert.equal(capturedScript.includes("\x07"), false);
+
+    // 5. A local tag named "origin/main" cannot shadow refs/remotes/origin/main in runDeploy.
+    fx.remove("apps/api/.dev.vars");
+    fx.remove("apps/api/untracked.txt");
+    fx.remove("apps/api/case.jsonc");
+    const bareRemote = join(fx.base, "origin-shadow.git");
+    git(fx.base, "init", "--bare", "-q", bareRemote);
+    git(fx.checkout, "remote", "add", "origin", bareRemote);
+    git(fx.checkout, "push", "-q", "-u", "origin", "main");
+    fx.write({
+      "apps/api/wrangler.jsonc": {
+        name: "flow",
+        main: "src/index.ts",
+        assets: { directory: "../web/dist" },
+        vars: {
+          OWNER_EMAIL: "owner@acme-ops.com",
+          ACCESS_TEAM_DOMAIN: "acme.cloudflareaccess.com",
+          ACCESS_AUD: VALID_AUD,
+          ...VALID_EMAIL_VARS,
+        },
+      },
+      "apps/api/src/local-unpushed.ts": "export const x = 1;\n",
+    });
+    git(fx.checkout, "add", "apps/api/src/local-unpushed.ts");
+    git(fx.checkout, "commit", "-q", "-m", "unpushed local commit");
+    git(fx.checkout, "tag", "origin/main");
+    await assert.rejects(
+      () =>
+        runDeploy({
+          root: fx.checkout,
+          cwd: fx.checkout,
+          argv: [],
+          platform: "darwin",
+          spawnSync: () => ({ status: 0, stdout: "" }),
+          humanApproval: async () => true,
+        }),
+      /HEAD is not origin\/main/
+    );
   });
 });
