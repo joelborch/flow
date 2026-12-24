@@ -1,6 +1,5 @@
-// Chronological thread with markdown bodies, plus the
-// composer. The store has no comments signal, so the panel owns the list and
-// hands us an optimistic appender.
+// Chronological thread with markdown bodies, plus the composer. The panel reads
+// the thread from the store and hands us an optimistic appender.
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { Comment } from "@flow/shared";
 import { me } from "../store/index.js";
@@ -10,22 +9,13 @@ import { Avatar, MailIcon, SectionLabel } from "../shell/ui.js";
 import { Markdown } from "./markdown.js";
 import { isSubmitChord, useAutogrow } from "./autogrow.js";
 
-/** "api" and "mcp" are a person's own key, which in practice is their agent.
- *  Comments from before `via` was recorded (null, or absent) read as human. */
-export function isAgentComment(comment: Comment): boolean {
-  return comment.via === "api" || comment.via === "mcp";
-}
-
 /** The line under an emailed comment: who got it and where delivery stands. */
-export function EmailedNote({ comment }: { comment: Comment }) {
-  if (comment.emailTo === null || comment.emailTo === undefined) return null;
+function EmailedNote({ comment }: { comment: Comment }) {
+  if (comment.emailTo == null) return null;
   const failed = comment.emailStatus === "failed";
-  const label =
-    comment.emailStatus === "sent"
-      ? `Emailed to ${comment.emailTo}`
-      : failed
-        ? `Email to ${comment.emailTo} failed`
-        : `Sending to ${comment.emailTo}…`;
+  let label = `Sending to ${comment.emailTo}…`;
+  if (comment.emailStatus === "sent") label = `Emailed to ${comment.emailTo}`;
+  if (failed) label = `Email to ${comment.emailTo} failed`;
   return (
     <div
       class={`mt-1 flex items-center gap-1 text-[12px] ${failed ? "text-danger" : "text-faint"}`}
@@ -54,17 +44,16 @@ export function Comments({ comments }: { comments: Comment[] }) {
         <ul class="space-y-4">
           {rows.map((c) => {
             const author = userById(c.authorId);
-            const agent = isAgentComment(c);
+            // "api" and "mcp" are a person's own key, which in practice is their
+            // agent. Comments from before `via` was recorded (null, or absent)
+            // read as human.
+            const agent = c.via === "api" || c.via === "mcp";
             return (
               <li key={c.id} class="flex gap-2.5">
                 {/* Imported threads reference authors who were never imported,
                     so the placeholder has to read as an unknown person rather
                     than as the "unassigned" slot it shares a glyph with. */}
-                <Avatar
-                  user={author}
-                  size="md"
-                  {...(author ? {} : { title: "Unknown author" })}
-                />
+                <Avatar user={author} size="md" title={author ? undefined : "Unknown author"} />
                 <div class="min-w-0 flex-1">
                   <div class="flex items-baseline gap-2">
                     <span class="text-[13px] font-medium text-text">{author?.name ?? "Unknown"}</span>
@@ -104,14 +93,12 @@ export function CommentComposer({
   const [body, setBody] = useState("");
   const [sending, setSending] = useState(false);
   const ref = useRef<HTMLTextAreaElement>(null);
-  useAutogrow(ref, body, { min: 38, max: 220 });
+  useAutogrow(ref, body, 38, 220);
 
   useEffect(() => {
     if (focusNonce === undefined) return;
-    const el = ref.current;
-    if (!el) return;
-    el.focus();
-    el.scrollIntoView({ block: "nearest" });
+    ref.current?.focus();
+    ref.current?.scrollIntoView({ block: "nearest" });
   }, [focusNonce]);
 
   const send = async () => {
@@ -119,13 +106,10 @@ export function CommentComposer({
     if (!text || sending) return;
     setSending(true);
     setBody("");
-    try {
-      // The store has already toasted a failure; put the words back so they
-      // can retry, unless a new draft has been started in the meantime.
-      if (!(await onSend(text))) setBody((cur) => (cur === "" ? body : cur));
-    } finally {
-      setSending(false);
-    }
+    // The store has already toasted a failure; put the words back so they
+    // can retry, unless a new draft has been started in the meantime.
+    if (!(await onSend(text))) setBody((cur) => (cur === "" ? body : cur));
+    setSending(false);
   };
 
   return (
@@ -138,7 +122,7 @@ export function CommentComposer({
             value={body}
             rows={1}
             placeholder="Write a comment… markdown works"
-            onInput={(e) => setBody((e.currentTarget as HTMLTextAreaElement).value)}
+            onInput={(e) => setBody(e.currentTarget.value)}
             onKeyDown={(e) => {
               if (isSubmitChord(e)) {
                 e.preventDefault();

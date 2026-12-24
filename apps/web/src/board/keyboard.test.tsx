@@ -1,11 +1,11 @@
 // @vitest-environment happy-dom
-import { render } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { api } from "../lib/api.js";
 import { demoTaskDetail } from "../lib/demo.js";
 import { devSnapshot } from "../lib/dev-snapshot.js";
 import { closeTask, openList, openTaskId } from "../shell/nav.js";
+import { mountEach, root, show } from "../shell/testkit.js";
 import { invalidateBootCache } from "../store/apply.js";
 import { applyDeltas, hydrate, me, tasks } from "../store/index.js";
 import { clearFilters } from "./filters.js";
@@ -18,10 +18,9 @@ const cards = ["a", "b", "c"].map((id, position) => ({
   ...snapshot.tasks[0]!, id, position, listId: list.id, statusId: list.statuses[0]!.id,
   snoozedUntil: null, assigneeId: null,
 }));
-const root = document.createElement("div");
+mountEach();
 
-beforeEach(async () => {
-  document.body.append(root);
+beforeEach(() => {
   openList(list.spaceId, list.id);
   me.value = user;
   hydrate({ ...snapshot, tasks: cards, subtasks: [] });
@@ -29,21 +28,23 @@ beforeEach(async () => {
     ...demoTaskDetail(tasks.peek().get(taskId)!, [], snapshot.users).task,
     assigneeId: assigneeId ?? null,
   }));
-  await act(() => render(<Board listId={list.id} />, root));
-  const first = root.querySelector<HTMLElement>('[data-task-id="a"]')!;
+  show(<Board listId={list.id} />);
+  const first = card("a");
   first.dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
   first.dispatchEvent(new PointerEvent("pointerleave", { pointerType: "mouse" }));
   first.focus();
 });
 
-afterEach(async () => {
-  await act(() => render(null, root));
-  root.remove();
+afterEach(() => {
   closeTask();
   clearFilters();
   invalidateBootCache();
   vi.restoreAllMocks();
 });
+
+function card(id: string): HTMLElement {
+  return root.querySelector<HTMLElement>(`[data-task-id="${id}"]`)!;
+}
 
 function press(key: string) {
   return act(() => {
@@ -53,14 +54,18 @@ function press(key: string) {
 
 function tabToSecond() {
   // happy-dom doesn't perform Tab's default focus traversal.
-  root.querySelector<HTMLElement>('[data-task-id="b"]')!.focus();
+  card("b").focus();
 }
 
-it("opens only the tabbed-to card after hovering a different card", async () => {
+it.each([
+  { target: "the tabbed-to card, though another was hovered", moves: [], opens: "b" },
+  { target: "the card J moves to from Tab focus", moves: ["j"], opens: "c" },
+])("opens only $target", async ({ moves, opens }) => {
   tabToSecond();
+  for (const key of moves) await press(key);
   const push = vi.spyOn(history, "pushState");
   await press("Enter");
-  expect(openTaskId.value).toBe("b");
+  expect(openTaskId.value).toBe(opens);
   expect(push).toHaveBeenCalledTimes(1);
 });
 
@@ -96,15 +101,6 @@ it("keeps explicit selection for I while Enter follows focus", async () => {
   expect(api.updateTask).toHaveBeenCalledExactlyOnceWith({ taskId: "a", assigneeId: user.id });
   await press("Enter");
   expect(openTaskId.value).toBe("b");
-});
-
-it("lets keyboard navigation advance from Tab focus without opening an intermediate task", async () => {
-  tabToSecond();
-  await press("j");
-  const push = vi.spyOn(history, "pushState");
-  await press("Enter");
-  expect(openTaskId.value).toBe("c");
-  expect(push).toHaveBeenCalledTimes(1);
 });
 
 it.each(["Enter", " "])("keeps %j activation after Escape clears the highlight", async (key) => {

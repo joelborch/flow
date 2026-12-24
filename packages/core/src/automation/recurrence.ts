@@ -1,13 +1,6 @@
 import type { CalendarRecurrence } from "@flow/shared";
 
-interface LocalParts {
-  year: number;
-  month: number;
-  day: number;
-  hour: number;
-  minute: number;
-  second: number;
-}
+type LocalParts = Record<"year" | "month" | "day" | "hour" | "minute" | "second", number>;
 
 const formatters = new Map<string, Intl.DateTimeFormat>();
 
@@ -28,21 +21,10 @@ function formatter(timeZone: string): Intl.DateTimeFormat {
   return created;
 }
 
+/** Throws a RangeError for an unknown zone, so a malformed rule fails its action visibly. */
 function localParts(epochMs: number, timeZone: string): LocalParts {
-  const values = Object.fromEntries(
-    formatter(timeZone)
-      .formatToParts(new Date(epochMs))
-      .filter((part) => part.type !== "literal")
-      .map((part) => [part.type, Number(part.value)])
-  );
-  return {
-    year: values.year,
-    month: values.month,
-    day: values.day,
-    hour: values.hour,
-    minute: values.minute,
-    second: values.second,
-  } as LocalParts;
+  const parts = formatter(timeZone).formatToParts(new Date(epochMs));
+  return Object.fromEntries(parts.map((part) => [part.type, Number(part.value)])) as LocalParts;
 }
 
 function localAsUtc(parts: LocalParts): number {
@@ -76,14 +58,20 @@ function daysInMonth(year: number, month: number): number {
 }
 
 function addDays(parts: LocalParts, days: number): LocalParts {
-  const value = new Date(localAsUtc(parts));
-  value.setUTCDate(value.getUTCDate() + days);
+  const value = new Date(localAsUtc({ ...parts, day: parts.day + days }));
   return {
     ...parts,
     year: value.getUTCFullYear(),
     month: value.getUTCMonth() + 1,
     day: value.getUTCDate(),
   };
+}
+
+/** The date itself, or the Monday after when it falls on a weekend. */
+function skipWeekend(parts: LocalParts): LocalParts {
+  const weekday = new Date(localAsUtc(parts)).getUTCDay();
+  if (weekday === 6) return addDays(parts, 2);
+  return weekday === 0 ? addDays(parts, 1) : parts;
 }
 
 function addMonths(parts: LocalParts, months: number): LocalParts {
@@ -93,9 +81,17 @@ function addMonths(parts: LocalParts, months: number): LocalParts {
   return { ...parts, year, month, day: Math.min(parts.day, daysInMonth(year, month)) };
 }
 
-function addYears(parts: LocalParts, years: number): LocalParts {
-  const year = parts.year + years;
-  return { ...parts, year, day: Math.min(parts.day, daysInMonth(year, parts.month)) };
+function nextOccurrence(current: LocalParts, recurrence: CalendarRecurrence): LocalParts {
+  switch (recurrence.kind) {
+    case "weekdays":
+      return skipWeekend(addDays(current, 1));
+    case "weekly":
+      return addDays(current, 7 * recurrence.interval);
+    case "monthly":
+      return addMonths(current, recurrence.interval);
+    case "yearly":
+      return addMonths(current, 12 * recurrence.interval);
+  }
 }
 
 export function nextRecurringDue(
@@ -103,29 +99,7 @@ export function nextRecurringDue(
   recurrence: CalendarRecurrence,
   timeZone: string
 ): number {
-  // Validate the zone up front so a malformed rule fails its action visibly.
-  formatter(timeZone).format(new Date(currentDueMs));
-  const current = localParts(currentDueMs, timeZone);
-  let next: LocalParts;
-  switch (recurrence.kind) {
-    case "weekdays": {
-      next = addDays(current, 1);
-      while ([0, 6].includes(new Date(localAsUtc(next)).getUTCDay())) {
-        next = addDays(next, 1);
-      }
-      break;
-    }
-    case "weekly":
-      next = addDays(current, 7 * recurrence.interval);
-      break;
-    case "monthly":
-      next = addMonths(current, recurrence.interval);
-      break;
-    case "yearly":
-      next = addYears(current, recurrence.interval);
-      break;
-  }
-  return epochForLocal(next, timeZone);
+  return epochForLocal(nextOccurrence(localParts(currentDueMs, timeZone), recurrence), timeZone);
 }
 
 /**
@@ -142,12 +116,9 @@ export function dueDateWithCutoff(
   timeZone: string,
   businessDays: boolean
 ): number {
-  formatter(timeZone).format(new Date(nowMs));
   const now = localParts(nowMs, timeZone);
   let due: LocalParts = { ...now, hour: 12, minute: 0, second: 0 };
   if (now.hour >= cutoffHour) due = addDays(due, 1);
-  if (businessDays) {
-    while ([0, 6].includes(new Date(localAsUtc(due)).getUTCDay())) due = addDays(due, 1);
-  }
+  if (businessDays) due = skipWeekend(due);
   return epochForLocal(due, timeZone);
 }

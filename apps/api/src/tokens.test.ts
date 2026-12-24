@@ -4,7 +4,7 @@ import {
   base64UrlDecode,
   base64UrlEncode,
   generateApiToken,
-  hashToken,
+  sha256Hex,
   looksLikeApiToken,
   parseBearer,
 } from "./tokens.js";
@@ -39,65 +39,62 @@ describe("generateApiToken", () => {
     expect(tokens.size).toBe(200);
   });
 
-  it("rejects credentials that are not workspace api keys", () => {
-    // Inbound-webhook tokens are minted by the DO under its own prefix and must
-    // never satisfy the api-key pre-filter.
-    expect(looksLikeApiToken("inb_Yk3vQ8mLp2ZxW9nR4tJ7bH5cF1dG6sA0eK")).toBe(false);
-    expect(looksLikeApiToken("flow_short")).toBe(false);
-    expect(looksLikeApiToken("")).toBe(false);
-  });
+  // Inbound-webhook tokens are minted by the DO under its own prefix and must
+  // never satisfy the api-key pre-filter.
+  it.each(["inb_Yk3vQ8mLp2ZxW9nR4tJ7bH5cF1dG6sA0eK", "flow_short", ""])(
+    "rejects a credential that is not a workspace api key: %j",
+    (credential) => {
+      expect(looksLikeApiToken(credential)).toBe(false);
+    }
+  );
 });
 
-describe("hashToken", () => {
+describe("sha256Hex", () => {
   it("matches a known sha256 vector", async () => {
     // sha256("abc")
-    expect(await hashToken("abc")).toBe(
+    expect(await sha256Hex("abc")).toBe(
       "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
   });
 
   it("is 64 lowercase hex chars", async () => {
-    expect(await hashToken(generateApiToken())).toMatch(/^[0-9a-f]{64}$/);
+    expect(await sha256Hex(generateApiToken())).toMatch(/^[0-9a-f]{64}$/);
   });
 
   it("is stable for the same token and different across tokens", async () => {
     const token = generateApiToken();
-    expect(await hashToken(token)).toBe(await hashToken(token));
-    expect(await hashToken(token)).not.toBe(await hashToken(generateApiToken()));
+    expect(await sha256Hex(token)).toBe(await sha256Hex(token));
+    expect(await sha256Hex(token)).not.toBe(await sha256Hex(generateApiToken()));
   });
 
   it("is sensitive to a single-character change", async () => {
-    expect(await hashToken("flow_aaaa")).not.toBe(await hashToken("flow_aaab"));
+    expect(await sha256Hex("flow_aaaa")).not.toBe(await sha256Hex("flow_aaab"));
   });
 });
 
 describe("parseBearer", () => {
-  it("extracts the credential", () => {
-    expect(parseBearer("Bearer flow_abc")).toBe("flow_abc");
-  });
-
-  it("is case-insensitive on the scheme and tolerates extra whitespace", () => {
-    expect(parseBearer("  bearer   flow_abc  ")).toBe("flow_abc");
-    expect(parseBearer("BEARER flow_abc")).toBe("flow_abc");
-  });
-
-  it("returns null for a missing, empty or non-Bearer header", () => {
-    expect(parseBearer(undefined)).toBeNull();
-    expect(parseBearer(null)).toBeNull();
-    expect(parseBearer("")).toBeNull();
-    expect(parseBearer("Basic dXNlcjpwYXNz")).toBeNull();
-    expect(parseBearer("Bearer")).toBeNull();
-    expect(parseBearer("Bearer    ")).toBeNull();
+  it.each([
+    ["extracts the credential", "Bearer flow_abc", "flow_abc"],
+    ["tolerates extra whitespace", "  bearer   flow_abc  ", "flow_abc"],
+    ["is case-insensitive on the scheme", "BEARER flow_abc", "flow_abc"],
+    ["is null for a missing header", undefined, null],
+    ["is null for a null header", null, null],
+    ["is null for an empty header", "", null],
+    ["is null for another scheme", "Basic dXNlcjpwYXNz", null],
+    ["is null for a scheme with no credential", "Bearer", null],
+    ["is null for a scheme with only spaces after it", "Bearer    ", null],
+  ])("%s", (_what, header, credential) => {
+    expect(parseBearer(header)).toBe(credential);
   });
 });
 
 describe("normalizeTeamDomain", () => {
-  it("strips scheme and trailing slashes", () => {
-    expect(normalizeTeamDomain("https://acme.cloudflareaccess.com/")).toBe(
-      "acme.cloudflareaccess.com"
-    );
-    expect(normalizeTeamDomain("acme.cloudflareaccess.com")).toBe("acme.cloudflareaccess.com");
-  });
+  it.each(["https://acme.cloudflareaccess.com/", "acme.cloudflareaccess.com"])(
+    "strips scheme and trailing slashes from %s",
+    (domain) => {
+      expect(normalizeTeamDomain(domain)).toBe("acme.cloudflareaccess.com");
+    }
+  );
 
   it("rejects an unset value rather than fetching a bogus URL", () => {
     expect(() => normalizeTeamDomain("   ")).toThrow(AccessJwtError);
@@ -109,62 +106,42 @@ describe("validateClaims", () => {
   const aud = "deadbeef";
   const now = 1_800_000_000_000; // fixed clock
   const nowS = Math.floor(now / 1000);
-  const valid = {
-    aud: [aud],
-    iss: `https://${team}`,
-    email: "Alice@Example.com",
-    sub: "u1",
-    exp: nowS + 600,
-    iat: nowS - 10,
-  };
-
-  it("accepts a well-formed token and lowercases the email", () => {
-    const claims = validateClaims(valid, team, aud, now);
-    expect(claims.email).toBe("alice@example.com");
-    expect(claims.aud).toEqual([aud]);
-  });
-
-  it("accepts a string aud as well as an array", () => {
-    expect(validateClaims({ ...valid, aud }, team, aud, now).email).toBeTruthy();
-  });
-
-  it("rejects a token minted for a different application", () => {
-    expect(() => validateClaims({ ...valid, aud: ["other"] }, team, aud, now)).toThrow(
-      /audience does not match/
+  const validate = (over: Record<string, unknown>) =>
+    validateClaims(
+      {
+        aud: [aud],
+        iss: `https://${team}`,
+        email: "Alice@Example.com",
+        sub: "u1",
+        exp: nowS + 600,
+        iat: nowS - 10,
+        ...over,
+      },
+      team,
+      aud,
+      now
     );
-  });
 
-  it("rejects a token from a different team domain", () => {
-    expect(() =>
-      validateClaims({ ...valid, iss: "https://evil.cloudflareaccess.com" }, team, aud, now)
-    ).toThrow(/is not https:\/\/acme/);
-  });
-
-  it("tolerates a trailing slash on the issuer", () => {
-    expect(validateClaims({ ...valid, iss: `https://${team}/` }, team, aud, now).email).toBeTruthy();
-  });
-
-  it("rejects an expired token but allows for small clock skew", () => {
-    expect(() => validateClaims({ ...valid, exp: nowS - 3600 }, team, aud, now)).toThrow(
-      /has expired/
-    );
+  // The email always comes back lowercased.
+  it.each([
+    ["a well-formed token", {}],
+    ["a string aud as well as an array", { aud }],
+    ["a trailing slash on the issuer", { iss: `https://${team}/` }],
     // 30s past exp is within the 60s skew allowance.
-    expect(validateClaims({ ...valid, exp: nowS - 30 }, team, aud, now).email).toBeTruthy();
+    ["a small clock skew past exp", { exp: nowS - 30 }],
+  ])("accepts %s", (_what, over) => {
+    expect(validate(over)).toEqual({ email: "alice@example.com", aud: [aud] });
   });
 
-  it("rejects a token with no exp at all", () => {
-    const { exp: _exp, ...noExp } = valid;
-    expect(() => validateClaims(noExp, team, aud, now)).toThrow(/no exp claim/);
-  });
-
-  it("rejects a not-yet-valid token", () => {
-    expect(() => validateClaims({ ...valid, nbf: nowS + 3600 }, team, aud, now)).toThrow(
-      /not valid yet/
-    );
-  });
-
-  it("rejects a token with no email — service tokens are not users", () => {
-    const { email: _email, ...noEmail } = valid;
-    expect(() => validateClaims(noEmail, team, aud, now)).toThrow(/no email claim/);
+  it.each([
+    ["minted for a different application", { aud: ["other"] }, /audience does not match/],
+    ["from a different team domain", { iss: "https://evil.cloudflareaccess.com" }, /is not https:\/\/acme/],
+    ["that has expired", { exp: nowS - 3600 }, /has expired/],
+    ["with no exp at all", { exp: undefined }, /no exp claim/],
+    ["that is not yet valid", { nbf: nowS + 3600 }, /not valid yet/],
+    // Service tokens are not users.
+    ["with no email", { email: undefined }, /no email claim/],
+  ])("rejects a token %s", (_what, over, reason) => {
+    expect(() => validate(over)).toThrow(reason);
   });
 });

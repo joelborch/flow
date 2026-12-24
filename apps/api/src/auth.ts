@@ -1,6 +1,6 @@
 /// <reference types="@cloudflare/workers-types" />
 import type { Context, MiddlewareHandler } from "hono";
-import type { Actor, User } from "@flow/shared";
+import type { Actor, Role, User } from "@flow/shared";
 import { ACCESS_JWT_HEADER, AccessJwtError, verifyAccessJwt } from "./access-jwt.js";
 import { findApiKeyByName, findUserByEmail, resolveMemberEmail, workspace } from "./do.js";
 import {
@@ -11,7 +11,7 @@ import {
   type Env,
 } from "./env.js";
 import { forbidden, unauthorized } from "./errors.js";
-import { hashToken, looksLikeApiToken, parseBearer } from "./tokens.js";
+import { sha256Hex, looksLikeApiToken, parseBearer } from "./tokens.js";
 
 /**
  * Two ways in:
@@ -31,9 +31,10 @@ import { hashToken, looksLikeApiToken, parseBearer } from "./tokens.js";
 
 /** Paths that skip this middleware entirely. */
 export function isPublicPath(pathname: string): boolean {
-  if (pathname === "/api/health" || pathname === "/api/setup") return true;
-  if (pathname === "/api/inbound" || pathname.startsWith("/api/inbound/")) return true;
-  return false;
+  return (
+    ["/api/health", "/api/setup", "/api/inbound"].includes(pathname) ||
+    pathname.startsWith("/api/inbound/")
+  );
 }
 
 /**
@@ -53,8 +54,8 @@ export function signInMode(
   return /^[0-9a-f]{64}$/i.test(aud) && teamSet ? "access" : "unconfigured";
 }
 
-function actorForUi(user: User): Actor {
-  return { userId: user.id, via: "ui", apiKeyId: null, automationRuleId: null };
+function actorFor(user: User, via: Actor["via"], apiKeyId: string | null = null): Actor {
+  return { userId: user.id, via, apiKeyId, automationRuleId: null };
 }
 
 /** Bearer-token path. Returns null when the header is absent or not ours. */
@@ -62,7 +63,7 @@ async function authenticateApiKey(
   c: Context<AppEnv>,
   token: string
 ): Promise<AuthContext> {
-  const tokenHash = await hashToken(token);
+  const tokenHash = await sha256Hex(token);
   // resolveApiKey stamps lastUsedAt itself, inside the same DO turn — no audit
   // row, no delta, and no second round-trip from here to throttle.
   const found = await workspace(c.env).resolveApiKey(tokenHash);
@@ -75,12 +76,7 @@ async function authenticateApiKey(
   return {
     user: found.user,
     apiKey: found.key,
-    actor: {
-      userId: found.user.id,
-      via,
-      apiKeyId: found.key.id,
-      automationRuleId: null,
-    },
+    actor: actorFor(found.user, via, found.key.id),
   };
 }
 
@@ -88,12 +84,12 @@ async function authenticateApiKey(
 async function authenticateAccess(
   c: Context<AppEnv>,
   jwt: string,
-  audience = c.env.ACCESS_AUD
+  audience = c.env.ACCESS_AUD,
+  via: Actor["via"] = "ui"
 ): Promise<AuthContext> {
   let email: string;
   try {
-    const claims = await verifyAccessJwt(jwt, c.env.ACCESS_TEAM_DOMAIN, audience);
-    email = claims.email;
+    ({ email } = await verifyAccessJwt(jwt, c.env.ACCESS_TEAM_DOMAIN, audience));
   } catch (err) {
     if (err instanceof AccessJwtError) throw unauthorized(err.message);
     throw err;
@@ -102,7 +98,7 @@ async function authenticateAccess(
   const user = await resolveMemberEmail(c.env, email);
   if (!user) throw forbidden(`${email} is not a member of this workspace`);
   if (user.deactivated) throw forbidden(`${email} has been deactivated`);
-  return { user, apiKey: null, actor: actorForUi(user) };
+  return { user, apiKey: null, actor: actorFor(user, via) };
 }
 
 /**
@@ -119,21 +115,12 @@ async function authenticateDev(c: Context<AppEnv>): Promise<AuthContext> {
     );
   }
   console.log(JSON.stringify({ level: "warn", msg: "DEV_NO_AUTH active", user: user.email }));
-  return { user, apiKey: null, actor: actorForUi(user) };
+  return { user, apiKey: null, actor: actorFor(user, "ui") };
 }
 
 /** Extract the Access JWT from the CF_Authorization cookie, if present. */
-export function readAccessCookie(header: string | undefined): string | null {
-  if (!header) return null;
-  for (const part of header.split(";")) {
-    const eq = part.indexOf("=");
-    if (eq === -1) continue;
-    if (part.slice(0, eq).trim() === "CF_Authorization") {
-      const value = part.slice(eq + 1).trim();
-      return value === "" ? null : value;
-    }
-  }
-  return null;
+function readAccessCookie(header = ""): string | undefined {
+  return /(?:^|;)\s*CF_Authorization\s*=([^;]*)/.exec(header)?.[1]?.trim();
 }
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
@@ -150,7 +137,7 @@ const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
  * the SPA passes on Origin alone. Sec-Fetch-Site covers a request that somehow
  * lacks it; with neither there is no evidence the request came from here.
  */
-export function assertSameOrigin(c: Context<AppEnv>): void {
+function assertSameOrigin(c: Context<AppEnv>): void {
   if (SAFE_METHODS.has(c.req.method.toUpperCase())) return;
 
   const expected = new URL(c.req.url).origin;
@@ -192,8 +179,7 @@ export async function resolveAuth(c: Context<AppEnv>): Promise<AuthContext> {
     ) {
       assertSameOrigin(c);
     }
-    const auth = await authenticateAccess(c, jwt, audience);
-    return { ...auth, actor: { ...auth.actor, via: "mcp" } };
+    return authenticateAccess(c, jwt, audience, "mcp");
   }
   if (bearer !== null) {
     if (!looksLikeApiToken(bearer)) {
@@ -202,23 +188,17 @@ export async function resolveAuth(c: Context<AppEnv>): Promise<AuthContext> {
     return authenticateApiKey(c, bearer);
   }
 
-  // Everything past this point is a credential the browser sends on its own,
-  // so the origin check runs before the (network-bound) JWT verification.
-  const jwt = c.req.header(ACCESS_JWT_HEADER);
-  if (jwt) {
-    assertSameOrigin(c);
-    return authenticateAccess(c, jwt);
-  }
-
-  // Cookie fallback for paths on the Access BYPASS app — /ws above all.
+  // The cookie is a fallback for paths on the Access BYPASS app — /ws above all.
   // Browsers cannot attach headers to a WebSocket upgrade, and Access does not
   // inject its JWT header on bypassed paths, but the CF_Authorization cookie
   // set at login carries the same JWT for the whole domain. Verifying it here
   // is identical in strength to the header path (same JWKS, same AUD).
-  const cookieJwt = readAccessCookie(c.req.header("Cookie"));
-  if (cookieJwt) {
+  const jwt = c.req.header(ACCESS_JWT_HEADER) || readAccessCookie(c.req.header("Cookie"));
+  if (jwt) {
+    // Both are credentials the browser sends on its own, so the origin check
+    // runs before the (network-bound) JWT verification.
     assertSameOrigin(c);
-    return authenticateAccess(c, cookieJwt);
+    return authenticateAccess(c, jwt);
   }
 
   if (isDevNoAuth(c.env)) return authenticateDev(c);
@@ -242,10 +222,14 @@ export function requireAuth(c: Context<AppEnv>): AuthContext {
   return auth;
 }
 
+export function isAdminRole(role: Role): boolean {
+  return role === "owner" || role === "admin";
+}
+
 /** Gate for owner/admin-only routes (api-key management, workspace shape). */
 export function requireAdmin(c: Context<AppEnv>): AuthContext {
   const auth = requireAuth(c);
-  if (auth.user.role !== "owner" && auth.user.role !== "admin") {
+  if (!isAdminRole(auth.user.role)) {
     throw forbidden(
       `this action requires the owner or admin role; ${auth.user.email} is a ${auth.user.role}`
     );
@@ -259,26 +243,14 @@ export function requireAdmin(c: Context<AppEnv>): AuthContext {
  */
 export async function findOwnerActor(env: Env): Promise<{ user: User; actor: Actor } | null> {
   const owner = await findUserByEmail(env, (env.OWNER_EMAIL || "").toLowerCase());
-  if (!owner) return null;
-  return {
-    user: owner,
-    actor: { userId: owner.id, via: "webhook", apiKeyId: null, automationRuleId: null },
-  };
+  return owner && { user: owner, actor: actorFor(owner, "webhook") };
 }
 
 /** Resolve the identity an inbound webhook acts as: the gleap key, else owner. */
 export async function resolveInboundActor(env: Env): Promise<{ user: User; actor: Actor }> {
   const found = await findApiKeyByName(env, ["gleap", "gleap-inbound"]);
   if (found && !found.user.deactivated) {
-    return {
-      user: found.user,
-      actor: {
-        userId: found.user.id,
-        via: "webhook",
-        apiKeyId: found.key.id,
-        automationRuleId: null,
-      },
-    };
+    return { user: found.user, actor: actorFor(found.user, "webhook", found.key.id) };
   }
 
   const owner = await findOwnerActor(env);

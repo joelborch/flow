@@ -1,4 +1,6 @@
 import type { Actor, Role, SpaceVisibility } from "@flow/shared";
+import { type SpaceRow, toSpaceVisibility } from "./rows.js";
+import { column, findAll, firstRow } from "./sql.js";
 
 // ---------------------------------------------------------------------------
 // Per-space permissions.
@@ -40,23 +42,8 @@ export function isPrivilegedDeltaEntity(entity: string): boolean {
   return entity === "automation_rule";
 }
 
-/**
- * Entities that always live under a space. A delta for one of these whose
- * space cannot be resolved (row deleted before the log stored `space_id`)
- * must be treated as potentially-private and withheld from members — fail
- * closed. Workspace-scoped entities (`user`) legitimately have no space and
- * stay visible to everyone.
- */
-export function isSpaceScopedEntity(entity: string): boolean {
-  return (
-    entity === "space" ||
-    entity === "list" ||
-    entity === "task" ||
-    entity === "subtask" ||
-    entity === "comment" ||
-    entity === "attachment"
-  );
-}
+/** Entities that always live under a space. */
+const SPACE_SCOPED_ENTITIES = new Set(["space", "list", "task", "subtask", "comment", "attachment"]);
 
 /**
  * Sentinel space id for a space-scoped delta whose space could not be
@@ -65,6 +52,17 @@ export function isSpaceScopedEntity(entity: string): boolean {
  * privileged users (visibleSpaces === null) still see everything.
  */
 export const UNRESOLVED_SPACE_ID = "__unresolved__";
+
+/**
+ * The space to filter a delta by. One whose space cannot be resolved (row
+ * deleted before the log stored `space_id`) must be treated as
+ * potentially-private and withheld from members — fail closed.
+ * Workspace-scoped entities (`user`) legitimately have no space and stay
+ * visible to everyone.
+ */
+export function filterSpaceId(entity: string, spaceId: string | null): string | null {
+  return spaceId === null && SPACE_SCOPED_ENTITIES.has(entity) ? UNRESOLVED_SPACE_ID : spaceId;
+}
 
 /**
  * May one delta reach one connection? `visibleSpaces` is the connection user's
@@ -130,30 +128,10 @@ export function isSystemActor(actor: Actor): boolean {
 // These live here rather than in the DO class so the rule and the queries that
 // feed it stay side by side. They take `SqlStorage` like ./statuses.ts does.
 
-export interface SpaceAccessRow {
-  [key: string]: SqlStorageValue;
-  id: string;
-  visibility: string;
-}
-
 /** Role for a user id, or null when there is no such user. */
 export function roleOf(sql: SqlStorage, userId: string): Role | null {
   if (userId === "") return null;
-  const row = sql
-    .exec<{ role: string }>("SELECT role FROM users WHERE id = ?", userId)
-    .toArray()[0];
-  return (row?.role as Role | undefined) ?? null;
-}
-
-/** Space ids the user is an explicit member of. */
-export function memberSpaceIds(sql: SqlStorage, userId: string): Set<string> {
-  if (userId === "") return new Set();
-  return new Set(
-    sql
-      .exec<{ space_id: string }>("SELECT space_id FROM space_members WHERE user_id = ?", userId)
-      .toArray()
-      .map((r) => r.space_id)
-  );
+  return firstRow<{ role: Role }>(sql, "SELECT role FROM users WHERE id = ?", userId)?.role ?? null;
 }
 
 /**
@@ -165,52 +143,42 @@ export function memberSpaceIds(sql: SqlStorage, userId: string): Set<string> {
  */
 export function visibleSpaceIds(sql: SqlStorage, userId: string): Set<string> | null {
   if (isPrivilegedRole(roleOf(sql, userId))) return null;
-  const member = memberSpaceIds(sql, userId);
-  const visible = new Set<string>();
-  for (const row of sql
-    .exec<SpaceAccessRow>("SELECT id, visibility FROM spaces")
-    .toArray()) {
-    if (
-      canSeeSpace("member", {
-        visibility: row.visibility === "private" ? "private" : "workspace",
-        isMember: member.has(row.id),
-      })
-    ) {
-      visible.add(row.id);
-    }
-  }
-  return visible;
+  const member = new Set(
+    userId === "" ? [] : column(sql, "SELECT space_id FROM space_members WHERE user_id = ?", userId)
+  );
+  const access = findAll(
+    sql,
+    (row: Pick<SpaceRow, "id" | "visibility">) => ({
+      id: row.id,
+      visibility: toSpaceVisibility(row.visibility),
+      isMember: member.has(row.id),
+    }),
+    "SELECT id, visibility FROM spaces"
+  );
+  return new Set(access.filter((space) => canSeeSpace("member", space)).map((space) => space.id));
 }
 
 /** Ids of the private spaces only. Cheap enough to re-read per broadcast. */
 export function privateSpaceIds(sql: SqlStorage): Set<string> {
-  return new Set(
-    sql
-      .exec<{ id: string }>("SELECT id FROM spaces WHERE visibility = 'private'")
-      .toArray()
-      .map((r) => r.id)
-  );
+  return new Set(column(sql, "SELECT id FROM spaces WHERE visibility = 'private'"));
 }
 
-export function isSpaceMember(sql: SqlStorage, spaceId: string, userId: string): boolean {
-  if (userId === "") return false;
-  return (
-    sql
-      .exec<{ n: number }>(
-        "SELECT COUNT(*) AS n FROM space_members WHERE space_id = ? AND user_id = ?",
-        spaceId,
-        userId
-      )
-      .one().n > 0
-  );
+/** canSeeSpace for one stored space and user, reading `space_members` for the answer. */
+export function userSeesSpace(
+  sql: SqlStorage,
+  user: { id: string; role: Role | null },
+  space: { id: string; visibility: SpaceVisibility }
+): boolean {
+  const isMember =
+    user.id !== "" &&
+    firstRow(sql, "SELECT 1 FROM space_members WHERE space_id = ? AND user_id = ?", space.id, user.id) !== undefined;
+  return canSeeSpace(user.role, { visibility: space.visibility, isMember });
 }
 
 export function listSpaceMemberIds(sql: SqlStorage, spaceId: string): string[] {
-  return sql
-    .exec<{ user_id: string }>(
-      "SELECT user_id FROM space_members WHERE space_id = ? ORDER BY created_at, user_id",
-      spaceId
-    )
-    .toArray()
-    .map((r) => r.user_id);
+  return column(
+    sql,
+    "SELECT user_id FROM space_members WHERE space_id = ? ORDER BY created_at, user_id",
+    spaceId
+  );
 }

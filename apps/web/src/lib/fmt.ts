@@ -1,13 +1,15 @@
 // Small display formatters shared by the board and (optionally) the shell.
 import type { Priority, User } from "@flow/shared";
-import { isSnoozed } from "@flow/shared/primitives";
 
 export function initials(name: string): string {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return "?";
-  const first = parts[0]!;
-  if (parts.length === 1) return first.slice(0, 2).toUpperCase();
-  return (first[0]! + parts[parts.length - 1]![0]!).toUpperCase();
+  const [first, ...rest] = name.trim().split(/\s+/);
+  if (!first) return "?";
+  const last = rest.at(-1);
+  return (last ? first[0]! + last[0]! : first.slice(0, 2)).toUpperCase();
+}
+
+export function firstName(user: Pick<User, "name">): string {
+  return user.name.split(" ")[0]!;
 }
 
 /** Stable per-user hue so an avatar keeps the same colour everywhere. */
@@ -24,10 +26,8 @@ export function visibleTags(tags: readonly string[]): string[] {
 
 const DAY = 86_400_000;
 
-export function startOfDay(ts: number): number {
-  const d = new Date(ts);
-  d.setHours(0, 0, 0, 0);
-  return d.getTime();
+function startOfDay(ts: number): number {
+  return new Date(ts).setHours(0, 0, 0, 0);
 }
 
 /** Whole days from today to `ts` — negative in the past, 0 today. */
@@ -62,34 +62,32 @@ export function isOverdue(ts: number | null, now = Date.now()): boolean {
  * the board un-hides it the moment it is due, and the sweep's delta just
  * confirms what the UI already showed.
  */
-export { isSnoozed };
+export { isSnoozed } from "@flow/shared/primitives";
 
 /** Card chip copy: "zZ Tomorrow", "zZ 12 Mar". */
 export function snoozeLabel(ts: number, now = Date.now()): string {
   return `zZ ${dueLabel(ts, now)}`;
 }
 
+/** `dueLabel` mid-sentence: "Tomorrow" is a common noun there, "Fri" and "12 Mar" are not. */
+export function dueInSentence(ts: number, now = Date.now()): string {
+  const label = dueLabel(ts, now);
+  return Math.abs(daysUntil(ts, now)) <= 1 ? label.toLowerCase() : label;
+}
+
 /** Panel copy: "Snoozed until tomorrow", "Snoozed until Fri", "Snoozed until 12 Mar". */
 export function snoozeUntilLabel(ts: number, now = Date.now()): string {
-  const label = dueLabel(ts, now);
-  // "Tomorrow" is a common noun mid-sentence; "Fri" and "12 Mar" are not.
-  const relative = label === "Today" || label === "Tomorrow" || label === "Yesterday";
-  return `Snoozed until ${relative ? label.toLowerCase() : label}`;
+  return `Snoozed until ${dueInSentence(ts, now)}`;
 }
 
 /** Tomorrow / next Monday at 9am local — the two snooze presets. */
 export function snoozePreset(kind: "tomorrow" | "week", now = Date.now()): number {
   const d = new Date(now);
   d.setHours(9, 0, 0, 0);
-  if (kind === "tomorrow") {
-    d.setDate(d.getDate() + 1);
-    return d.getTime();
-  }
   // Next Monday; a snooze taken on a Monday lands on the following one, never
   // "in a few hours".
   const daysToMonday = ((8 - d.getDay()) % 7) || 7;
-  d.setDate(d.getDate() + daysToMonday);
-  return d.getTime();
+  return d.setDate(d.getDate() + (kind === "tomorrow" ? 1 : daysToMonday));
 }
 
 export const PRIORITY_LABEL: Record<Priority, string> = {

@@ -1,83 +1,43 @@
 import { describe, expect, it } from "vitest";
 import { defaultNotificationPrefs, mergeNotificationPrefs } from "@flow/shared";
 import {
+  type NotificationInput,
+  type NotifyKind,
   PREF_KEY,
-  assignedRecipients,
   notificationTag,
   recipientsFor,
   renderNotification,
-  stakeholderRecipients,
 } from "./notifications.js";
 
 const ACTOR = "us_actor";
 const ALICE = "us_alice";
 const BOB = "us_bob";
+/** Its own people never matter to an assignment: only who it landed on does. */
+const BOBS_TASK = { assigneeId: BOB, createdBy: BOB };
 
 // ---------------------------------------------------------------------------
 // Recipient resolution — the actor is never notified about their own action.
 // ---------------------------------------------------------------------------
 
-describe("assignedRecipients", () => {
-  it("notifies the new assignee", () => {
-    expect(assignedRecipients(ALICE, ACTOR)).toEqual([ALICE]);
+describe("recipientsFor", () => {
+  it.each([
+    ["notifies the new assignee only", ALICE, [ALICE]],
+    ["does not notify me when I assign a task to myself", ACTOR, []],
+    ["notifies nobody when a task is unassigned", null, []],
+  ])("assigned: %s", (_case, newAssignee, recipients) => {
+    expect(recipientsFor("assigned", BOBS_TASK, ACTOR, newAssignee)).toEqual(recipients);
   });
 
-  it("does not notify me when I assign a task to myself", () => {
-    expect(assignedRecipients(ACTOR, ACTOR)).toEqual([]);
-  });
-
-  it("notifies nobody when a task is unassigned", () => {
-    expect(assignedRecipients(null, ACTOR)).toEqual([]);
-  });
-});
-
-describe("stakeholderRecipients (comment / status)", () => {
-  it("notifies the task assignee and creator, minus the actor", () => {
-    // Bob comments on Alice's task that Bob created -> only Alice hears about it.
-    expect(stakeholderRecipients(ALICE, BOB, BOB)).toEqual([ALICE]);
-  });
-
-  it("dedupes when the assignee is also the creator", () => {
-    expect(stakeholderRecipients(ALICE, ALICE, ACTOR)).toEqual([ALICE]);
-  });
-
-  it("drops the actor when they are the assignee", () => {
-    expect(stakeholderRecipients(ACTOR, BOB, ACTOR)).toEqual([BOB]);
-  });
-
-  it("drops the actor when they are the creator", () => {
-    expect(stakeholderRecipients(ALICE, ACTOR, ACTOR)).toEqual([ALICE]);
-  });
-
-  it("skips a null assignee", () => {
-    expect(stakeholderRecipients(null, BOB, ACTOR)).toEqual([BOB]);
-  });
-
-  it("notifies nobody when the actor is the only stakeholder", () => {
-    expect(stakeholderRecipients(ACTOR, ACTOR, ACTOR)).toEqual([]);
-  });
-
-  it("preserves assignee-before-creator order", () => {
-    expect(stakeholderRecipients(ALICE, BOB, ACTOR)).toEqual([ALICE, BOB]);
-  });
-});
-
-describe("recipientsFor dispatch", () => {
-  it("routes assigned to the new assignee only", () => {
-    expect(
-      recipientsFor("assigned", { assigneeId: BOB, creatorId: BOB, newAssigneeId: ALICE }, ACTOR)
-    ).toEqual([ALICE]);
-  });
-
-  it("routes comment to the stakeholders", () => {
-    expect(recipientsFor("comment", { assigneeId: ALICE, creatorId: BOB }, ACTOR)).toEqual([
-      ALICE,
-      BOB,
-    ]);
-  });
-
-  it("routes status to the stakeholders", () => {
-    expect(recipientsFor("status", { assigneeId: ALICE, creatorId: ACTOR }, ACTOR)).toEqual([ALICE]);
+  it.each<[string, NotifyKind, string | null, string, string[]]>([
+    ["drops the actor when they are the assignee", "comment", ACTOR, BOB, [BOB]],
+    ["drops the actor when they are the creator", "comment", ALICE, ACTOR, [ALICE]],
+    ["dedupes when the assignee is also the creator", "comment", ALICE, ALICE, [ALICE]],
+    ["skips a null assignee", "comment", null, BOB, [BOB]],
+    ["notifies nobody when the actor is the only stakeholder", "comment", ACTOR, ACTOR, []],
+    ["reaches both stakeholders, assignee before creator", "comment", ALICE, BOB, [ALICE, BOB]],
+    ["reaches the same stakeholders for a status change", "status", ALICE, ACTOR, [ALICE]],
+  ])("comment / status: %s", (_case, kind, assigneeId, createdBy, recipients) => {
+    expect(recipientsFor(kind, { assigneeId, createdBy }, ACTOR)).toEqual(recipients);
   });
 });
 
@@ -142,44 +102,27 @@ describe("mergeNotificationPrefs", () => {
 // Templates.
 // ---------------------------------------------------------------------------
 
-const URL = "https://flow.example.com/t/tk_123";
-
 describe("templates", () => {
-  it("renders the assignment email", () => {
-    const { subject, body } = renderNotification("assigned", {
-      taskTitle: "Ship the thing",
-      taskUrl: URL,
-      actorName: "Alice",
+  it.each<[NotifyKind, Partial<NotificationInput>, string, string[]]>([
+    ["assigned", {}, "You were assigned: Ship the thing", ["**Alice** assigned you to **Ship the thing**."]],
+    [
+      "comment",
+      { actorName: "Bob", commentBody: "Looks good\nto me" },
+      "New comment on Ship the thing",
+      ["**Bob** commented on **Ship the thing**:", "> Looks good\n> to me"],
+    ],
+    [
+      "status",
+      { statusName: "In Progress" },
+      "Ship the thing moved to In Progress",
+      ["**Alice** moved **Ship the thing** to **In Progress**."],
+    ],
+  ])("renders the %s email", (kind, over, subject, paragraphs) => {
+    const taskUrl = "https://flow.example.com/t/tk_123";
+    expect(renderNotification(kind, { taskTitle: "Ship the thing", taskUrl, actorName: "Alice", ...over })).toEqual({
+      subject,
+      body: [...paragraphs, `[Open the task](${taskUrl})`].join("\n\n"),
     });
-    expect(subject).toBe("You were assigned: Ship the thing");
-    expect(body).toContain("**Alice** assigned you to **Ship the thing**.");
-    expect(body).toContain(`[Open the task](${URL})`);
-  });
-
-  it("renders the comment email with the comment body quoted", () => {
-    const { subject, body } = renderNotification("comment", {
-      taskTitle: "Ship the thing",
-      taskUrl: URL,
-      actorName: "Bob",
-      commentBody: "Looks good\nto me",
-    });
-    expect(subject).toBe("New comment on Ship the thing");
-    expect(body).toContain("**Bob** commented on **Ship the thing**:");
-    expect(body).toContain("> Looks good");
-    expect(body).toContain("> to me");
-    expect(body).toContain(`[Open the task](${URL})`);
-  });
-
-  it("renders the status-change email", () => {
-    const { subject, body } = renderNotification("status", {
-      taskTitle: "Ship the thing",
-      taskUrl: URL,
-      actorName: "Alice",
-      statusName: "In Progress",
-    });
-    expect(subject).toBe("Ship the thing moved to In Progress");
-    expect(body).toContain("**Alice** moved **Ship the thing** to **In Progress**.");
-    expect(body).toContain(`[Open the task](${URL})`);
   });
 });
 

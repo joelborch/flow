@@ -11,7 +11,7 @@ const MIN_GAP = 1e-6;
  */
 export function between(before: number | undefined, after: number | undefined): number | null {
   if (before === undefined && after === undefined) return 0;
-  if (before === undefined) return (after as number) - GAP;
+  if (before === undefined) return after! - GAP;
   if (after === undefined) return before + GAP;
   if (after - before < MIN_GAP) return null;
   return before + (after - before) / 2;
@@ -19,7 +19,5 @@ export function between(before: number | undefined, after: number | undefined): 
 
 /** Position that appends to a column ordered by `position`. */
 export function append(positions: readonly number[]): number {
-  let max = -Infinity;
-  for (const p of positions) if (p > max) max = p;
-  return max === -Infinity ? 0 : max + GAP;
+  return positions.length === 0 ? 0 : Math.max(...positions) + GAP;
 }

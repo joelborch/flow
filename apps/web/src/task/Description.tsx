@@ -15,11 +15,9 @@ export function Description({ task }: { task: StoreTask }) {
   // So there are three states, not two: we have the text (edit it), we know
   // there is none (offer the placeholder immediately — no false "Add a
   // description" flash for a task that does have one), or we are still waiting.
-  const body = task.description;
-  const known = body !== undefined;
-  const text = body ?? "";
+  const known = task.description !== undefined;
+  const text = task.description ?? "";
   const empty = known ? text.trim() === "" : task.hasDescription === false;
-  const waiting = !known && !empty;
 
   const [editing, setEditing] = useState(false);
   const editorHandleRef = useRef<TipTapEditorHandle>(null);
@@ -29,17 +27,7 @@ export function Description({ task }: { task: StoreTask }) {
     if (newText !== text) void updateTask({ taskId: task.id, description: newText });
   };
 
-  const cancel = () => {
-    setEditing(false);
-  };
-
-  const onDoneClick = () => {
-    if (editorHandleRef.current) {
-      editorHandleRef.current.save();
-    } else {
-      setEditing(false);
-    }
-  };
+  const cancel = () => setEditing(false);
 
   return (
     <section>
@@ -54,14 +42,14 @@ export function Description({ task }: { task: StoreTask }) {
               <button
                 type="button"
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={onDoneClick}
+                onClick={() => (editorHandleRef.current?.save ?? cancel)()}
                 class="rounded-md px-1.5 py-0.5 text-[12px] font-medium normal-case tracking-normal text-muted hover:bg-bg hover:text-text"
               >
                 Done
               </button>
             </div>
           ) : (
-            known && text.trim() !== "" && (
+            known && !empty && (
               <button
                 type="button"
                 onClick={() => setEditing(true)}
@@ -94,7 +82,7 @@ export function Description({ task }: { task: StoreTask }) {
             />
           </Suspense>
         </div>
-      ) : waiting ? (
+      ) : !known && !empty ? (
         <div class="-mx-2 space-y-2 px-2 py-2.5" aria-busy="true">
           <div class="h-3 w-3/4 animate-pulse rounded bg-bg" />
           <div class="h-3 w-1/2 animate-pulse rounded bg-bg" />
@@ -115,9 +103,7 @@ export function Description({ task }: { task: StoreTask }) {
           onClick={(e) => {
             // Links, images and checkboxes inside the prose keep their own
             // behaviour; clicking the text itself opens the editor.
-            const el = e.target as HTMLElement | null;
-            if (el && el.closest("a, button, input, pre")) return;
-            setEditing(true);
+            if (!(e.target as Element).closest("a, button, input, pre")) setEditing(true);
           }}
           onKeyDown={(e) => {
             if (e.key === "Enter") {

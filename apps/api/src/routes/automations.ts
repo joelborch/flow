@@ -1,11 +1,11 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { z } from "zod";
-import type { AutomationRunLog } from "@flow/shared";
-import { Id, UpsertAutomationInput } from "@flow/shared";
+import { Id, UpsertAutomationInput, type AutomationRule, type AutomationRunLog } from "@flow/shared";
 import { requireAdmin } from "../auth.js";
 import { workspace } from "../do.js";
 import type { AppEnv } from "../env.js";
-import { notFound, parseOrThrow, readJson } from "../errors.js";
+import { idParam, notFound, parseOrThrow, readInput } from "../errors.js";
+import { suppliedParams } from "./query-params.js";
 
 export const automationRoutes = new Hono<AppEnv>();
 
@@ -20,13 +20,14 @@ export const RunsQuery = z.object({
   limit: z.coerce.number().int().min(1).max(500).default(100),
 });
 
-/** Query params, minus empties so `?before=` is "absent" rather than invalid. */
-function queryOf(url: string): Record<string, string> {
-  const raw: Record<string, string> = {};
-  for (const [key, value] of new URL(url).searchParams) {
-    if (value !== "") raw[key] = value;
-  }
-  return raw;
+function runsQuery(c: Context<AppEnv>): z.infer<typeof RunsQuery> {
+  return parseOrThrow(RunsQuery, suppliedParams(c), "automation runs query params");
+}
+
+async function findRule(c: Context<AppEnv>, ruleId: string): Promise<AutomationRule> {
+  const rule = (await workspace(c.env).listAutomations()).find((r) => r.id === ruleId);
+  if (!rule) throw notFound(`no automation rule ${ruleId}`);
+  return rule;
 }
 
 /**
@@ -51,11 +52,7 @@ automationRoutes.get("/automations", async (c) => {
 
 automationRoutes.get("/automations/:ruleId", async (c) => {
   requireAdmin(c);
-  const ruleId = parseOrThrow(Id, c.req.param("ruleId"), "ruleId");
-  const rules = await workspace(c.env).listAutomations();
-  const rule = rules.find((r) => r.id === ruleId);
-  if (!rule) throw notFound(`no automation rule ${ruleId}`);
-  return c.json(rule);
+  return c.json(await findRule(c, idParam(c, "ruleId")));
 });
 
 /**
@@ -66,57 +63,38 @@ automationRoutes.get("/automations/:ruleId", async (c) => {
  */
 automationRoutes.get("/automation-runs", async (c) => {
   requireAdmin(c);
-  const q = parseOrThrow(RunsQuery, queryOf(c.req.url), "automation runs query params");
-  const runs = await workspace(c.env).listAutomationRuns({
-    ...(q.taskId !== undefined ? { taskId: q.taskId } : {}),
-    ...(q.before !== undefined ? { before: q.before } : {}),
-    limit: q.limit,
-  });
-  return c.json(runsPage(runs, q.limit));
+  const q = runsQuery(c);
+  return c.json(runsPage(await workspace(c.env).listAutomationRuns(q), q.limit));
 });
 
 /** The same log, narrowed to one rule. 404s if the rule does not exist. */
 automationRoutes.get("/automations/:ruleId/runs", async (c) => {
   requireAdmin(c);
-  const ruleId = parseOrThrow(Id, c.req.param("ruleId"), "ruleId");
-  const q = parseOrThrow(RunsQuery, queryOf(c.req.url), "automation runs query params");
-
-  const ws = workspace(c.env);
-  const rules = await ws.listAutomations();
-  const rule = rules.find((r) => r.id === ruleId);
-  if (!rule) throw notFound(`no automation rule ${ruleId}`);
-
-  const runs = await ws.listAutomationRuns({
-    ruleId,
-    ...(q.taskId !== undefined ? { taskId: q.taskId } : {}),
-    ...(q.before !== undefined ? { before: q.before } : {}),
-    limit: q.limit,
-  });
+  const ruleId = idParam(c, "ruleId");
+  const q = runsQuery(c);
+  const rule = await findRule(c, ruleId);
+  const runs = await workspace(c.env).listAutomationRuns({ ruleId, ...q });
   return c.json({ ruleId, ruleName: rule.name, ...runsPage(runs, q.limit) });
 });
 
 /** Create. Rules ship disabled unless the body says otherwise. */
 automationRoutes.post("/automations", async (c) => {
   const auth = requireAdmin(c);
-  const input = parseOrThrow(UpsertAutomationInput, await readJson(c));
+  const input = await readInput(c, UpsertAutomationInput);
   return c.json(await workspace(c.env).upsertAutomation(input, auth.actor), 201);
 });
 
 /** Upsert against a known id. The path id always wins over the body's. */
 automationRoutes.patch("/automations/:ruleId", async (c) => {
   const auth = requireAdmin(c);
-  const ruleId = parseOrThrow(Id, c.req.param("ruleId"), "ruleId");
-  const body = await readJson(c);
-  const input = parseOrThrow(UpsertAutomationInput, {
-    ...(typeof body === "object" && body !== null ? body : {}),
-    id: ruleId,
-  });
+  const ruleId = idParam(c, "ruleId");
+  const input = await readInput(c, UpsertAutomationInput, { id: ruleId });
   return c.json(await workspace(c.env).upsertAutomation(input, auth.actor));
 });
 
 automationRoutes.delete("/automations/:ruleId", async (c) => {
   const auth = requireAdmin(c);
-  const ruleId = parseOrThrow(Id, c.req.param("ruleId"), "ruleId");
+  const ruleId = idParam(c, "ruleId");
   await workspace(c.env).deleteAutomation(ruleId, auth.actor);
   return c.json({ ok: true, deleted: ruleId });
 });

@@ -7,11 +7,10 @@
 // own record of what they were waiting on, and it is theirs to remove.
 
 /** Rows the wake sweep reads: id plus the raw column. */
-export interface SnoozedRow {
-  [key: string]: SqlStorageValue;
+export type SnoozedRow = {
   id: string;
   snoozed_until: number | null;
-}
+};
 
 /**
  * How many parked tasks one sweep pass considers. The sweep runs hourly and a
@@ -29,11 +28,7 @@ export { isSnoozed } from "@flow/shared";
 
 /** Ids whose snooze has run out at `now`, in the order they were read. */
 export function wakeCandidates(rows: readonly SnoozedRow[], now: number): string[] {
-  const out: string[] = [];
-  for (const row of rows) {
-    if (row.snoozed_until !== null && row.snoozed_until <= now) out.push(row.id);
-  }
-  return out;
+  return rows.filter((row) => row.snoozed_until !== null && row.snoozed_until <= now).map((row) => row.id);
 }
 
 /**

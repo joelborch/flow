@@ -2,9 +2,9 @@
 // task panel. These lean on the store's own computed lookup maps rather than
 // re-scanning arrays, and must be called during render so the signal reads
 // register as dependencies.
-import { computed, type ReadonlySignal } from "@preact/signals";
-import type { List, Space, Status, Subtask, User } from "@flow/shared";
-import { isSnoozed } from "../lib/fmt.js";
+import { computed } from "@preact/signals";
+import type { List, Priority, Space, Status, Subtask, User } from "@flow/shared";
+import { PRIORITY_ORDER } from "../lib/fmt.js";
 import {
   listById as listMap, lists, listsBySpace, spaceById as spaceMap, spaces,
   statusById as statusMap, subtasks, tasks, userById as userMap, type StoreTask,
@@ -20,6 +20,11 @@ export function spaceById(spaceId: string | null | undefined): Space | undefined
 
 export function spaceOfList(listId: string | null | undefined): Space | undefined {
   return spaceById(listById(listId)?.spaceId);
+}
+
+/** "Space / List", or an empty string when the store doesn't hold the list. */
+export function breadcrumb(listId: string): string {
+  return [spaceOfList(listId)?.name, listById(listId)?.name].filter(Boolean).join(" / ");
 }
 
 export function userById(userId: string | null | undefined): User | undefined {
@@ -45,122 +50,92 @@ export function isClosed(task: StoreTask): boolean {
   return statusOfTask(task)?.type === "closed";
 }
 
-/** Whose turn a task is: `waitingOn` if set, otherwise the assignee. */
-export function ballHolderId(task: Pick<StoreTask, "waitingOn" | "assigneeId">): string | null {
-  return task.waitingOn ?? task.assigneeId;
+/** Every open task `wanted` picks out. */
+function openTasks(wanted: (task: StoreTask) => boolean): StoreTask[] {
+  return [...tasks.value.values()].filter((task) => wanted(task) && !isClosed(task));
 }
 
-/** Open tasks where it is my turn (`waitingOn ?? assigneeId === meId`), ordered by due date then priority. */
+/** A subtask paired with the open parent task it belongs to. */
+export type OpenSubtask = { subtask: Subtask; parent: StoreTask };
+
+/** Every undone subtask `wanted` picks out. A closed parent retires its
+ *  checklist with it, so those never surface. */
+function openSubtasks(wanted: (subtask: Subtask) => boolean): OpenSubtask[] {
+  return [...subtasks.value.values()].flat().flatMap((subtask) => {
+    if (subtask.done || !wanted(subtask)) return [];
+    const parent = tasks.value.get(subtask.taskId);
+    return parent && !isClosed(parent) ? [{ subtask, parent }] : [];
+  });
+}
+
+/** One row of work: a task, or a subtask on someone's (possibly not mine) task. */
+export type WorkItem = { kind: "task"; task: StoreTask } | ({ kind: "subtask" } & OpenSubtask);
+
+export function asTaskItem(task: StoreTask): WorkItem {
+  return { kind: "task", task };
+}
+
+export function asSubtaskItem(open: OpenSubtask): WorkItem {
+  return { kind: "subtask", ...open };
+}
+
+/** The task or subtask itself, for the fields both carry (id, title, due date, assignee). */
+export function workOf(item: WorkItem): StoreTask | Subtask {
+  return item.kind === "task" ? item.task : item.subtask;
+}
+
+type Sortable = { title: string; dueDate: number | null; priority?: Priority | null };
+
+function byDueDate(a: Sortable, b: Sortable): number {
+  return (a.dueDate ?? Number.MAX_SAFE_INTEGER) - (b.dueDate ?? Number.MAX_SAFE_INTEGER);
+}
+
+function priorityRank({ priority }: Sortable): number {
+  return priority ? PRIORITY_ORDER.indexOf(priority) : PRIORITY_ORDER.length;
+}
+
+/** Due date, then priority (subtasks have none, so they sort after prioritized
+ *  tasks on the same day), then title. */
+export function byUrgency(a: Sortable, b: Sortable): number {
+  return byDueDate(a, b) || priorityRank(a) - priorityRank(b) || a.title.localeCompare(b.title);
+}
+
+/** Open tasks where it is my turn (`waitingOn` if set, otherwise the assignee), ordered by due date then priority. */
 export function myOpenTasks(meId: string | null | undefined): StoreTask[] {
   if (!meId) return [];
-  const rank: Record<string, number> = { urgent: 0, high: 1, normal: 2, low: 3 };
-  const out: StoreTask[] = [];
-  for (const t of tasks.value.values()) {
-    if (ballHolderId(t) === meId && !isClosed(t)) out.push(t);
-  }
-  return out.sort((a, b) => {
-    const ad = a.dueDate ?? Number.MAX_SAFE_INTEGER;
-    const bd = b.dueDate ?? Number.MAX_SAFE_INTEGER;
-    if (ad !== bd) return ad - bd;
-    const ap = a.priority ? (rank[a.priority] ?? 9) : 9;
-    const bp = b.priority ? (rank[b.priority] ?? 9) : 9;
-    if (ap !== bp) return ap - bp;
-    return a.title.localeCompare(b.title);
-  });
+  return openTasks((task) => (task.waitingOn ?? task.assigneeId) === meId).sort(byUrgency);
 }
 
-/** A subtask assigned to me, paired with the open parent task it belongs to. */
-export type MyOpenSubtask = { subtask: Subtask; parent: StoreTask };
-
-/** Assigned to me, not done, on a still-open parent; due date then title.
- *  A closed parent retires its checklist with it, so those never surface. */
-export function myOpenSubtasks(meId: string | null | undefined): MyOpenSubtask[] {
+/** Subtasks assigned to me, not done, on a still-open parent; due date then title. */
+export function myOpenSubtasks(meId: string | null | undefined): OpenSubtask[] {
   if (!meId) return [];
-  const out: MyOpenSubtask[] = [];
-  for (const arr of subtasks.value.values()) {
-    for (const s of arr) {
-      if (s.done || s.assigneeId !== meId) continue;
-      const parent = tasks.value.get(s.taskId);
-      if (!parent || isClosed(parent)) continue;
-      out.push({ subtask: s, parent });
-    }
-  }
-  return out.sort((a, b) => {
-    const ad = a.subtask.dueDate ?? Number.MAX_SAFE_INTEGER;
-    const bd = b.subtask.dueDate ?? Number.MAX_SAFE_INTEGER;
-    if (ad !== bd) return ad - bd;
-    return a.subtask.title.localeCompare(b.subtask.title);
-  });
+  return openSubtasks((subtask) => subtask.assigneeId === meId).sort((a, b) =>
+    byUrgency(a.subtask, b.subtask)
+  );
 }
 
 /** Open work whose current assignee was most recently chosen by me. */
-export type AssignedOutItem =
-  | { kind: "task"; task: StoreTask }
-  | { kind: "subtask"; subtask: Subtask; parent: StoreTask };
-
-export function assignedOutBy(meId: string | null | undefined): AssignedOutItem[] {
+export function assignedOutBy(meId: string | null | undefined): WorkItem[] {
   if (!meId) return [];
-  const out: AssignedOutItem[] = [];
-  for (const task of tasks.value.values()) {
-    if (
-      task.assignedBy === meId &&
-      task.assigneeId !== null &&
-      task.assigneeId !== meId &&
-      task.waitingOn !== meId &&
-      !isClosed(task)
-    ) {
-      out.push({ kind: "task", task });
-    }
-  }
-  for (const arr of subtasks.value.values()) {
-    for (const subtask of arr) {
-      if (
-        subtask.done ||
-        subtask.assignedBy !== meId ||
-        subtask.assigneeId === null ||
-        subtask.assigneeId === meId
-      ) {
-        continue;
-      }
-      const parent = tasks.value.get(subtask.taskId);
-      if (!parent || isClosed(parent)) continue;
-      out.push({ kind: "subtask", subtask, parent });
-    }
-  }
-  return out.sort((a, b) => {
-    const ad = a.kind === "task" ? a.task.dueDate : a.subtask.dueDate;
-    const bd = b.kind === "task" ? b.task.dueDate : b.subtask.dueDate;
-    const due = (ad ?? Number.MAX_SAFE_INTEGER) - (bd ?? Number.MAX_SAFE_INTEGER);
-    if (due !== 0) return due;
-    const aa = a.kind === "task" ? a.task.assignedAt : a.subtask.assignedAt;
-    const ba = b.kind === "task" ? b.task.assignedAt : b.subtask.assignedAt;
-    if (aa !== ba) return (ba ?? 0) - (aa ?? 0);
-    const at = a.kind === "task" ? a.task.title : a.subtask.title;
-    const bt = b.kind === "task" ? b.task.title : b.subtask.title;
-    return at.localeCompare(bt);
+  const delegated = (work: StoreTask | Subtask): boolean =>
+    work.assignedBy === meId && work.assigneeId !== null && work.assigneeId !== meId;
+  const items = [
+    ...openTasks((task) => delegated(task) && task.waitingOn !== meId).map(asTaskItem),
+    ...openSubtasks(delegated).map(asSubtaskItem),
+  ];
+  return items.sort((x, y) => {
+    const a = workOf(x);
+    const b = workOf(y);
+    return byDueDate(a, b) || (b.assignedAt ?? 0) - (a.assignedAt ?? 0) || a.title.localeCompare(b.title);
   });
 }
 
 /** Open tasks I own (`assigneeId === meId`) where it is someone else's turn. */
 export function waitingOnOthersTasks(meId: string | null | undefined): StoreTask[] {
   if (!meId) return [];
-  const out: StoreTask[] = [];
-  for (const task of tasks.value.values()) {
-    if (
-      task.assigneeId === meId &&
-      task.waitingOn != null &&
-      task.waitingOn !== meId &&
-      !isClosed(task)
-    ) {
-      out.push(task);
-    }
-  }
-  return out.sort((a, b) => {
-    const ad = a.dueDate ?? Number.MAX_SAFE_INTEGER;
-    const bd = b.dueDate ?? Number.MAX_SAFE_INTEGER;
-    if (ad !== bd) return ad - bd;
-    return a.title.localeCompare(b.title);
-  });
+  return openTasks(
+    (task) => task.assigneeId === meId && task.waitingOn != null && task.waitingOn !== meId
+  ).sort((a, b) => byDueDate(a, b) || a.title.localeCompare(b.title));
 }
 
 export function listsOfSpace(spaceId: string, includeArchived: boolean): List[] {
@@ -182,7 +157,7 @@ export function orderedSpaces(includeArchived: boolean): Space[] {
  * statuses change — the sidebar asks for this once per list per render, and at
  * sixty lists a per-list scan would be sixty full sweeps of the workspace.
  */
-export const openCountByList: ReadonlySignal<Map<string, number>> = computed(() => {
+const openCountByList = computed(() => {
   const statuses = statusMap.value;
   const out = new Map<string, number>();
   for (const t of tasks.value.values()) {
@@ -203,7 +178,5 @@ export function openCountOfList(listId: string): number {
  * leftovers are not work anyone is being asked to do.
  */
 export function openCountOfSpace(spaceId: string): number {
-  let n = 0;
-  for (const l of listsOfSpace(spaceId, false)) n += openCountOfList(l.id);
-  return n;
+  return listsOfSpace(spaceId, false).reduce((n, l) => n + openCountOfList(l.id), 0);
 }

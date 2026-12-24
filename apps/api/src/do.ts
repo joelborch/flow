@@ -1,7 +1,15 @@
 /// <reference types="@cloudflare/workers-types" />
 import type { DurableObject } from "cloudflare:workers";
 import type { BackupStatus, Workspace } from "@flow/core";
-import type { ApiKey, SearchTasksResult, User } from "@flow/shared";
+import {
+  errorMessage,
+  type Actor,
+  type ApiKey,
+  type BulkResult,
+  type CreateTaskInput,
+  type SearchTasksResult,
+  type User,
+} from "@flow/shared";
 import { workspaceName, type Env } from "./env.js";
 import { ApiError } from "./errors.js";
 
@@ -32,26 +40,14 @@ export type WorkspaceApi = PromisifyMethods<
  * The slice of BackupStatus that is safe on the unauthenticated /api/health:
  * times and the stale flag, never the error text or the bucket key.
  */
-export function publicBackupHealth(status: BackupStatus): PublicBackupHealth {
-  return {
-    lastSuccessAt: status.lastSuccessAt,
-    lastFailureAt: status.lastFailureAt,
-    stale: status.stale,
-  };
-}
-
-export type PublicBackupHealth = {
-  lastSuccessAt: number | null;
-  lastFailureAt: number | null;
-  stale: boolean;
-};
+type PublicBackupHealth = Pick<BackupStatus, "lastSuccessAt" | "lastFailureAt" | "stale">;
 
 /** How long an isolate reuses the last good answer for /api/health. */
 export const HEALTH_CACHE_MS = 60_000;
 let healthCache: { at: number; backup: PublicBackupHealth } | null = null;
 
 /**
- * `publicBackupHealth`, cached per isolate. /api/health is public, so without
+ * The public backup health, cached per isolate. /api/health is public, so without
  * this every uptime ping (or anyone hammering it) is an RPC into the one DO
  * that serves every mutation. Backups move once a day, so a minute-old answer
  * loses nothing. Only successes are cached: an unreachable DO is re-checked on
@@ -59,7 +55,8 @@ let healthCache: { at: number; backup: PublicBackupHealth } | null = null;
  */
 export async function cachedBackupHealth(env: Env, now = Date.now()): Promise<PublicBackupHealth> {
   if (healthCache && now - healthCache.at < HEALTH_CACHE_MS) return healthCache.backup;
-  const backup = publicBackupHealth(await workspace(env).getBackupStatus());
+  const { lastSuccessAt, lastFailureAt, stale } = await workspace(env).getBackupStatus();
+  const backup = { lastSuccessAt, lastFailureAt, stale };
   healthCache = { at: now, backup };
   return backup;
 }
@@ -102,8 +99,7 @@ export function statusForDoError(message: string): 404 | 422 | 429 {
 }
 
 export function workspace(env: Env): WorkspaceApi {
-  const id = env.WORKSPACE.idFromName(workspaceName(env));
-  const stub = env.WORKSPACE.get(id) as unknown as WorkspaceApi;
+  const stub = workspaceStub(env) as unknown as WorkspaceApi;
   // Wrap every RPC so a domain error thrown inside the DO reaches the caller
   // as a readable 422 instead of being flattened to "internal error". Agents
   // navigate by these messages.
@@ -120,7 +116,7 @@ export function workspace(env: Env): WorkspaceApi {
           ]!(...args);
         } catch (err) {
           if (err instanceof ApiError) throw err;
-          const msg = err instanceof Error ? err.message : String(err);
+          const msg = errorMessage(err);
           if (!INTERNAL_ERROR_RE.test(msg)) throw new ApiError(statusForDoError(msg), msg);
           throw err;
         }
@@ -199,10 +195,29 @@ export async function findTaskByExternalIdTag(
   env: Env,
   tag: string
 ): Promise<SearchTasksResult["tasks"][number] | null> {
-  const result = await workspace(env).searchTasks({
-    tags: [tag],
-    includeClosed: true,
-    limit: 1,
-  });
-  return result.tasks[0] ?? null;
+  const { tasks } = await workspace(env).searchTasks({ tags: [tag], includeClosed: true, limit: 1 });
+  return tasks[0] ?? null;
+}
+
+/**
+ * Create a batch of tasks with one ok/error result per item, so a single bad
+ * entry does not lose the batch. Sequential on purpose: the DO is
+ * single-threaded and each create appends a delta, so pipelining buys nothing
+ * and muddles the ordering.
+ */
+export async function createTasksInOrder(
+  ws: WorkspaceApi,
+  inputs: readonly CreateTaskInput[],
+  actor: Actor
+): Promise<BulkResult["results"]> {
+  const results: BulkResult["results"] = [];
+  for (const input of inputs) {
+    try {
+      const task = await ws.createTask(input, actor);
+      results.push({ taskId: task.id, ok: true, error: null });
+    } catch (err) {
+      results.push({ taskId: null, ok: false, error: errorMessage(err) });
+    }
+  }
+  return results;
 }

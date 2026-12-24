@@ -1,20 +1,18 @@
 // @vitest-environment happy-dom
-import { render } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, expect, it, vi } from "vitest";
 import { api } from "../lib/api.js";
 import { demoTaskDetail } from "../lib/demo.js";
 import { devSnapshot } from "../lib/dev-snapshot.js";
+import { mountEach, root, show } from "../shell/testkit.js";
 import { invalidateBootCache } from "../store/apply.js";
 import { hydrate } from "../store/index.js";
 import { clearFilters, search, showSnoozed } from "./filters.js";
 import { Board } from "./index.js";
 
-const root = document.createElement("div");
+mountEach();
 
-afterEach(async () => {
-  await act(() => render(null, root));
-  root.remove();
+afterEach(() => {
   clearFilters();
   invalidateBootCache();
   vi.restoreAllMocks();
@@ -68,9 +66,8 @@ it.each([
     snapshot.tasks = snapshot.tasks.map((t) => t.id === taskId ? moved : t);
     return demoTaskDetail(moved, [], snapshot.users).task;
   });
-  document.body.append(root);
   hydrate(snapshot);
-  await act(() => render(<Board listId={list.id} />, root));
+  show(<Board listId={list.id} />);
   await act(() => { search.value = "Show"; });
 
   const columns = root.querySelectorAll<HTMLElement>("section .scroll-y");

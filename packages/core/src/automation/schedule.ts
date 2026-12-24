@@ -1,26 +1,25 @@
-// //
 // The due_date_approaching path. This trigger can't come from a delta — nothing
 // mutates when a deadline gets closer — so the DO's alarm calls
 // sweepDueDateAutomations() on a schedule (hourly is plenty; the fired-guard
 // makes it idempotent, so running it more often is harmless).
 
-import type { AutomationRule, Delta } from "@flow/shared";
+import type { AutomationRule, Trigger } from "@flow/shared";
+import { DAY_MS } from "../db-helpers.js";
+import { column } from "../sql.js";
 import { loadEnabledRules, runRule } from "./engine.js";
 import { buildTaskView, evaluateConditions, SYNTHETIC_TRIGGER_KEY } from "./match.js";
 import type { AutomationDelta, AutomationScheduleContext } from "./types.js";
 
-export const DAY_MS = 86_400_000;
-
 /** Synthetic actor for automation-initiated, non-user-initiated activity. */
-export const AUTOMATION_ACTOR_ID = "us_automation";
+const AUTOMATION_ACTOR_ID = "us_automation";
 
-export interface DueSweepFiring {
+interface DueSweepFiring {
   ruleId: string;
   taskId: string;
   dueDate: number;
 }
 
-export interface DueSweepResult {
+interface DueSweepResult {
   /** Rules with a due_date_approaching trigger that were enabled and considered. */
   rulesConsidered: number;
   /** Tasks inspected across all rules (duplicates counted once per rule). */
@@ -45,10 +44,9 @@ export function sweepDueDateAutomations(
   const result: DueSweepResult = { rulesConsidered: 0, candidatesInspected: 0, firings: [] };
 
   const rules = loadEnabledRules(ctx.sql).filter(
-    (r): r is AutomationRule & { trigger: { kind: "due_date_approaching"; daysBefore: number } } =>
+    (r): r is AutomationRule & { trigger: Extract<Trigger, { kind: "due_date_approaching" }> } =>
       r.trigger.kind === "due_date_approaching"
   );
-  if (rules.length === 0) return result;
   result.rulesConsidered = rules.length;
 
   for (const rule of rules) {
@@ -95,7 +93,7 @@ export function sweepDueDateAutomations(
  * trigger rather than a mutation — the DO must never persist or broadcast it.
  */
 function syntheticDelta(taskId: string, now: number, daysBefore: number): AutomationDelta {
-  const delta: Delta = {
+  return {
     seq: 0,
     op: "update",
     entity: "task",
@@ -104,29 +102,26 @@ function syntheticDelta(taskId: string, now: number, daysBefore: number): Automa
     actorUserId: AUTOMATION_ACTOR_ID,
     at: now,
   };
-  return delta;
 }
 
-export function hasFired(
+function hasFired(
   ctx: AutomationScheduleContext,
   ruleId: string,
   taskId: string,
   dueDate: number
 ): boolean {
-  const rows = ctx.sql
-    .exec<{ n: number }>(
-      `SELECT COUNT(*) AS n FROM automation_due_fires
-        WHERE rule_id = ? AND task_id = ? AND due_date = ?`,
-      ruleId,
-      taskId,
-      dueDate
-    )
-    .toArray();
-  const first = rows[0];
-  return first !== undefined && first.n > 0;
+  const [fired = 0] = column<number>(
+    ctx.sql,
+    `SELECT COUNT(*) AS n FROM automation_due_fires
+      WHERE rule_id = ? AND task_id = ? AND due_date = ?`,
+    ruleId,
+    taskId,
+    dueDate
+  );
+  return fired > 0;
 }
 
-export function markFired(
+function markFired(
   ctx: AutomationScheduleContext,
   ruleId: string,
   taskId: string,

@@ -1,131 +1,67 @@
-import { DatabaseSync } from "node:sqlite";
-import { describe, expect, it, vi } from "vitest";
-import {
-  CreateListInput,
-  CreateSpaceInput,
-  CreateSubtaskInput,
-  CreateTaskInput,
-  UpdateSubtaskInput,
-  UpdateTaskInput,
-  type Actor,
-} from "@flow/shared";
-import {
-  ASSIGNMENT_ATTRIBUTION_MIGRATION_ID,
-  MIGRATIONS,
-  applyMigrations,
-} from "./schema.js";
-import { fakeCtx, savepointTxn, sqliteStorage } from "./testkit.js";
+import { describe, expect, it } from "vitest";
+import { ASSIGNMENT_ATTRIBUTION_MIGRATION_ID, runMigrations } from "./schema.js";
+import { OWNER, actorOf, dbBefore, seedWorkspace } from "./testkit.js";
 
-const OWNER = "us_owner";
 const BLAKE = "us_blake";
+const UNASSIGNED = { assigneeId: null, assignedBy: null, assignedAt: null };
 
-const automationActor: Actor = {
-  userId: OWNER,
-  via: "automation",
-  apiKeyId: null,
-  automationRuleId: "ar_test",
-};
+const automationActor = actorOf(OWNER, "automation", { automationRuleId: "ar_test" });
 
-async function seeded() {
-  const { Workspace } = await import("./index.js");
-  const db = new DatabaseSync(":memory:");
-  const env = { SIDE_EFFECTS: { sendBatch: vi.fn(async () => undefined) } } as never;
-  const ws = new Workspace(fakeCtx(db), env);
-  ws.upsertUser({ id: OWNER, email: "owner@example.com", name: "Avery", role: "owner" }, OWNER);
-  ws.upsertUser({ id: BLAKE, email: "blake@example.com", name: "Blake", role: "admin" }, OWNER);
-  const space = ws.createSpace(CreateSpaceInput.parse({ name: "Ops", visibility: "workspace" }), OWNER);
-  const list = ws.createList(CreateListInput.parse({ spaceId: space.id, name: "Inbox" }), OWNER);
-  return { ws, list };
+function seeded() {
+  const h = seedWorkspace({ users: { [BLAKE]: "admin" } });
+  return { ...h, list: h.list(h.space("Ops").id, "Inbox") };
 }
 
 describe("assignment attribution", () => {
-  it("tracks human task delegation in the task, snapshot, and reassignment path", async () => {
-    const { ws, list } = await seeded();
-    const task = ws.createTask(
-      CreateTaskInput.parse({ listId: list.id, title: "Prepare packet", assigneeId: BLAKE }),
-      OWNER
-    );
-    expect(task.assignedBy).toBe(OWNER);
-    expect(task.assignedAt).toBe(task.createdAt);
-    expect(ws.getSnapshot(OWNER).tasks[0]).toMatchObject({ assignedBy: OWNER, assignedAt: task.createdAt });
+  it("tracks human task delegation in the task, snapshot, and reassignment path", () => {
+    const { ws, list, task } = seeded();
+    const created = task(list.id, "Prepare packet", { assigneeId: BLAKE });
+    const taskId = created.id;
+    expect(created).toMatchObject({ assignedBy: OWNER, assignedAt: created.createdAt });
+    expect(ws.getSnapshot(OWNER).tasks[0]).toMatchObject({ assignedBy: OWNER, assignedAt: created.createdAt });
 
-    const automated = ws.updateTask(
-      UpdateTaskInput.parse({ taskId: task.id, assigneeId: OWNER }),
-      automationActor
-    );
+    const automated = ws.updateTask({ taskId, assigneeId: OWNER }, automationActor);
     expect(automated).toMatchObject({ assigneeId: OWNER, assignedBy: null, assignedAt: null });
 
-    const delegatedAgain = ws.updateTask(
-      UpdateTaskInput.parse({ taskId: task.id, assigneeId: BLAKE }),
-      OWNER
-    );
-    expect(delegatedAgain.assignedBy).toBe(OWNER);
-    expect(delegatedAgain.assignedAt).not.toBeNull();
+    const delegatedAgain = ws.updateTask({ taskId, assigneeId: BLAKE }, OWNER);
+    expect(delegatedAgain).toMatchObject({ assignedBy: OWNER, assignedAt: expect.any(Number) });
 
-    const unassigned = ws.updateTask(
-      UpdateTaskInput.parse({ taskId: task.id, assigneeId: null }),
-      OWNER
-    );
-    expect(unassigned).toMatchObject({ assigneeId: null, assignedBy: null, assignedAt: null });
+    expect(ws.updateTask({ taskId, assigneeId: null }, OWNER)).toMatchObject(UNASSIGNED);
   });
 
-  it("tracks task and subtask assignments with the same semantics", async () => {
-    const { ws, list } = await seeded();
-    const task = ws.createTask(CreateTaskInput.parse({ listId: list.id, title: "Parent" }), OWNER);
-    const subtask = ws.createSubtask(
-      CreateSubtaskInput.parse({ taskId: task.id, title: "Print", assigneeId: BLAKE }),
-      OWNER
-    );
+  it("tracks task and subtask assignments with the same semantics", () => {
+    const { ws, list, task } = seeded();
+    const subtask = ws.createSubtask({ taskId: task(list.id, "Parent").id, title: "Print", assigneeId: BLAKE }, OWNER);
     expect(subtask.assignedBy).toBe(OWNER);
     expect(ws.getSnapshot(OWNER).subtasks[0]?.assignedBy).toBe(OWNER);
-
-    const unassigned = ws.updateSubtask(
-      UpdateSubtaskInput.parse({ subtaskId: subtask.id, assigneeId: null }),
-      OWNER
-    );
-    expect(unassigned).toMatchObject({ assigneeId: null, assignedBy: null, assignedAt: null });
+    expect(ws.updateSubtask({ subtaskId: subtask.id, assigneeId: null }, OWNER)).toMatchObject(UNASSIGNED);
   });
 
   it("backfills clear human history and clears automated history", () => {
-    const db = new DatabaseSync(":memory:");
-    const sql = sqliteStorage(db);
-    const index = MIGRATIONS.findIndex((migration) => migration.id === ASSIGNMENT_ATTRIBUTION_MIGRATION_ID);
-    expect(index).toBeGreaterThan(0);
-    sql.exec(`CREATE TABLE IF NOT EXISTS _migrations (id TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)`);
-    applyMigrations(sql, MIGRATIONS.slice(0, index), savepointTxn(db));
+    const { sql, txn } = dbBefore(ASSIGNMENT_ATTRIBUTION_MIGRATION_ID);
+    const assigned = (id: string, action: string, actor: typeof automationActor, at: number) => {
+      sql.exec(
+        `INSERT INTO tasks (id, list_id, title, status_id, assignee_id, position, created_by, created_at, updated_at)
+         VALUES (?, 'ls_1', 'Assigned', 'st_1', ?, 0, ?, 10, 10)`,
+        id,
+        BLAKE,
+        OWNER
+      );
+      sql.exec(
+        "INSERT INTO audit (actor, action, entity, diff, at, actor_user_id, api_key_id) VALUES (?, ?, ?, ?, ?, ?, NULL)",
+        JSON.stringify(actor),
+        action,
+        id,
+        JSON.stringify({ assigneeId: BLAKE }),
+        at,
+        OWNER
+      );
+    };
+    assigned("tk_human", "task.update", actorOf(OWNER, "ui"), 20);
+    assigned("tk_auto", "automation.set_assignee", automationActor, 30);
 
-    sql.exec(
-      `INSERT INTO tasks (id, list_id, title, description, status_id, assignee_id, priority,
-                          due_date, start_date, snoozed_until, blocked_note, tags, tags_text,
-                          position, created_by, created_at, updated_at, closed_at, clickup_id)
-       VALUES ('tk_human', 'ls_1', 'Human', '', 'st_1', ?, NULL, NULL, NULL, NULL,
-               NULL, '[]', '|', 0, ?, 10, 10, NULL, NULL),
-              ('tk_auto', 'ls_1', 'Auto', '', 'st_1', ?, NULL, NULL, NULL, NULL,
-               NULL, '[]', '|', 1, ?, 10, 10, NULL, NULL)`,
-      BLAKE,
-      OWNER,
-      BLAKE,
-      OWNER
-    );
-    sql.exec(
-      `INSERT INTO audit (actor, action, entity, diff, at, actor_user_id, api_key_id)
-       VALUES (?, 'task.update', 'tk_human', ?, 20, ?, NULL),
-              (?, 'automation.set_assignee', 'tk_auto', ?, 30, ?, NULL)`,
-      JSON.stringify({ userId: OWNER, via: "ui", apiKeyId: null, automationRuleId: null }),
-      JSON.stringify({ assigneeId: BLAKE }),
-      OWNER,
-      JSON.stringify(automationActor),
-      JSON.stringify({ assigneeId: BLAKE }),
-      OWNER
-    );
-
-    applyMigrations(sql, [MIGRATIONS[index]!], savepointTxn(db));
-    const rows = sql
-      .exec<{ id: string; assigned_by: string | null; assigned_at: number | null }>(
-        "SELECT id, assigned_by, assigned_at FROM tasks ORDER BY id"
-      )
-      .toArray();
-    expect(rows).toEqual([
+    runMigrations(sql, txn);
+    expect(sql.exec("SELECT id, assigned_by, assigned_at FROM tasks ORDER BY id").toArray()).toEqual([
       { id: "tk_auto", assigned_by: null, assigned_at: null },
       { id: "tk_human", assigned_by: OWNER, assigned_at: 20 },
     ]);

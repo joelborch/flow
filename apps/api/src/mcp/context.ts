@@ -4,7 +4,7 @@
  * reason about.
  */
 import type { Workspace } from "@flow/core";
-import type { Actor, Status } from "@flow/shared";
+import type { Actor } from "@flow/shared";
 import { workspace, type WorkspaceApi } from "../do.js";
 import type { AuthContext, Env } from "../env.js";
 
@@ -16,29 +16,25 @@ export type NameIndex = {
   listName(listId: string): string;
   spaceNameForList(listId: string): string;
   userName(userId: string | null): string | null;
-  /** All statuses of the list a task lives in — used in error-ish contexts. */
-  statusesForList(listId: string): Status[];
 };
 
 export function buildNameIndex(map: WorkspaceMap): NameIndex {
   const statuses = new Map<string, string>();
-  const lists = new Map<string, { name: string; spaceName: string; statuses: Status[] }>();
-  const users = new Map<string, string>();
+  const lists = new Map<string, { name: string; spaceName: string }>();
+  const users = new Map(map.users.map((user) => [user.id, user.name]));
 
   for (const space of map.spaces) {
     for (const list of space.lists) {
-      lists.set(list.id, { name: list.name, spaceName: space.name, statuses: list.statuses });
+      lists.set(list.id, { name: list.name, spaceName: space.name });
       for (const status of list.statuses) statuses.set(status.id, status.name);
     }
   }
-  for (const user of map.users) users.set(user.id, user.name);
 
   return {
     statusName: (id) => statuses.get(id) ?? id,
     listName: (id) => lists.get(id)?.name ?? id,
     spaceNameForList: (id) => lists.get(id)?.spaceName ?? "",
     userName: (id) => (id === null ? null : (users.get(id) ?? id)),
-    statusesForList: (id) => lists.get(id)?.statuses ?? [],
   };
 }
 
@@ -52,7 +48,7 @@ export class ToolContext {
   private indexPromise: Promise<NameIndex> | null = null;
 
   constructor(
-    readonly env: Env,
+    env: Env,
     readonly auth: AuthContext
   ) {
     this.ws = workspace(env);
@@ -65,10 +61,6 @@ export class ToolContext {
    */
   get actor(): Actor {
     return { ...this.auth.actor, via: "mcp" };
-  }
-
-  get isAdmin(): boolean {
-    return this.auth.user.role === "owner" || this.auth.user.role === "admin";
   }
 
   /** The id every filtered read is made on behalf of: the user this key acts as. */

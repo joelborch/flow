@@ -4,35 +4,19 @@
 // task alone can't say.
 import type { HandoffState, User } from "@flow/shared";
 import { me, setHandoffState, type StoreTask } from "../store/index.js";
+import { dueInSentence } from "../lib/fmt.js";
 import { isClosed, taskById, userById } from "../shell/data.js";
-import { cn, formatDateTime, formatDue, isOverdue } from "../shell/format.js";
+import { cn, formatDateTime, isOverdue } from "../shell/format.js";
 import { openTask } from "../shell/nav.js";
-import { ChevronDown, Menu, MenuItem, PILL, PILL_TONE, type PillTone } from "../shell/ui.js";
+import { ChevronDown, Menu, PILL, PILL_TONE, type PillTone } from "../shell/ui.js";
+import { MenuAction } from "./fields.js";
 
-export const HANDOFF_STATES: HandoffState[] = ["requested", "working", "needs_input", "done", "declined"];
-
-export const HANDOFF_STATE_LABEL: Record<HandoffState, string> = {
-  requested: "Requested",
-  working: "Working",
-  needs_input: "Needs input",
-  done: "Done",
-  declined: "Declined",
-};
-
-const STATE_TONE: Record<HandoffState, PillTone> = {
-  requested: "outline",
-  working: "accent",
-  needs_input: "warn",
-  done: "ok",
-  declined: "danger",
-};
-
-const DOT: Record<HandoffState, string> = {
-  requested: "text-faint",
-  working: "text-accent",
-  needs_input: "text-warn",
-  done: "text-ok",
-  declined: "text-danger",
+const STATES: Record<HandoffState, { label: string; tone: PillTone; dot: string }> = {
+  requested: { label: "Requested", tone: "outline", dot: "text-faint" },
+  working: { label: "Working", tone: "accent", dot: "text-accent" },
+  needs_input: { label: "Needs input", tone: "warn", dot: "text-warn" },
+  done: { label: "Done", tone: "ok", dot: "text-ok" },
+  declined: { label: "Declined", tone: "danger", dot: "text-danger" },
 };
 
 /**
@@ -46,17 +30,10 @@ export function handoffStatesFor(task: StoreTask, viewer: User | null | undefine
   const handoff = task.handoff;
   if (!handoff || !viewer) return [];
   if (viewer.role === "owner" || viewer.role === "admin" || viewer.id === task.assigneeId) {
-    return HANDOFF_STATES;
+    return Object.keys(STATES) as HandoffState[];
   }
   const open = handoff.state !== "done" && handoff.state !== "declined";
-  if (viewer.id === handoff.requestedBy && open) return ["declined"];
-  return [];
-}
-
-/** "needs by tomorrow" rather than "needs by Tomorrow"; dates stay as they are. */
-function needsByLabel(ts: number): string {
-  const label = formatDue(ts);
-  return label === "Today" || label === "Tomorrow" || label === "Yesterday" ? label.toLowerCase() : label;
+  return viewer.id === handoff.requestedBy && open ? ["declined"] : [];
 }
 
 export function HandoffStrip({ task }: { task: StoreTask }) {
@@ -67,7 +44,7 @@ export function HandoffStrip({ task }: { task: StoreTask }) {
 
   const requester = userById(handoff.requestedBy);
   const assignee = userById(task.assigneeId);
-  const overdue = task.dueDate !== null && isOverdue(task.dueDate) && !isClosed(task);
+  const overdue = isOverdue(task.dueDate) && !isClosed(task);
 
   return (
     <div class="mt-3 rounded-lg border border-line bg-raised px-3 py-2 text-[13px]">
@@ -79,12 +56,12 @@ export function HandoffStrip({ task }: { task: StoreTask }) {
         <span class="text-faint" aria-hidden="true">→</span>
         <span class="sr-only">to</span>
         <span class={cn("min-w-0 truncate font-medium", assignee ? "text-text" : "text-faint")}>
-          {assignee ? assignee.name : "Unassigned"}
+          {assignee?.name ?? "Unassigned"}
         </span>
         {task.dueDate !== null && (
           <span class="text-faint">
             · needs by{" "}
-            <span class={overdue ? "font-medium text-danger" : "text-muted"}>{needsByLabel(task.dueDate)}</span>
+            <span class={overdue ? "font-medium text-danger" : "text-muted"}>{dueInSentence(task.dueDate)}</span>
           </span>
         )}
         <div class="ml-auto shrink-0">
@@ -112,21 +89,17 @@ export function HandoffStrip({ task }: { task: StoreTask }) {
 
 function StatePill({ task, state, since }: { task: StoreTask; state: HandoffState; since: number }) {
   const options = handoffStatesFor(task, me.value);
-  const label = HANDOFF_STATE_LABEL[state];
-  const pill = PILL;
+  const { label, tone } = STATES[state];
   const title = `Since ${formatDateTime(since)}`;
 
   if (options.length === 0) {
     return (
-      <span class={cn(pill, PILL_TONE[STATE_TONE[state]])} title={title}>
+      <span class={cn(PILL, PILL_TONE[tone])} title={title}>
         <span class="sr-only">Handoff state: </span>
         {label}
       </span>
     );
   }
-
-  // The requester's only move is to withdraw the ask, so it reads as an action.
-  const declineOnly = options.length === 1 && options[0] === "declined";
 
   return (
     <Menu
@@ -134,38 +107,31 @@ function StatePill({ task, state, since }: { task: StoreTask; state: HandoffStat
       width="w-44"
       align="right"
       trigger={() => (
-        <span class={cn(pill, PILL_TONE[STATE_TONE[state]], "cursor-pointer")} title={title}>
+        <span class={cn(PILL, PILL_TONE[tone], "cursor-pointer")} title={title}>
           {label}
           <ChevronDown class="h-3 w-3 opacity-70" />
         </span>
       )}
     >
       {(close) =>
-        declineOnly ? (
-          <MenuItem
-            danger
-            onClick={() => {
-              close();
-              void setHandoffState(task.id, "declined");
-            }}
-          >
+        // The requester's only move is to withdraw the ask, so it reads as an action.
+        options.length === 1 ? (
+          <MenuAction danger close={close} run={() => void setHandoffState(task.id, "declined")}>
             Decline
-          </MenuItem>
+          </MenuAction>
         ) : (
           options.map((s) => (
-            <MenuItem
+            <MenuAction
               key={s}
               selected={s === state}
-              onClick={() => {
-                close();
-                if (s !== state) void setHandoffState(task.id, s);
-              }}
+              close={close}
+              run={() => void setHandoffState(task.id, s)}
             >
               <span class="inline-flex items-center gap-2">
-                <span class={cn("inline-block h-2 w-2 shrink-0 rounded-full bg-current", DOT[s])} />
-                {HANDOFF_STATE_LABEL[s]}
+                <span class={cn("inline-block h-2 w-2 shrink-0 rounded-full bg-current", STATES[s].dot)} />
+                {STATES[s].label}
               </span>
-            </MenuItem>
+            </MenuAction>
           ))
         )
       }
@@ -177,17 +143,18 @@ function StatePill({ task, state, since }: { task: StoreTask; state: HandoffStat
  *  space, or closed long ago) still opens; the panel fetches it by id. */
 function ContextLink({ taskId }: { taskId: string }) {
   const target = taskById(taskId);
+  const label = target?.title ?? taskId;
   return (
     <button
       type="button"
       onClick={() => openTask(taskId)}
-      title={target ? target.title : taskId}
+      title={label}
       class={cn(
         "max-w-[18rem] truncate rounded text-left text-accent underline-offset-2 hover:underline",
         !target && "font-mono text-[12px]"
       )}
     >
-      {target ? target.title : taskId}
+      {label}
     </button>
   );
 }

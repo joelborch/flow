@@ -13,55 +13,12 @@ import { errorMessage, type Actor } from "@flow/shared";
 import { findOwnerActor } from "../auth.js";
 import { workspace } from "../do.js";
 import { isEmailIntakeAckEnabled, type Env } from "../env.js";
-import { HEADER_VALUE_MAX_BYTES, errorCode, threadingHeaders } from "../email-thread.js";
-import { emailBrandName, emailFrom, requesterFromName } from "../side-effects/index.js";
-import { acknowledgementMarkdown, ACK_SUBJECT, buildAcknowledgement, sendAcknowledgement, type Acknowledgement } from "./ack.js";
-import { attachmentFilename, deleteUploads, emailAttachmentKey, INLINE_IMAGE_SKIP_BYTES, planAttachments, uploadAttachments, type AttachmentPlan } from "./attachments.js";
-import { AUTH_RESULTS_HEADERS, authenticationLog, classifyMail, isCloudflareAuthservId, parseAuthResults, senderAuthentication, type AuthResult, type MailKind, type ParsedAuthResults, type RawHeader, type SenderAuthentication } from "./auth-results.js";
-import { BODY_SOURCE_MAX, bodyText, decodeEntities, escapeImageSyntax, escapeMarkdown, formatCommentBody, formatDescription, formatSender, hardBreaks, MAX_ATTACHMENTS, stripQuotedReply, titleFromSubject, truncateWithNote, UNVERIFIED_NOTE, type MessageNotes } from "./content.js";
-
-export {
-  ACK_SUBJECT,
-  BODY_SOURCE_MAX,
-  HEADER_VALUE_MAX_BYTES,
-  INLINE_IMAGE_SKIP_BYTES,
-  MAX_ATTACHMENTS,
-  SYNTHETIC_ID_PREFIX,
-  UNVERIFIED_NOTE,
-  acknowledgementMarkdown,
-  attachmentFilename,
-  authenticationLog,
-  bodyText,
-  buildAcknowledgement,
-  classifyMail,
-  decodeEntities,
-  deleteUploads,
-  emailAttachmentKey,
-  escapeImageSyntax,
-  escapeMarkdown,
-  formatCommentBody,
-  formatDescription,
-  formatSender,
-  hardBreaks,
-  isCloudflareAuthservId,
-  parseAuthResults,
-  planAttachments,
-  sendAcknowledgement,
-  senderAuthentication,
-  stripQuotedReply,
-  threadingHeaders,
-  titleFromSubject,
-  truncateWithNote,
-  type Acknowledgement,
-  type AttachmentPlan,
-  type AuthResult,
-  type MailKind,
-  type MessageNotes,
-  type ParsedAuthResults,
-  type RawHeader,
-  type SenderAuthentication,
-};
-export { htmlToText } from "./content.js";
+import { errorCode } from "../email-thread.js";
+import { sha256Hex } from "../tokens.js";
+import { sendAcknowledgement } from "./ack.js";
+import { deleteUploads, planAttachments, uploadAttachments, type AttachmentPlan } from "./attachments.js";
+import { AUTH_RESULTS_HEADERS, authenticationLog, classifyMail, localPart, senderAuthentication } from "./auth-results.js";
+import { bodyText, formatCommentBody, formatDescription, formatSender, stripQuotedReply, titleFromSubject, type MessageNotes } from "./content.js";
 
 /**
  * SMTP reject reasons. The sending server turns these into a bounce for the
@@ -86,28 +43,14 @@ export const MAX_REFERENCE_IDS = 20;
 /** A legitimate message is a handful of parts; postal-mime's default allows 10,000. */
 const PARSE_OPTIONS = { maxPartCount: 200 } as const;
 
-async function sha256Hex(data: string | Uint8Array): Promise<string> {
-  const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-function bareAddress(raw: string): string {
-  return raw.trim().replace(/^<|>$/g, "").trim().toLowerCase();
+/** An envelope address, bare and lowercased; "" for the null sender ("<>") bounces use. */
+export function normalizeSender(envelopeFrom: string): string {
+  return envelopeFrom.trim().replace(/^<|>$/g, "").trim().toLowerCase();
 }
 
 /** "Acme+urgent@tickets.example.com" → "acme". */
 export function parseAlias(envelopeTo: string): string {
-  const address = bareAddress(envelopeTo);
-  const at = address.lastIndexOf("@");
-  const local = at === -1 ? address : address.slice(0, at);
-  const plus = local.indexOf("+");
-  return (plus === -1 ? local : local.slice(0, plus)).trim();
-}
-
-/** The envelope sender, lowercased; "" for the null sender ("<>") bounces use. */
-export function normalizeSender(envelopeFrom: string): string {
-  return bareAddress(envelopeFrom);
+  return localPart(normalizeSender(envelopeTo)).split("+", 1)[0]!.trim();
 }
 
 type Refusal = Exclude<EmailIntakeCheck, { status: "ok" }>["status"];
@@ -119,14 +62,6 @@ function refuse(message: ForwardableEmailMessage, status: Refusal): void {
 
 function logOutcome(fields: Record<string, unknown>): void {
   console.log(JSON.stringify({ level: "info", msg: "email intake", ...fields }));
-}
-
-async function readRaw(message: ForwardableEmailMessage): Promise<ArrayBuffer> {
-  return new Response(message.raw).arrayBuffer();
-}
-
-function displayName(parsed: Email): string | undefined {
-  return parsed.from && parsed.from.address !== undefined ? parsed.from.name : undefined;
 }
 
 /**
@@ -162,7 +97,9 @@ function buildIngestInput(
   parsed: Email,
   plan: AttachmentPlan
 ): IngestEmailInput {
-  const from = formatSender(displayName(parsed), base.sender);
+  // A From header that is a group rather than one address has no name to use.
+  const name = parsed.from?.address === undefined ? undefined : parsed.from.name;
+  const from = formatSender(name, base.sender);
   const body = bodyText(parsed);
   const notes: MessageNotes = { authenticated: base.authenticated, skippedAttachments: plan.skipped };
   const attachments = plan.uploads.map(({ bytes: _bytes, ...attachment }) => attachment);
@@ -199,19 +136,16 @@ async function recoverFromIngestError(env: Env, input: IngestEmailInput, err: un
     await deleteUploads(env, input.attachments);
     return { status: "permanent", error: errorMessage(err) };
   }
+  const { alias, sender, messageId } = input;
   let check: EmailIntakeCheck;
   try {
-    check = await workspace(env).checkEmailIntake({
-      alias: input.alias,
-      sender: input.sender,
-      messageId: input.messageId,
-    });
+    check = await workspace(env).checkEmailIntake({ alias, sender, messageId });
   } catch {
     console.error(
       JSON.stringify({
         level: "warn",
         msg: "email intake: ingest failed and its outcome is unknown; keeping uploads",
-        alias: input.alias,
+        alias,
         attachments: input.attachments.length,
         attachmentIds: input.attachments.map((a) => a.id),
       })
@@ -233,38 +167,6 @@ async function ingest(env: Env, input: IngestEmailInput, actor: Actor): Promise<
   }
   if (result.status !== "created" && result.status !== "commented") await deleteUploads(env, input.attachments);
   return result;
-}
-
-function dispatchAck(
-  message: ForwardableEmailMessage,
-  env: Env,
-  ctx: ExecutionContext,
-  opts: { alias: string; sender: string; messageId: string; taskId: string }
-): void {
-  const baseFrom = emailFrom(env);
-  const ack = buildAcknowledgement({
-    sender: opts.sender,
-    intakeAddress: message.to,
-    messageId: opts.messageId,
-    parentIds: threadParentIds(message.headers),
-    appHostname: env.APP_HOSTNAME,
-    from: { email: baseFrom.email, name: requesterFromName(env) },
-    brandName: emailBrandName(env),
-  });
-  ctx.waitUntil(
-    sendAcknowledgement(env, ack, opts.taskId).catch((err: unknown) => {
-      console.error(
-        JSON.stringify({
-          level: "error",
-          msg: "email intake ack failed",
-          alias: opts.alias,
-          taskId: opts.taskId,
-          code: errorCode(err) || undefined,
-          error: errorMessage(err),
-        })
-      );
-    })
-  );
 }
 
 /**
@@ -298,7 +200,7 @@ export async function handleEmail(
 
   let parsed: Email;
   try {
-    parsed = await PostalMime.parse(await readRaw(message), PARSE_OPTIONS);
+    parsed = await PostalMime.parse(await new Response(message.raw).arrayBuffer(), PARSE_OPTIONS);
   } catch (err) {
     message.setReject(UNREADABLE_REJECT);
     logOutcome({ alias, status: "unparseable", error: errorMessage(err) });
@@ -366,5 +268,23 @@ export async function handleEmail(
     ...counts,
     acknowledge,
   });
-  if (acknowledge) dispatchAck(message, env, ctx, { alias, sender, messageId, taskId: result.taskId });
+  if (!acknowledge) return;
+  const { taskId } = result;
+  const parentIds = threadParentIds(message.headers);
+  ctx.waitUntil(
+    sendAcknowledgement(env, { sender, intakeAddress: message.to, messageId, parentIds, taskId }).catch(
+      (err: unknown) => {
+        console.error(
+          JSON.stringify({
+            level: "error",
+            msg: "email intake ack failed",
+            alias,
+            taskId,
+            code: errorCode(err) || undefined,
+            error: errorMessage(err),
+          })
+        );
+      }
+    )
+  );
 }

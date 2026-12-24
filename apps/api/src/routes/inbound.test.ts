@@ -8,47 +8,28 @@ import { InboundTaskInput, LIMITS } from "@flow/shared";
 // into the board. InboundTaskInput must reject the same oversized input REST
 // would.
 describe("InboundTaskInput respects the shared LIMITS", () => {
-  const base = { title: "a valid title" };
+  const tags = (length: number) => Array.from({ length }, (_, i) => `tag${i}`);
 
-  it("accepts a title/description/tags at the limit", () => {
-    const result = InboundTaskInput.safeParse({
-      title: "x".repeat(LIMITS.titleMax),
-      description: "y".repeat(LIMITS.descriptionMax),
-      tags: Array.from({ length: LIMITS.tagsMax }, (_, i) => `tag${i}`.padEnd(3, "z")),
-    });
-    expect(result.success).toBe(true);
-  });
-
-  it("rejects a title over titleMax", () => {
-    const result = InboundTaskInput.safeParse({ title: "x".repeat(LIMITS.titleMax + 1) });
-    expect(result.success).toBe(false);
-  });
-
-  it("rejects a description over descriptionMax", () => {
-    const result = InboundTaskInput.safeParse({
-      ...base,
-      description: "y".repeat(LIMITS.descriptionMax + 1),
-    });
-    expect(result.success).toBe(false);
-  });
-
-  it("rejects a tag over tagMax characters", () => {
-    const result = InboundTaskInput.safeParse({
-      ...base,
-      tags: ["z".repeat(LIMITS.tagMax + 1)],
-    });
-    expect(result.success).toBe(false);
-  });
-
-  it("rejects more than tagsMax tags", () => {
-    const result = InboundTaskInput.safeParse({
-      ...base,
-      tags: Array.from({ length: LIMITS.tagsMax + 1 }, (_, i) => `tag${i}`),
-    });
-    expect(result.success).toBe(false);
-  });
-
-  it("still rejects an empty title", () => {
-    expect(InboundTaskInput.safeParse({ title: "" }).success).toBe(false);
+  it.each([
+    [
+      "accepts a title/description/tags at the limit",
+      { title: "x".repeat(LIMITS.titleMax), description: "y".repeat(LIMITS.descriptionMax), tags: tags(LIMITS.tagsMax) },
+      true,
+    ],
+    ["rejects a title over titleMax", { title: "x".repeat(LIMITS.titleMax + 1) }, false],
+    [
+      "rejects a description over descriptionMax",
+      { title: "a valid title", description: "y".repeat(LIMITS.descriptionMax + 1) },
+      false,
+    ],
+    [
+      "rejects a tag over tagMax characters",
+      { title: "a valid title", tags: ["z".repeat(LIMITS.tagMax + 1)] },
+      false,
+    ],
+    ["rejects more than tagsMax tags", { title: "a valid title", tags: tags(LIMITS.tagsMax + 1) }, false],
+    ["still rejects an empty title", { title: "" }, false],
+  ])("%s", (_what, input, accepted) => {
+    expect(InboundTaskInput.safeParse(input).success).toBe(accepted);
   });
 });

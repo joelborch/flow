@@ -37,15 +37,8 @@ type CacheEntry = {
  */
 const jwksCache = new Map<string, CacheEntry>();
 
-export type AccessClaims = {
-  email: string;
-  sub: string;
-  iss: string;
-  aud: string[];
-  exp: number;
-  iat?: number;
-  nbf?: number;
-};
+/** The claims a caller needs once the token is verified. */
+type AccessClaims = { email: string; aud: string[] };
 
 export class AccessJwtError extends Error {
   constructor(message: string) {
@@ -58,8 +51,7 @@ export class AccessJwtError extends Error {
 export function normalizeTeamDomain(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, "");
   if (trimmed === "") throw new AccessJwtError("ACCESS_TEAM_DOMAIN is not configured");
-  const withoutScheme = trimmed.replace(/^https?:\/\//i, "");
-  return withoutScheme;
+  return trimmed.replace(/^https?:\/\//i, "");
 }
 
 async function fetchJwks(teamDomain: string): Promise<CacheEntry> {
@@ -101,11 +93,8 @@ async function fetchJwks(teamDomain: string): Promise<CacheEntry> {
 
 async function getKeySet(teamDomain: string, forceRefresh: boolean): Promise<CacheEntry> {
   const cached = jwksCache.get(teamDomain);
-  const now = Date.now();
-  const stale = !cached || now - cached.fetchedAt > JWKS_TTL_MS;
-  const mayRefetch = !cached || now - cached.fetchedAt > JWKS_MIN_REFETCH_MS;
-
-  if (cached && !stale && !(forceRefresh && mayRefetch)) return cached;
+  const maxAge = forceRefresh ? JWKS_MIN_REFETCH_MS : JWKS_TTL_MS;
+  if (cached && Date.now() - cached.fetchedAt <= maxAge) return cached;
 
   try {
     const entry = await fetchJwks(teamDomain);
@@ -134,9 +123,7 @@ export async function verifyAccessJwt(
   expectedAud: string
 ): Promise<AccessClaims> {
   const teamDomain = normalizeTeamDomain(teamDomainRaw);
-  if (!expectedAud || expectedAud.trim() === "") {
-    throw new AccessJwtError("ACCESS_AUD is not configured");
-  }
+  if (!expectedAud?.trim()) throw new AccessJwtError("ACCESS_AUD is not configured");
 
   const parts = token.split(".");
   if (parts.length !== 3) {
@@ -162,23 +149,15 @@ export async function verifyAccessJwt(
   const signed = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
   const signature = base64UrlDecode(signatureB64);
 
-  let keySet = await getKeySet(teamDomain, false);
-  let key = keySet.keys.get(kid);
-  if (!key) {
-    // Unknown kid usually means Cloudflare rotated keys; refetch once.
-    keySet = await getKeySet(teamDomain, true);
-    key = keySet.keys.get(kid);
-  }
+  // Unknown kid usually means Cloudflare rotated keys; refetch once.
+  const key =
+    (await getKeySet(teamDomain, false)).keys.get(kid) ??
+    (await getKeySet(teamDomain, true)).keys.get(kid);
   if (!key) {
     throw new AccessJwtError(`Access token signed by unknown key ${kid}`);
   }
 
-  const ok = await crypto.subtle.verify(
-    "RSASSA-PKCS1-v1_5",
-    key,
-    signature as unknown as ArrayBuffer,
-    signed as unknown as ArrayBuffer
-  );
+  const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, signature, signed);
   if (!ok) throw new AccessJwtError("Access token signature is invalid");
 
   return validateClaims(payload, teamDomain, expectedAud);
@@ -195,40 +174,35 @@ export function validateClaims(
   nowMs: number = Date.now()
 ): AccessClaims {
   const nowS = Math.floor(nowMs / 1000);
+  const text = (name: string): string =>
+    typeof payload[name] === "string" ? payload[name] : "";
+  const seconds = (name: string): number | undefined =>
+    typeof payload[name] === "number" ? payload[name] : undefined;
 
-  const audRaw = payload["aud"];
-  const aud = typeof audRaw === "string" ? [audRaw] : Array.isArray(audRaw) ? audRaw.filter((a): a is string => typeof a === "string") : [];
+  // `aud` is one string or a list of them.
+  const aud = [payload["aud"]].flat().filter((a): a is string => typeof a === "string");
   if (!aud.includes(expectedAud)) {
     throw new AccessJwtError("Access token audience does not match this application");
   }
 
-  const iss = typeof payload["iss"] === "string" ? payload["iss"] : "";
+  const iss = text("iss");
   const expectedIss = `https://${teamDomain}`;
   if (iss.replace(/\/+$/, "") !== expectedIss) {
     throw new AccessJwtError(`Access token issuer ${iss || "(missing)"} is not ${expectedIss}`);
   }
 
-  const exp = typeof payload["exp"] === "number" ? payload["exp"] : 0;
-  if (exp === 0) throw new AccessJwtError("Access token has no exp claim");
+  const exp = seconds("exp");
+  if (!exp) throw new AccessJwtError("Access token has no exp claim");
   if (nowS > exp + CLOCK_SKEW_S) throw new AccessJwtError("Access token has expired");
 
-  const nbf = typeof payload["nbf"] === "number" ? payload["nbf"] : undefined;
+  const nbf = seconds("nbf");
   if (nbf !== undefined && nowS + CLOCK_SKEW_S < nbf) {
     throw new AccessJwtError("Access token is not valid yet");
   }
 
-  const email = typeof payload["email"] === "string" ? payload["email"] : "";
+  const email = text("email");
   if (email === "") {
     throw new AccessJwtError("Access token carries no email claim (service tokens are not accepted here)");
   }
-
-  return {
-    email: email.toLowerCase(),
-    sub: typeof payload["sub"] === "string" ? payload["sub"] : "",
-    iss,
-    aud,
-    exp,
-    iat: typeof payload["iat"] === "number" ? payload["iat"] : undefined,
-    nbf,
-  };
+  return { email: email.toLowerCase(), aud };
 }

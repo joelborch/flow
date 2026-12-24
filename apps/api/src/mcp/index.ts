@@ -73,10 +73,7 @@ const elicitationUnsupported: jsonSchemaValidator = {
 };
 
 function jsonRpcError(status: number, message: string): Response {
-  return new Response(
-    JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32000, message } }),
-    { status, headers: { "Content-Type": "application/json" } }
-  );
+  return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32000, message } }, { status });
 }
 
 /**

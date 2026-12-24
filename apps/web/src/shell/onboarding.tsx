@@ -12,19 +12,20 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { signal } from "@preact/signals";
-import { APP_ORIGIN, errorMessage, settingsApi, type CreatedApiKey } from "../lib/api.js";
+import { APP_ORIGIN, settingsApi, type CreatedApiKey } from "../lib/api.js";
 import { me } from "../store/index.js";
 import { DEMO } from "../lib/demo.js";
+import { writeStored } from "../lib/storage.js";
 import { canUseQuickAdd } from "./quick-add.js";
-import { Button, CopyBlock, ErrorNote, X } from "./ui.js";
+import { Button, CopyBlock, ErrorNote, useEscape, useSubmit, X } from "./ui.js";
 
 /** Bump the suffix to show a rewritten welcome to people who saw the old one. */
-export const ONBOARDED_KEY = "flow.onboarded.v1";
+const ONBOARDED_KEY = "flow.onboarded.v1";
 
 const onboardingOpen = signal(false);
 
 /** localStorage throws in a locked-down browser; a welcome panel is never worth
- *  taking the app down for, so both sides fail quiet. */
+ *  taking the app down for. */
 function hasOnboarded(): boolean {
   try {
     return localStorage.getItem(ONBOARDED_KEY) !== null;
@@ -35,14 +36,6 @@ function hasOnboarded(): boolean {
   }
 }
 
-function markOnboarded(): void {
-  try {
-    localStorage.setItem(ONBOARDED_KEY, String(Date.now()));
-  } catch {
-    /* the panel still closes; it may return next session */
-  }
-}
-
 /** Settings' "Connect an agent" link. Reopens the panel for reference. */
 export function openOnboarding(): void {
   onboardingOpen.value = true;
@@ -50,19 +43,18 @@ export function openOnboarding(): void {
 
 /** Esc, Skip, or the close button. Dismiss and completion are the same act:
  *  once you have seen it, you have seen it. */
-export function dismissOnboarding(): void {
-  markOnboarded();
+function dismissOnboarding(): void {
+  writeStored("localStorage", ONBOARDED_KEY, String(Date.now()));
   onboardingOpen.value = false;
 }
 
 /** Auto-open runs at most once per page load, whatever `me` does afterwards. */
 let autoOpenChecked = false;
 
-const MCP_COMMAND = (token: string) =>
-  `claude mcp add --transport http flow ${APP_ORIGIN}/mcp \\\n  --header "Authorization: Bearer ${token}"`;
+export const SHOWN_ONCE = "This token is shown only once and cannot be recovered.";
 
-const REST_NOTE = (token: string) =>
-  `Base URL: ${APP_ORIGIN}/api\nAuthorization: Bearer ${token}`;
+export const mcpCommand = (token: string) =>
+  `claude mcp add --transport http flow ${APP_ORIGIN}/mcp \\\n  --header "Authorization: Bearer ${token}"`;
 
 function Step({
   n,
@@ -71,7 +63,7 @@ function Step({
 }: {
   n: number;
   title: string;
-  children?: ComponentChildren;
+  children: ComponentChildren;
 }) {
   return (
     <section class="flex gap-3 border-b border-line px-4 py-3.5 last:border-b-0 sm:px-5">
@@ -102,21 +94,13 @@ function Key({ children }: { children: ComponentChildren }) {
 function ConnectAgent() {
   const [created, setCreated] = useState<CreatedApiKey | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busy, submit] = useSubmit();
 
-  async function create(): Promise<void> {
-    if (busy) return;
-    setBusy(true);
+  // Left retryable on purpose: the usual failure here is the Worker not
+  // running yet, which fixes itself a second later.
+  function create(): void {
     setError(null);
-    try {
-      setCreated(await settingsApi.createApiKey("my-agent"));
-    } catch (err) {
-      // Left retryable on purpose: the usual failure here is the Worker not
-      // running yet, which fixes itself a second later.
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
+    void submit(async () => setCreated(await settingsApi.createApiKey("my-agent")), setError);
   }
 
   if (!created) {
@@ -127,7 +111,7 @@ function ConnectAgent() {
           agent does shows up as your work, with the key recorded beside it.
         </p>
         {error && <ErrorNote message={error} />}
-        <Button disabled={busy} onClick={() => void create()}>
+        <Button disabled={busy} onClick={create}>
           {busy ? "Creating…" : error ? "Try again" : "Create my API key"}
         </Button>
       </>
@@ -136,15 +120,23 @@ function ConnectAgent() {
 
   return (
     <div class="space-y-2.5">
+      <CopyBlock label="Claude Code" value={mcpCommand(created.token)} warning={created.warning || SHOWN_ONCE} />
       <CopyBlock
-        label="Claude Code"
-        value={MCP_COMMAND(created.token)}
-        warning={created.warning || "This token is shown only once and cannot be recovered."}
+        label="Any REST client"
+        value={`Base URL: ${APP_ORIGIN}/api\nAuthorization: Bearer ${created.token}`}
       />
-      <CopyBlock label="Any REST client" value={REST_NOTE(created.token)} />
     </div>
   );
 }
+
+/** Step 2's list: the keys to press, and what they do. */
+const SHORTCUTS = [
+  { keys: ["⌘K"], does: "jump to any task, list or action." },
+  { keys: ["?"], does: "every shortcut on the board." },
+  { keys: ["N"], does: "new task in the board column you're on." },
+  { keys: ["J", "K"], does: "move through My Work and the board." },
+];
+const QUICK_ADD_SHORTCUT = { keys: ["Q"], does: "quick add to your private Work Inbox." };
 
 export function Onboarding() {
   const open = onboardingOpen.value;
@@ -160,19 +152,7 @@ export function Onboarding() {
     if (!DEMO && !hasOnboarded()) onboardingOpen.value = true;
   }, [identified]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.preventDefault();
-      e.stopPropagation();
-      dismissOnboarding();
-    };
-    // Capture, and stopped: Esc here must not also close the task panel or the
-    // drawer sitting underneath the overlay.
-    document.addEventListener("keydown", onKey, true);
-    return () => document.removeEventListener("keydown", onKey, true);
-  }, [open]);
+  useEscape(dismissOnboarding, open);
 
   if (!open) return null;
 
@@ -226,23 +206,12 @@ export function Onboarding() {
 
         <Step n={2} title="The keyboard is the fast path">
           <ul class="space-y-1 text-[13px] leading-relaxed text-muted">
-            <li>
-              <Key>⌘K</Key> <span class="ml-1">jump to any task, list or action.</span>
-            </li>
-            <li>
-              <Key>?</Key> <span class="ml-1">every shortcut on the board.</span>
-            </li>
-            <li>
-              <Key>N</Key> <span class="ml-1">new task in the board column you're on.</span>
-            </li>
-            <li>
-              <Key>J</Key> <Key>K</Key> <span class="ml-1">move through My Work and the board.</span>
-            </li>
-            {canUseQuickAdd(me.value) && (
-              <li>
-                <Key>Q</Key> <span class="ml-1">quick add to your private Work Inbox.</span>
+            {[...SHORTCUTS, ...(canUseQuickAdd(me.value) ? [QUICK_ADD_SHORTCUT] : [])].map(({ keys, does }) => (
+              <li key={does}>
+                {keys.map((key) => [<Key key={key}>{key}</Key>, " "])}
+                <span class="ml-1">{does}</span>
               </li>
-            )}
+            ))}
           </ul>
         </Step>
 

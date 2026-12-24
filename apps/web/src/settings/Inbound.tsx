@@ -6,11 +6,12 @@
 // GET /api/lists/:id. That is one request per list, fired in parallel on mount,
 // with a failed list showing "unknown" rather than taking the panel down.
 import { useState } from "preact/hooks";
-import { ApiError, inboundUrl, settingsApi } from "../lib/api.js";
+import { inboundUrl, settingsApi } from "../lib/api.js";
 import { toast } from "../lib/toast.js";
-import { lists, spaceById, spaces } from "../store/index.js";
+import { orderedSpaces } from "../shell/data.js";
+import { lists } from "../store/index.js";
 import {
-  Button, Confirm, CopyBlock, Empty, ErrorNote, Loading, Panel, Tag, errorMessage, useAsync,
+  Button, Confirm, CopyBlock, Empty, ErrorNote, Loading, Panel, Tag, useAsync, useSubmit,
 } from "./ui.js";
 import { isWorkspaceAdmin } from "./ApiKeys.js";
 import { EmailIntakePanel } from "./EmailIntake.js";
@@ -30,29 +31,23 @@ function IntakeRow({
   admin: boolean;
   onChanged: (listId: string, enabled: boolean) => void;
 }) {
-  const [busy, setBusy] = useState(false);
+  const [busy, submit] = useSubmit();
   const [minted, setMinted] = useState<string | null>(null);
   const [confirming, setConfirming] = useState<"rotate" | "disable" | null>(null);
 
-  async function run(mode: "rotate" | null): Promise<void> {
-    setConfirming(null);
-    setBusy(true);
-    try {
-      const result = await settingsApi.setListInbound(listId, mode);
-      if (mode === "rotate" && result.inboundToken) {
+  function run(mode: "rotate" | null): void {
+    void submit(
+      async () => {
+        const result = await settingsApi.setListInbound(listId, mode);
         // `inboundUrl` from the API names the deployed host; the token goes on
         // as a query param so the whole thing is one pasteable URL.
-        const base = result.inboundUrl ? result.inboundUrl.replace(/\/api\/inbound\/.*$/, "") : undefined;
-        setMinted(inboundUrl(listId, result.inboundToken, base));
-      } else {
-        setMinted(null);
-      }
-      onChanged(listId, result.inboundEnabled);
-    } catch (err) {
-      toast(`Intake change failed for ${name}: ${errorMessage(err)}`, "error");
-    } finally {
-      setBusy(false);
-    }
+        const base = result.inboundUrl?.replace(/\/api\/inbound\/.*$/, "");
+        const token = mode === "rotate" && result.inboundToken;
+        setMinted(token ? inboundUrl(listId, token, base) : null);
+        onChanged(listId, result.inboundEnabled);
+      },
+      (why) => toast(`Intake change failed for ${name}: ${why}`, "error")
+    );
   }
 
   return (
@@ -73,7 +68,7 @@ function IntakeRow({
             <Button
               size="xs"
               disabled={busy}
-              onClick={() => (enabled ? setConfirming("rotate") : void run("rotate"))}
+              onClick={() => (enabled ? setConfirming("rotate") : run("rotate"))}
             >
               {enabled ? "Rotate token" : "Enable"}
             </Button>
@@ -90,8 +85,8 @@ function IntakeRow({
         <Confirm
           message={`Rotate ${name}'s token? The current one stops working the moment the new one is minted.`}
           confirmLabel="Rotate"
-          onConfirm={() => void run("rotate")}
-          onCancel={() => setConfirming(null)}
+          onConfirm={() => run("rotate")}
+          onClose={() => setConfirming(null)}
         />
       )}
       {confirming === "disable" && (
@@ -99,8 +94,8 @@ function IntakeRow({
           message={`Turn off intake for ${name}? Anything posting to it — your bug tracker included — starts getting 401s.`}
           confirmLabel="Disable"
           tone="danger"
-          onConfirm={() => void run(null)}
-          onCancel={() => setConfirming(null)}
+          onConfirm={() => run(null)}
+          onClose={() => setConfirming(null)}
         />
       )}
 
@@ -121,37 +116,21 @@ export function InboundTab() {
   const admin = isWorkspaceAdmin();
   const rows = lists.value.filter((l) => !l.archived);
   const key = rows.map((l) => l.id).join(",");
-  const spaceMap = spaceById.value;
-  const orderedSpaces = [...spaces.value].sort((a, b) => a.position - b.position);
 
   const { status, data, error, reload, setData } = useAsync<IntakeState>(async () => {
-    const settled = await Promise.allSettled(
-      rows.map(async (l) => [l.id, (await settingsApi.listDetail(l.id)).inboundEnabled] as const)
-    );
-    const map: IntakeState = new Map();
-    for (let i = 0; i < settled.length; i++) {
-      const entry = settled[i];
-      const list = rows[i];
-      if (!list) continue;
-      map.set(list.id, entry && entry.status === "fulfilled" ? entry.value[1] : null);
-    }
+    const settled = await Promise.allSettled(rows.map((l) => settingsApi.listDetail(l.id)));
     // Every list failing means the API is unreachable, not that intake state is
     // genuinely unknowable — surface it as one error rather than N "unknown"s.
-    if (rows.length > 0 && settled.every((s) => s.status === "rejected")) {
-      const first = settled[0];
-      throw first && first.status === "rejected"
-        ? first.reason
-        : new ApiError(0, "Can't reach the API.");
+    if (settled[0]?.status === "rejected" && settled.every((s) => s.status === "rejected")) {
+      throw settled[0].reason;
     }
-    return map;
+    return new Map(
+      settled.map((s, i) => [rows[i]!.id, s.status === "fulfilled" ? s.value.inboundEnabled : null])
+    );
   }, [key]);
 
   function noteChange(listId: string, enabled: boolean): void {
-    setData((prev) => {
-      const next: IntakeState = new Map(prev ?? []);
-      next.set(listId, enabled);
-      return next;
-    });
+    setData((prev) => new Map(prev).set(listId, enabled));
   }
 
   return (
@@ -177,14 +156,13 @@ export function InboundTab() {
             intake read failed — those rows just show "unknown" instead. */}
         {status !== "loading" && rows.length === 0 && <Empty>No lists yet.</Empty>}
         {status !== "loading" &&
-          rows.length > 0 &&
-          orderedSpaces.map((space) => {
+          orderedSpaces(true).map((space) => {
             const inSpace = rows.filter((l) => l.spaceId === space.id);
             if (inSpace.length === 0) return null;
             return (
               <div key={space.id}>
                 <p class="border-b border-line bg-raised/60 px-4 py-1.5 text-[11px] font-semibold uppercase tracking-[0.07em] text-faint">
-                  {spaceMap.get(space.id)?.name ?? space.name}
+                  {space.name}
                 </p>
                 {inSpace.map((list) => (
                   <IntakeRow

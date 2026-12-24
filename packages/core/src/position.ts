@@ -1,6 +1,8 @@
+import { column, scalar } from "./sql.js";
+
 // Fractional ordering. Tasks are ordered inside a (list, status) column and
 // subtasks inside a task; a move only rewrites the one row that moved.
-export const POSITION_STEP = 1024;
+const POSITION_STEP = 1024;
 
 /**
  * A key strictly between two neighbours. `null` means "no neighbour on that
@@ -22,15 +24,14 @@ export function needsRebalance(prev: number | null, next: number | null): boolea
 
 /** Renumber a column to clean multiples of POSITION_STEP, order preserved. */
 export function rebalanceTaskColumn(sql: SqlStorage, listId: string, statusId: string): void {
-  const rows = sql
-    .exec<{ id: string }>(
-      "SELECT id FROM tasks WHERE list_id = ? AND status_id = ? ORDER BY position, created_at",
-      listId,
-      statusId
-    )
-    .toArray();
-  rows.forEach((r, i) => {
-    sql.exec("UPDATE tasks SET position = ? WHERE id = ?", (i + 1) * POSITION_STEP, r.id);
+  const taskIds = column(
+    sql,
+    "SELECT id FROM tasks WHERE list_id = ? AND status_id = ? ORDER BY position, created_at",
+    listId,
+    statusId
+  );
+  taskIds.forEach((taskId, i) => {
+    sql.exec("UPDATE tasks SET position = ? WHERE id = ?", (i + 1) * POSITION_STEP, taskId);
   });
 }
 
@@ -40,53 +41,36 @@ export function rebalanceTaskColumn(sql: SqlStorage, listId: string, statusId: s
  * the DO checks this and renumbers before assigning.
  */
 export function columnHasCollapsed(sql: SqlStorage, listId: string, statusId: string): boolean {
-  const positions = sql
-    .exec<{ position: number }>(
-      "SELECT position FROM tasks WHERE list_id = ? AND status_id = ? ORDER BY position",
-      listId,
-      statusId
-    )
-    .toArray()
-    .map((r) => r.position);
-  for (let i = 1; i < positions.length; i++) {
-    if (needsRebalance(positions[i - 1]!, positions[i]!)) return true;
-  }
-  return false;
+  const positions = column<number>(
+    sql,
+    "SELECT position FROM tasks WHERE list_id = ? AND status_id = ? ORDER BY position",
+    listId,
+    statusId
+  );
+  return positions.some((position, i) => i > 0 && needsRebalance(positions[i - 1]!, position));
+}
+
+/** Position for appending after the largest one `maxQuery` finds. */
+function appendPosition(sql: SqlStorage, maxQuery: string, ...params: string[]): number {
+  return between(scalar<number | null>(sql, maxQuery, ...params), null);
 }
 
 /** Position for appending to the end of a (list, status) column. */
 export function nextTaskPosition(sql: SqlStorage, listId: string, statusId: string): number {
-  const { max } = sql
-    .exec<{ max: number | null }>(
-      "SELECT MAX(position) AS max FROM tasks WHERE list_id = ? AND status_id = ?",
-      listId,
-      statusId
-    )
-    .one();
-  return between(max, null);
+  return appendPosition(sql, "SELECT MAX(position) FROM tasks WHERE list_id = ? AND status_id = ?", listId, statusId);
 }
 
 /** Position for appending to the end of a task's subtask list. */
 export function nextSubtaskPosition(sql: SqlStorage, taskId: string): number {
-  const { max } = sql
-    .exec<{ max: number | null }>(
-      "SELECT MAX(position) AS max FROM subtasks WHERE task_id = ?",
-      taskId
-    )
-    .one();
-  return between(max, null);
+  return appendPosition(sql, "SELECT MAX(position) FROM subtasks WHERE task_id = ?", taskId);
 }
 
-/** Position for appending to the end of a sibling set (`spaces`, `lists`). */
-export function nextPosition(sql: SqlStorage, table: "spaces" | "lists", spaceId?: string): number {
-  const { max } =
-    table === "lists" && spaceId !== undefined
-      ? sql
-          .exec<{ max: number | null }>(
-            "SELECT MAX(position) AS max FROM lists WHERE space_id = ?",
-            spaceId
-          )
-          .one()
-      : sql.exec<{ max: number | null }>(`SELECT MAX(position) AS max FROM ${table}`).one();
-  return between(max, null);
+/** Position for appending after the last space. */
+export function nextSpacePosition(sql: SqlStorage): number {
+  return appendPosition(sql, "SELECT MAX(position) FROM spaces");
+}
+
+/** Position for appending to the end of a space's lists. */
+export function nextListPosition(sql: SqlStorage, spaceId: string): number {
+  return appendPosition(sql, "SELECT MAX(position) FROM lists WHERE space_id = ?", spaceId);
 }

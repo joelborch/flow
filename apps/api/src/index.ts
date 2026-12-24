@@ -9,7 +9,6 @@ import { mcpHandler } from "./mcp/index.js";
 import { handleDeadLetterBatch, handleSideEffectBatch } from "./side-effects/index.js";
 import { apiKeyRoutes } from "./routes/api-keys.js";
 import { attachmentRoutes } from "./routes/attachments.js";
-import { auditRoutes } from "./routes/audit.js";
 import { automationRoutes } from "./routes/automations.js";
 import { emailIntakeRoutes } from "./routes/email-intake.js";
 import { handoffRoutes } from "./routes/handoffs.js";
@@ -18,7 +17,6 @@ import { queryRoutes } from "./routes/query.js";
 import { inboundRoutes } from "./routes/inbound.js";
 import { listRoutes } from "./routes/lists.js";
 import { meRoutes } from "./routes/me.js";
-import { notificationRoutes } from "./routes/notifications.js";
 import { spaceRoutes } from "./routes/spaces.js";
 import { taskRoutes } from "./routes/tasks.js";
 import { handleWebSocketUpgrade } from "./routes/ws.js";
@@ -69,27 +67,28 @@ app.use("/mcp/*", authMiddleware);
 // Order matters within taskRoutes (/tasks/search and /tasks/bulk are declared
 // before /tasks/:taskId); across routers it does not, since the paths are
 // disjoint.
-app.route("/api", meRoutes);
-app.route("/api", spaceRoutes);
-app.route("/api", listRoutes);
-app.route("/api", taskRoutes);
-app.route("/api", handoffRoutes);
-app.route("/api", attachmentRoutes);
-app.route("/api", automationRoutes);
-app.route("/api", notificationRoutes);
-app.route("/api", auditRoutes);
-app.route("/api", apiKeyRoutes);
-app.route("/api", inboundRoutes);
-app.route("/api", emailIntakeRoutes);
-app.route("/api", adminRoutes);
-app.route("/api", queryRoutes);
+for (const routes of [
+  meRoutes,
+  spaceRoutes,
+  listRoutes,
+  taskRoutes,
+  handoffRoutes,
+  attachmentRoutes,
+  automationRoutes,
+  apiKeyRoutes,
+  inboundRoutes,
+  emailIntakeRoutes,
+  adminRoutes,
+  queryRoutes,
+]) {
+  app.route("/api", routes);
+}
 
 // --- MCP -------------------------------------------------------------------
 // Streamable HTTP: one endpoint, all methods. Auth has
 // already run, so the resolved caller is handed straight over and every tool
 // acts as that user.
-app.all("/mcp", (c) => mcpHandler(c.req.raw, c.env, c.get("auth")));
-app.all("/mcp/*", (c) => mcpHandler(c.req.raw, c.env, c.get("auth")));
+app.all("/mcp/*", (c) => mcpHandler(c.req.raw, c.env, c.get("auth"))); // matches /mcp too
 
 // --- WebSocket -------------------------------------------------------------
 app.get("/ws", handleWebSocketUpgrade);
@@ -102,15 +101,12 @@ export default {
    * has a consumer entry for each), dispatched on batch.queue.
    */
   async queue(batch: MessageBatch, env: Env): Promise<void> {
-    if (batch.queue === "flow-dlq" || batch.queue.endsWith("-dlq")) {
-      await handleDeadLetterBatch(batch, env);
-      return;
-    }
-    await handleSideEffectBatch(batch, env);
+    const deadLetter = batch.queue.endsWith("-dlq");
+    await (deadLetter ? handleDeadLetterBatch : handleSideEffectBatch)(batch, env);
   },
   /**
    * Email Routing's catch-all on EMAIL_INTAKE_DOMAIN delivers here: an allowed
-   * sender's mail opens a ticket, a reply comments on it (src/email-intake.ts).
+   * sender's mail opens a ticket, a reply comments on it (src/email-intake/).
    */
   email: handleEmail,
 } satisfies ExportedHandler<Env>;

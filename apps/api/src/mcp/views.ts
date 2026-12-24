@@ -9,7 +9,7 @@
  * the same schemas the tools declare as their `outputSchema` — so a shape
  * declared to clients and the shape actually built here cannot drift.
  */
-import type { ActorVia, Comment, Handoff, Subtask, Task, TaskRow, User } from "@flow/shared";
+import type { Attachment, Comment, Handoff, Subtask, Task, TaskRow, User } from "@flow/shared";
 import type { NameIndex, WorkspaceMap } from "./context.js";
 import type {
   AttachmentView,
@@ -25,10 +25,8 @@ import type {
   WorkspaceMapView,
 } from "./schemas-out.js";
 
-export type { ConciseTaskView, HandoffView, TaskDetailView, TaskRowOut, TaskView };
-
 /** A task that is a handoff, with the field narrowed so views can read it. */
-export type HandoffTask = Task & { handoff: Handoff };
+type HandoffTask = Task & { handoff: Handoff };
 
 export function isHandoff(task: Task): task is HandoffTask {
   return task.handoff != null;
@@ -57,7 +55,7 @@ export function taskView(row: TaskRow | Task, names: NameIndex): TaskView {
 }
 
 /** The `handoff` block of a task view: the requester by name, the rest as stored. */
-export function taskHandoffView(handoff: Handoff, names: NameIndex): TaskHandoffView {
+function taskHandoffView(handoff: Handoff, names: NameIndex): TaskHandoffView {
   return {
     from: names.userName(handoff.requestedBy) ?? handoff.requestedBy,
     state: handoff.state,
@@ -74,19 +72,17 @@ export function taskHandoffView(handoff: Handoff, names: NameIndex): TaskHandoff
  * cost one task-detail RPC per row, and `flow_get_task` already serves it.
  */
 export function handoffView(task: HandoffTask, names: NameIndex, detailed = false): HandoffView {
-  const handoff = taskHandoffView(task.handoff, names);
+  const { from, state, ...handoff } = taskHandoffView(task.handoff, names);
   return {
     id: task.id,
     title: task.title,
     list: names.listName(task.listId),
     space: names.spaceNameForList(task.listId),
-    from: handoff.from,
+    from,
     to: names.userName(task.assigneeId),
-    state: handoff.state,
+    state,
     dueDate: task.dueDate,
-    returnFormat: handoff.returnFormat,
-    contextTaskIds: handoff.contextTaskIds,
-    stateChangedAt: handoff.stateChangedAt,
+    ...handoff,
     closed: task.closedAt != null,
     ...(detailed ? { ask: task.description } : {}),
   };
@@ -98,7 +94,7 @@ export function handoffView(task: HandoffTask, names: NameIndex, detailed = fals
  * the tokens of the full one, and every field an agent needs to pick the task
  * it wants — then `flow_get_task` for the rest — is still here.
  */
-export function conciseTaskView(row: TaskRow | Task, names: NameIndex): ConciseTaskView {
+function conciseTaskView(row: TaskRow | Task, names: NameIndex): ConciseTaskView {
   return {
     id: row.id,
     title: row.title,
@@ -146,9 +142,6 @@ export function subtaskView(sub: Subtask, names: NameIndex): SubtaskView {
   };
 }
 
-/** "api" and "mcp" are both a `flow_` key acting for a person: their agent. */
-const AGENT_VIA: ReadonlySet<ActorVia> = new Set<ActorVia>(["api", "mcp"]);
-
 export function commentView(comment: Comment, names: NameIndex): CommentView {
   return {
     id: comment.id,
@@ -156,28 +149,24 @@ export function commentView(comment: Comment, names: NameIndex): CommentView {
     body: comment.body,
     createdAt: comment.createdAt,
     // So an agent reading a handoff thread can tell the teammate from the
-    // teammate's agent. Older comments have no `via` and read as human.
-    ...(comment.via != null && AGENT_VIA.has(comment.via) ? { agent: true } : {}),
+    // teammate's agent: "api" and "mcp" are both a `flow_` key acting for a
+    // person. Older comments have no `via` and read as human.
+    ...(comment.via === "api" || comment.via === "mcp" ? { agent: true } : {}),
     // So an agent can tell what the client was actually sent from internal notes.
     ...(comment.emailTo != null ? { emailedTo: comment.emailTo } : {}),
     ...(comment.emailStatus != null ? { emailStatus: comment.emailStatus } : {}),
   };
 }
 
-export function attachmentView(att: {
-  id: string;
-  filename: string;
-  size: number;
-  mimeType: string;
-}): AttachmentView {
-  return { id: att.id, filename: att.filename, size: att.size, mimeType: att.mimeType };
+export function attachmentView({ id, filename, size, mimeType }: Attachment): AttachmentView {
+  return { id, filename, size, mimeType };
 }
 
 /**
  * `detailed` adds email and role. Concise keeps id and name, which is all the
  * other tools consume — `assigneeId` wants an id, a report wants a name.
  */
-export function userView(user: User, detailed = true): UserView {
+function userView(user: User, detailed: boolean): UserView {
   if (!detailed) return { id: user.id, name: user.name };
   return {
     id: user.id,
@@ -214,10 +203,7 @@ export function workspaceMapView(
           name: list.name,
           ...(list.archived ? { archived: true } : {}),
           ...(options.detailed ? { openTasks: list.openTasks } : {}),
-          statuses: list.statuses.map((status) => ({
-            name: status.name,
-            type: status.type,
-          })),
+          statuses: list.statuses.map(({ name, type }) => ({ name, type })),
         })),
     }));
 
@@ -237,7 +223,5 @@ export function workspaceMapView(
 
 /** Distinct tags in use across the workspace, sorted. */
 export function distinctTags(tasks: readonly { tags: string[] }[]): string[] {
-  const seen = new Set<string>();
-  for (const task of tasks) for (const tag of task.tags) seen.add(tag);
-  return [...seen].sort((a, b) => a.localeCompare(b));
+  return [...new Set(tasks.flatMap((task) => task.tags))].sort((a, b) => a.localeCompare(b));
 }

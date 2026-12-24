@@ -1,11 +1,11 @@
 import { Hono } from "hono";
 import { z } from "zod";
-import { Id, type Role } from "@flow/shared";
-import { requireAuth } from "../auth.js";
+import { Id, type ApiKey, type Role } from "@flow/shared";
+import { isAdminRole, requireAuth } from "../auth.js";
 import { findUserById, workspace } from "../do.js";
 import type { AppEnv } from "../env.js";
-import { badRequest, forbidden, notFound, parseOrThrow, readJson } from "../errors.js";
-import { generateApiToken, hashToken } from "../tokens.js";
+import { badRequest, forbidden, idParam, notFound, readInput } from "../errors.js";
+import { generateApiToken, sha256Hex } from "../tokens.js";
 
 export const apiKeyRoutes = new Hono<AppEnv>();
 
@@ -24,8 +24,8 @@ const CreateApiKeyBody = z.object({
  */
 export type KeyViewer = { id: string; role: Role };
 
-export function managesAllKeys(role: Role): boolean {
-  return role === "owner" || role === "admin";
+function mayManageKeysOf(viewer: KeyViewer, userId: string): boolean {
+  return userId === viewer.id || isAdminRole(viewer.role);
 }
 
 /** Members see only the keys that impersonate them; owner/admin see all. */
@@ -33,20 +33,26 @@ export function visibleApiKeys<K extends { userId: string }>(
   keys: readonly K[],
   viewer: KeyViewer
 ): K[] {
-  if (managesAllKeys(viewer.role)) return [...keys];
-  return keys.filter((k) => k.userId === viewer.id);
+  return keys.filter((k) => mayManageKeysOf(viewer, k.userId));
 }
 
 /** Null when the create is allowed, otherwise the sentence to 403 with. */
 export function createKeyDenial(viewer: KeyViewer, targetUserId: string): string | null {
-  if (targetUserId === viewer.id || managesAllKeys(viewer.role)) return null;
-  return `creating an API key that impersonates another user requires the owner or admin role; you can only create keys that act as yourself`;
+  return mayManageKeysOf(viewer, targetUserId)
+    ? null
+    : "creating an API key that impersonates another user requires the owner or admin role; you can only create keys that act as yourself";
 }
 
 /** Null when the revoke is allowed, otherwise the sentence to 403 with. */
 export function revokeKeyDenial(viewer: KeyViewer, key: { userId: string }): string | null {
-  if (key.userId === viewer.id || managesAllKeys(viewer.role)) return null;
-  return `this API key impersonates another user; only its owner, or a workspace owner or admin, can revoke it`;
+  return mayManageKeysOf(viewer, key.userId)
+    ? null
+    : "this API key impersonates another user; only its owner, or a workspace owner or admin, can revoke it";
+}
+
+/** What the API shows of a key: a short fingerprint is enough to match it to a log line. */
+function keyView({ tokenHash, ...rest }: ApiKey): Omit<ApiKey, "tokenHash"> & { tokenFingerprint: string } {
+  return { ...rest, tokenFingerprint: tokenHash.slice(0, 8) };
 }
 
 /**
@@ -56,20 +62,13 @@ export function revokeKeyDenial(viewer: KeyViewer, key: { userId: string }): str
 apiKeyRoutes.get("/api-keys", async (c) => {
   const auth = requireAuth(c);
   const keys = await workspace(c.env).listApiKeys();
-  const mine = visibleApiKeys(keys, auth.user);
-  return c.json({
-    apiKeys: mine.map(({ tokenHash, ...rest }) => ({
-      ...rest,
-      // A short fingerprint is enough to match a key to a log line.
-      tokenFingerprint: tokenHash.slice(0, 8),
-    })),
-  });
+  return c.json({ apiKeys: visibleApiKeys(keys, auth.user).map(keyView) });
 });
 
 /** Create. The token is in this response body and nowhere else, ever. */
 apiKeyRoutes.post("/api-keys", async (c) => {
   const auth = requireAuth(c);
-  const input = parseOrThrow(CreateApiKeyBody, await readJson(c));
+  const input = await readInput(c, CreateApiKeyBody);
 
   const userId = input.userId ?? auth.user.id;
   const denial = createKeyDenial(auth.user, userId);
@@ -83,7 +82,7 @@ apiKeyRoutes.post("/api-keys", async (c) => {
 
   const token = generateApiToken();
   const apiKey = await workspace(c.env).createApiKey(
-    { name: input.name, userId, tokenHash: await hashToken(token) },
+    { name: input.name, userId, tokenHash: await sha256Hex(token) },
     auth.actor
   );
 
@@ -110,23 +109,23 @@ const UpdateApiKeyBody = z.object({ canEmailRequesters: z.boolean() });
  */
 apiKeyRoutes.patch("/api-keys/:apiKeyId", async (c) => {
   const auth = requireAuth(c);
-  const apiKeyId = parseOrThrow(Id, c.req.param("apiKeyId"), "apiKeyId");
-  const input = parseOrThrow(UpdateApiKeyBody, await readJson(c));
-  if (!managesAllKeys(auth.user.role)) {
+  const apiKeyId = idParam(c, "apiKeyId");
+  const input = await readInput(c, UpdateApiKeyBody);
+  if (!isAdminRole(auth.user.role)) {
     throw forbidden("only a workspace owner or admin can change whether a key may email requesters");
   }
-  const { tokenHash, ...safe } = await workspace(c.env).setApiKeyEmailRequesters(
+  const apiKey = await workspace(c.env).setApiKeyEmailRequesters(
     apiKeyId,
     input.canEmailRequesters,
     auth.actor
   );
-  return c.json({ apiKey: { ...safe, tokenFingerprint: tokenHash.slice(0, 8) } });
+  return c.json({ apiKey: keyView(apiKey) });
 });
 
 /** Revoke. Idempotent from the caller's point of view. */
 apiKeyRoutes.delete("/api-keys/:apiKeyId", async (c) => {
   const auth = requireAuth(c);
-  const apiKeyId = parseOrThrow(Id, c.req.param("apiKeyId"), "apiKeyId");
+  const apiKeyId = idParam(c, "apiKeyId");
 
   // Looked up first so the ownership rule can be decided before anything is
   // written, and so a member never gets a 500 from the DO's own not-found.

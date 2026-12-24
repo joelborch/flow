@@ -5,7 +5,7 @@
 // The pieces the Sidebar mounts once, at its root:
 //   <NewListDialog />        — reads `newListFor`, so any row's + can open it
 // and the pieces it renders per row:
-//   <NewSpaceComposer />, <RenameRow />, <RowMenu />
+//   <NewSpaceComposer />, <RenameRow />, <RowMenu />, <NavButton />
 //
 // Cross-row UI state lives in module signals rather than lifted component
 // state, because the menu that starts a rename is unmounted by the time the
@@ -17,7 +17,7 @@ import { createList, createSpace, lists } from "../store/index.js";
 import { cn } from "./format.js";
 import { openList } from "./nav.js";
 import { expandSpace } from "./prefs.js";
-import { Menu, MenuItem, Plus, useDialogFocus } from "./ui.js";
+import { Menu, MenuItem, Modal, Plus, useDialogFocus } from "./ui.js";
 
 // --- shared row state ------------------------------------------------------
 
@@ -30,23 +30,34 @@ export const renamingId: Signal<string | null> = signal(null);
  *  it without reaching into the Sidebar's tree. */
 export const newSpaceOpen: Signal<boolean> = signal(false);
 
-export function startRename(id: string): void {
-  renamingId.value = id;
+/** Enter commits a one-line field. Escape, where the field handles it, abandons
+ *  the edit and stops there, so nothing underneath closes too. */
+function fieldKeys(onEnter: () => void, onEscape?: () => void) {
+  return (e: KeyboardEvent): void => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      onEnter();
+    } else if (e.key === "Escape" && onEscape) {
+      e.preventDefault();
+      e.stopPropagation();
+      onEscape();
+    }
+  };
 }
 
 // --- status sets -----------------------------------------------------------
 
-export type StatusSpec = Pick<Status, "name" | "color" | "type">;
+type StatusSpec = Pick<Status, "name" | "color" | "type">;
 
 /** Mirrors the server's fallback, so the "Default" chips are not a guess. */
-export const DEFAULT_STATUSES: StatusSpec[] = [
+const DEFAULT_STATUSES: StatusSpec[] = [
   { name: "To Do", color: "#8b8f9a", type: "open" },
   { name: "In Progress", color: "#3b82f6", type: "custom" },
   { name: "Done", color: "#22c55e", type: "closed" },
 ];
 
-export type StatusSetOption = {
-  /** "default", or the name+type signature shared by every list using this set. */
+type StatusSetOption = {
+  /** The name+type signature shared by every list using this set. */
   key: string;
   label: string;
   statuses: StatusSpec[];
@@ -58,7 +69,7 @@ export type StatusSetOption = {
  * names in the same order with the same types — colour is presentation and
  * deliberately not part of the identity.
  */
-export function statusSetOptions(): StatusSetOption[] {
+function statusSetOptions(): StatusSetOption[] {
   const seen = new Map<string, StatusSetOption>();
   for (const l of [...lists.value].sort((a, b) => a.position - b.position)) {
     const ordered = [...l.statuses].sort((a, b) => a.position - b.position);
@@ -73,37 +84,20 @@ export function statusSetOptions(): StatusSetOption[] {
   return [...seen.values()];
 }
 
-function StatusChips({ statuses }: { statuses: StatusSpec[] }) {
-  return (
-    <div class="mt-1.5 flex flex-wrap gap-1">
-      {statuses.map((s) => (
-        <span
-          key={s.name}
-          class="inline-flex items-center gap-1 rounded border border-line px-1.5 py-[1px] text-[11px] text-muted"
-        >
-          <span class="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: s.color }} />
-          {s.name}
-        </span>
-      ))}
-    </div>
-  );
-}
-
 // --- inline rename ---------------------------------------------------------
 
 /**
- * A one-field inline editor sized to sit exactly where the row's label was.
- * Enter commits (blank or unchanged just cancels), Escape and blur abandon.
+ * A one-field inline editor sized to sit exactly where the row's label was,
+ * shown while `renamingId` names the row. Enter commits (blank or unchanged
+ * just cancels), Escape and blur abandon.
  */
 export function RenameRow({
   value,
   onCommit,
-  onCancel,
   class: cls,
 }: {
   value: string;
   onCommit: (name: string) => void;
-  onCancel: () => void;
   class?: string;
 }) {
   const ref = useRef<HTMLInputElement>(null);
@@ -113,10 +107,13 @@ export function RenameRow({
     ref.current?.select();
   }, []);
 
+  const stop = (): void => {
+    renamingId.value = null;
+  };
   const commit = (): void => {
     const next = ref.current?.value.trim() ?? "";
-    if (next === "" || next === value) onCancel();
-    else onCommit(next);
+    stop();
+    if (next !== "" && next !== value) onCommit(next);
   };
 
   return (
@@ -125,17 +122,8 @@ export function RenameRow({
       type="text"
       defaultValue={value}
       spellcheck={false}
-      onBlur={onCancel}
-      onKeyDown={(e) => {
-        if (e.key === "Enter") {
-          e.preventDefault();
-          commit();
-        } else if (e.key === "Escape") {
-          e.preventDefault();
-          e.stopPropagation();
-          onCancel();
-        }
-      }}
+      onBlur={stop}
+      onKeyDown={fieldKeys(commit, stop)}
       class={cn(
         // No ring of our own: styles.css draws a global :focus-visible outline
         // in the accent, and this field is always focused while it exists.
@@ -148,7 +136,7 @@ export function RenameRow({
 
 // --- row menu --------------------------------------------------------------
 
-export type RowAction = { label: string; onSelect: () => void };
+type RowAction = { label: string; onSelect: () => void };
 
 /** The ⋯ affordance. Hidden until the row is hovered, focused, or active. */
 export function RowMenu({
@@ -224,6 +212,20 @@ export function AddListButton({ spaceId, show }: { spaceId: string; show?: boole
   );
 }
 
+/** A full-width command row in the nav's footer. */
+export function NavButton({ icon: Icon, label, onClick }: { icon: typeof Plus; label: string; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      class="flex w-full items-center gap-2 rounded-lg px-2 py-[6px] text-[13px] text-muted transition-colors hover:bg-raised hover:text-text"
+    >
+      <Icon class="h-3.5 w-3.5 text-faint" />
+      <span class="min-w-0 flex-1 truncate text-left">{label}</span>
+    </button>
+  );
+}
+
 // --- new space composer ----------------------------------------------------
 
 /**
@@ -257,16 +259,7 @@ export function NewSpaceComposer() {
   };
 
   if (!open) {
-    return (
-      <button
-        type="button"
-        onClick={() => setOpen(true)}
-        class="flex w-full items-center gap-2 rounded-lg px-2 py-[6px] text-[13px] text-muted transition-colors hover:bg-raised hover:text-text"
-      >
-        <Plus class="h-3.5 w-3.5 text-faint" />
-        <span class="min-w-0 flex-1 truncate text-left">New space</span>
-      </button>
-    );
+    return <NavButton icon={Plus} label="New space" onClick={() => setOpen(true)} />;
   }
 
   return (
@@ -280,16 +273,7 @@ export function NewSpaceComposer() {
         onBlur={() => {
           if (!busy) setOpen(false);
         }}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") {
-            e.preventDefault();
-            void submit();
-          } else if (e.key === "Escape") {
-            e.preventDefault();
-            e.stopPropagation();
-            setOpen(false);
-          }
-        }}
+        onKeyDown={fieldKeys(() => void submit(), () => setOpen(false))}
         class="w-full rounded-md border border-line bg-bg px-2 py-[4px] text-[13px] text-text placeholder:text-faint"
       />
     </div>
@@ -306,10 +290,14 @@ export function NewSpaceComposer() {
 export function NewListDialog() {
   const spaceId = newListFor.value;
   if (spaceId === null) return null;
-  return <NewListForm spaceId={spaceId} onClose={() => (newListFor.value = null)} />;
+  return <NewListForm spaceId={spaceId} />;
 }
 
-function NewListForm({ spaceId, onClose }: { spaceId: string; onClose: () => void }) {
+function closeNewList(): void {
+  newListFor.value = null;
+}
+
+function NewListForm({ spaceId }: { spaceId: string }) {
   const options = statusSetOptions();
   const [choice, setChoice] = useState("default");
   const [busy, setBusy] = useState(false);
@@ -325,18 +313,6 @@ function NewListForm({ spaceId, onClose }: { spaceId: string; onClose: () => voi
   // focus to whatever had it (the "+ New list" button) once this unmounts.
   useDialogFocus(dialogRef);
 
-  // Capture phase, and stopped, so the task panel's own Escape never also fires.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.preventDefault();
-      e.stopPropagation();
-      onClose();
-    };
-    document.addEventListener("keydown", onKey, true);
-    return () => document.removeEventListener("keydown", onKey, true);
-  }, [onClose]);
-
   const submit = async (): Promise<void> => {
     const name = ref.current?.value.trim() ?? "";
     if (name === "" || busy) return;
@@ -349,84 +325,71 @@ function NewListForm({ spaceId, onClose }: { spaceId: string; onClose: () => voi
       ...(picked ? { statuses: picked.statuses } : {}),
     });
     setBusy(false);
-    onClose();
+    closeNewList();
     // Only a server-assigned id is worth putting in the URL; a failed create
     // has already rolled the optimistic row back and toasted.
     if (list) openList(spaceId, list.id);
   };
 
   return (
-    <div
-      class="fixed inset-0 z-50 flex items-start justify-center bg-black/25 pt-[18vh] animate-[flow-fade-in_120ms_ease-out]"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+    <Modal
+      label="New list"
+      onClose={closeNewList}
+      panelRef={dialogRef}
+      scrimClass="fixed inset-0 z-50 flex items-start justify-center bg-black/25 pt-[18vh] animate-[flow-fade-in_120ms_ease-out]"
+      panelClass="w-[400px] max-w-[calc(100vw-32px)] overflow-hidden rounded-xl border border-line bg-surface shadow-xl shadow-black/[0.12] animate-[flow-pop_120ms_ease-out]"
     >
-      <div
-        ref={dialogRef}
-        tabIndex={-1}
-        role="dialog"
-        aria-modal="true"
-        aria-label="New list"
-        class="w-[400px] max-w-[calc(100vw-32px)] overflow-hidden rounded-xl border border-line bg-surface shadow-xl shadow-black/[0.12] animate-[flow-pop_120ms_ease-out]"
-      >
-        <div class="border-b border-line px-4 py-3">
-          <input
-            ref={ref}
-            type="text"
-            placeholder="List name"
-            spellcheck={false}
-            disabled={busy}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                void submit();
-              }
-            }}
-            class="w-full bg-transparent text-[14px] font-medium text-text placeholder:text-faint"
-          />
-        </div>
-
-        <div class="max-h-[46vh] overflow-y-auto px-2 py-2">
-          <p class="px-2 pb-1.5 text-[11px] font-semibold uppercase tracking-[0.07em] text-faint">
-            Statuses
-          </p>
-          <StatusSetChoice
-            selected={choice === "default"}
-            onSelect={() => setChoice("default")}
-            title="Default"
-            statuses={DEFAULT_STATUSES}
-          />
-          {options.map((o) => (
-            <StatusSetChoice
-              key={o.key}
-              selected={choice === o.key}
-              onSelect={() => setChoice(o.key)}
-              title={`Copy from ${o.label}`}
-              statuses={o.statuses}
-            />
-          ))}
-        </div>
-
-        <div class="flex items-center justify-end gap-2 border-t border-line px-3 py-2.5">
-          <button
-            type="button"
-            onClick={onClose}
-            class="rounded-lg px-2.5 py-1.5 text-[13px] text-muted transition-colors hover:bg-raised hover:text-text"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void submit()}
-            class="rounded-lg bg-accent px-3 py-1.5 text-[13px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
-          >
-            Create list
-          </button>
-        </div>
+      <div class="border-b border-line px-4 py-3">
+        <input
+          ref={ref}
+          type="text"
+          placeholder="List name"
+          spellcheck={false}
+          disabled={busy}
+          onKeyDown={fieldKeys(() => void submit())}
+          class="w-full bg-transparent text-[14px] font-medium text-text placeholder:text-faint"
+        />
       </div>
-    </div>
+
+      <div class="max-h-[46vh] overflow-y-auto px-2 py-2">
+        <p class="px-2 pb-1.5 text-[11px] font-semibold uppercase tracking-[0.07em] text-faint">
+          Statuses
+        </p>
+        <StatusSetChoice
+          selected={choice === "default"}
+          onSelect={() => setChoice("default")}
+          title="Default"
+          statuses={DEFAULT_STATUSES}
+        />
+        {options.map((o) => (
+          <StatusSetChoice
+            key={o.key}
+            selected={choice === o.key}
+            onSelect={() => setChoice(o.key)}
+            title={`Copy from ${o.label}`}
+            statuses={o.statuses}
+          />
+        ))}
+      </div>
+
+      <div class="flex items-center justify-end gap-2 border-t border-line px-3 py-2.5">
+        <button
+          type="button"
+          onClick={closeNewList}
+          class="rounded-lg px-2.5 py-1.5 text-[13px] text-muted transition-colors hover:bg-raised hover:text-text"
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void submit()}
+          class="rounded-lg bg-accent px-3 py-1.5 text-[13px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+        >
+          Create list
+        </button>
+      </div>
+    </Modal>
   );
 }
 
@@ -434,13 +397,11 @@ function StatusSetChoice({
   selected,
   onSelect,
   title,
-  hint,
   statuses,
 }: {
   selected: boolean;
   onSelect: () => void;
   title: string;
-  hint?: string;
   statuses: StatusSpec[];
 }) {
   return (
@@ -462,9 +423,18 @@ function StatusSetChoice({
           )}
         />
         <span class="min-w-0 flex-1 truncate text-[13px] text-text">{title}</span>
-        {hint && <span class="shrink-0 text-[11px] text-faint">{hint}</span>}
       </span>
-      <StatusChips statuses={statuses} />
+      <div class="mt-1.5 flex flex-wrap gap-1">
+        {statuses.map((s) => (
+          <span
+            key={s.name}
+            class="inline-flex items-center gap-1 rounded border border-line px-1.5 py-[1px] text-[11px] text-muted"
+          >
+            <span class="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: s.color }} />
+            {s.name}
+          </span>
+        ))}
+      </div>
     </button>
   );
 }

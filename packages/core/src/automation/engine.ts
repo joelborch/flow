@@ -9,7 +9,11 @@
 // depth + 1; outbound actions render their templates and get queued. Every
 // firing writes one automation_runs row.
 
-import { AUTOMATION_MAX_DEPTH, AutomationRule, type Action, type Delta } from "@flow/shared";
+import { AUTOMATION_MAX_DEPTH, AutomationRule, type Action, type Delta, errorMessage } from "@flow/shared";
+import { RULE_COLUMNS } from "../db-helpers.js";
+import { type RuleRow, parseJson } from "../rows.js";
+import { findAll } from "../sql.js";
+import { toWireDelta } from "../turn.js";
 import {
   buildTaskView,
   deltaTaskId,
@@ -18,97 +22,48 @@ import {
   matchesTrigger,
   ruleAppliesToScope,
 } from "./match.js";
-import { render } from "./template.js";
-import type {
-  ActionResult,
-  AutomationContext,
-  AutomationDelta,
-  SideEffectPayload,
-  TaskView,
-} from "./types.js";
-
-export type { AutomationContext, AutomationDelta, TaskView, TaskFacts, ActionResult, SideEffectPayload, AutomationScheduleContext } from "./types.js";
-export { AUTOMATION_MAX_DEPTH };
-
-const INTERNAL_ACTIONS = new Set<Action["kind"]>([
-  "set_status",
-  "set_assignee",
-  "set_priority",
-  "set_due_date",
-  "add_tags",
-  "remove_tags",
-  "create_next_recurring_task",
-  "create_task",
-  "create_subtask",
-  "move_to_list",
-]);
+import { render, taskUrl } from "./template.js";
+import type { ActionResult, AutomationContext, AutomationDelta, TaskView } from "./types.js";
 
 /** True when we've hit the automation-triggering-automation ceiling. */
 export function isDepthExceeded(depth: number): boolean {
   return depth >= AUTOMATION_MAX_DEPTH;
 }
 
-interface RuleColumns {
-  [column: string]: SqlStorageValue;
-  id: string;
-  name: string;
-  enabled: number;
-  scope: string;
-  trigger: string;
-  conditions: string;
-  actions: string;
-  created_at: number;
-  updated_at: number;
-}
-
 /**
  * All enabled rules, oldest first (rule order is action order when two rules
- * match the same delta).
+ * match the same delta). A malformed row is skipped, never repaired.
  */
 export function loadEnabledRules(sql: SqlStorage): AutomationRule[] {
-  const raw = readRuleObjects(sql);
-  const rules: AutomationRule[] = [];
-  for (const candidate of raw) {
+  return readRuleObjects(sql).flatMap((candidate) => {
     const parsed = AutomationRule.safeParse(candidate);
-    if (!parsed.success) {
-      console.error("automation: skipping malformed rule", parsed.error.message);
-      continue;
-    }
-    if (parsed.data.enabled) rules.push(parsed.data);
-  }
-  return rules;
+    if (parsed.success) return [parsed.data];
+    console.error("automation: skipping malformed rule", parsed.error.message);
+    return [];
+  });
 }
 
 function readRuleObjects(sql: SqlStorage): unknown[] {
+  const json = (text: string): unknown => parseJson<unknown>(text, undefined);
   try {
-    return sql
-      .exec<RuleColumns>(
-        `SELECT id, name, enabled, scope, trigger, conditions, actions, created_at, updated_at
-         FROM automation_rules WHERE enabled = 1 ORDER BY created_at`
-      )
-      .toArray()
-      .map((r) => ({
+    return findAll(
+      sql,
+      (r: RuleRow) => ({
         id: r.id,
         name: r.name,
         enabled: r.enabled !== 0,
-        scope: parseJson(r.scope),
-        trigger: parseJson(r.trigger),
-        conditions: parseJson(r.conditions) ?? [],
-        actions: parseJson(r.actions) ?? [],
+        scope: json(r.scope),
+        trigger: json(r.trigger),
+        conditions: json(r.conditions) ?? [],
+        actions: json(r.actions) ?? [],
         createdAt: r.created_at,
         updatedAt: r.updated_at,
-      }));
+      }),
+      `SELECT ${RULE_COLUMNS} FROM automation_rules WHERE enabled = 1 ORDER BY created_at`
+    );
   } catch (err) {
     console.error("automation: cannot read automation_rules", err);
     return [];
-  }
-}
-
-function parseJson(text: string): unknown {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return undefined;
   }
 }
 
@@ -151,31 +106,21 @@ export function runRule(
   rule: AutomationRule,
   view: TaskView,
   delta: AutomationDelta
-): ActionResult[] {
+): void {
   const triggerName = eventNameForTrigger(rule.trigger);
-
-  if (isDepthExceeded(ctx.depth)) {
-    const capped: ActionResult[] = [
-      {
-        action: "*",
-        ok: false,
-        dryRun: false,
-        detail:
+  const results = isDepthExceeded(ctx.depth)
+    ? [
+        failed(
+          "*",
           `automation depth cap (${AUTOMATION_MAX_DEPTH}) reached at depth ${ctx.depth}; ` +
-          `${rule.actions.length} action(s) skipped`,
-      },
-    ];
-    writeRunLog(ctx, rule.id, view.task.id, triggerName, capped);
-    return capped;
-  }
-
-  const results: ActionResult[] = [];
-  for (const action of rule.actions) {
-    results.push(runAction(ctx, rule, view, delta, action, triggerName));
-  }
+            `${rule.actions.length} action(s) skipped`
+        ),
+      ]
+    : rule.actions.map((action) => runAction(ctx, rule, view, delta, action, triggerName));
   writeRunLog(ctx, rule.id, view.task.id, triggerName, results);
-  return results;
 }
+
+const failed = (action: string, detail: string): ActionResult => ({ action, ok: false, dryRun: false, detail });
 
 function runAction(
   ctx: AutomationContext,
@@ -185,94 +130,57 @@ function runAction(
   action: Action,
   triggerName: string
 ): ActionResult {
+  const { task } = view;
   try {
-    if (INTERNAL_ACTIONS.has(action.kind)) {
-      const prepared: Action =
-        action.kind === "create_subtask"
-          ? { ...action, title: render(action.title, view) }
-          : action.kind === "create_task"
-            ? {
-                ...action,
-                title: render(action.title, view),
-                description: render(action.description, view),
-              }
-            : action;
-      // The rule id goes with the action so the DO can attribute the audit row
-      // to this rule rather than to whoever tripped the trigger.
-      ctx.applyAction(prepared, view.task.id, ctx.depth + 1, rule.id);
-      return { action: action.kind, ok: true, dryRun: false, detail: describe(prepared) };
-    }
-
     if (action.kind === "call_webhook") {
-      const payload: SideEffectPayload = {
+      ctx.enqueueSideEffect({
         kind: "webhook",
         url: action.url,
         secret: action.secret,
         body: {
           event: triggerName,
           delta: toWireDelta(delta),
-          task: view.task,
+          task,
           payload: toLegacyWebhookTaskPayload(view),
           workspace: view.appHostname,
         },
         ruleId: rule.id,
-        taskId: view.task.id,
-      };
-      ctx.enqueueSideEffect(payload);
-      return {
-        action: "call_webhook",
-        ok: true,
-        dryRun: false,
-        detail: `queued POST ${action.url}${action.secret ? " (signed)" : ""}`,
-      };
+        taskId: task.id,
+      });
+      const detail = `queued POST ${action.url}${action.secret ? " (signed)" : ""}`;
+      return { action: action.kind, ok: true, dryRun: false, detail };
     }
 
     if (action.kind === "send_email") {
-      const recipients = (templates: readonly string[]) =>
-        templates
-          .map((addr) => render(addr, view, "email").trim())
-          .filter((addr) => addr.length > 0 && addr.includes("@"));
+      const recipients = (templates: readonly string[] = []) =>
+        templates.map((addr) => render(addr, view, "email").trim()).filter((addr) => addr.includes("@"));
       const to = recipients(action.to);
-      const cc = recipients(action.cc ?? []);
-      const bcc = recipients(action.bcc ?? []);
-      if (to.length === 0) {
-        return { action: "send_email", ok: false, dryRun: false, detail: "no resolvable recipients" };
-      }
-      const dryRun = ctx.emailDryRun !== false;
-      const payload: SideEffectPayload = {
+      if (to.length === 0) return failed(action.kind, "no resolvable recipients");
+      ctx.enqueueSideEffect({
         kind: "email",
         to,
-        cc,
-        bcc,
+        cc: recipients(action.cc),
+        bcc: recipients(action.bcc),
         subject: render(action.subject, view),
         body: render(action.body, view),
         ruleId: rule.id,
-        taskId: view.task.id,
-      };
-      ctx.enqueueSideEffect(payload);
-      return {
-        action: "send_email",
-        ok: true,
-        dryRun,
-        detail: `queued to ${to.join(", ")}${dryRun ? " (EMAIL_DRY_RUN)" : ""}`,
-      };
+        taskId: task.id,
+      });
+      const dryRun = ctx.emailDryRun !== false;
+      const detail = `queued to ${to.join(", ")}${dryRun ? " (EMAIL_DRY_RUN)" : ""}`;
+      return { action: action.kind, ok: true, dryRun, detail };
     }
 
-    return { action: action.kind, ok: false, dryRun: false, detail: "unknown action" };
+    const prepared = { ...action };
+    if ("title" in prepared) prepared.title = render(prepared.title, view);
+    if ("description" in prepared) prepared.description = render(prepared.description, view);
+    // The rule id goes with the action so the DO can attribute the audit row
+    // to this rule rather than to whoever tripped the trigger.
+    ctx.applyAction(prepared, task.id, ctx.depth + 1, rule.id);
+    return { action: action.kind, ok: true, dryRun: false, detail: describe(prepared) };
   } catch (err) {
-    return {
-      action: action.kind,
-      ok: false,
-      dryRun: false,
-      detail: err instanceof Error ? err.message : String(err),
-    };
+    return failed(action.kind, errorMessage(err));
   }
-}
-
-/** Strip the automation-only extras before the delta leaves the workspace. */
-function toWireDelta(delta: AutomationDelta): Delta {
-  const { prev: _prev, taskId: _taskId, ...wire } = delta;
-  return wire;
 }
 
 /**
@@ -280,37 +188,28 @@ function toWireDelta(delta: AutomationDelta): Delta {
  * native `task` field. Dates are strings because ClickUp's API serialized
  * millisecond timestamps that way.
  */
-function toLegacyWebhookTaskPayload(view: TaskView) {
+function toLegacyWebhookTaskPayload({ task, statusName, list, space, assignee, appHostname }: TaskView) {
   const millis = (value: number | null) => (value === null ? null : String(value));
   return {
-    id: view.task.id,
-    flow_id: view.task.id,
-    clickup_id: view.task.clickupId,
-    name: view.task.title,
-    title: view.task.title,
-    description: view.task.description,
-    text_content: view.task.description,
-    status: { status: view.statusName },
-    list: { id: view.list.id, name: view.list.name },
-    space: { id: view.space.id, name: view.space.name },
-    assignees:
-      view.assignee === null
-        ? []
-        : [
-            {
-              id: view.assignee.id,
-              username: view.assignee.name,
-              email: view.assignee.email,
-            },
-          ],
-    priority: view.task.priority === null ? null : { priority: view.task.priority },
-    due_date: millis(view.task.dueDate),
-    start_date: millis(view.task.startDate),
-    date_created: String(view.task.createdAt),
-    date_updated: String(view.task.updatedAt),
-    date_closed: millis(view.task.closedAt),
-    tags: view.task.tags.map((name) => ({ name })),
-    url: `https://${view.appHostname}/t/${view.task.id}`,
+    id: task.id,
+    flow_id: task.id,
+    clickup_id: task.clickupId,
+    name: task.title,
+    title: task.title,
+    description: task.description,
+    text_content: task.description,
+    status: { status: statusName },
+    list: { id: list.id, name: list.name },
+    space: { id: space.id, name: space.name },
+    assignees: assignee === null ? [] : [{ id: assignee.id, username: assignee.name, email: assignee.email }],
+    priority: task.priority === null ? null : { priority: task.priority },
+    due_date: millis(task.dueDate),
+    start_date: millis(task.startDate),
+    date_created: String(task.createdAt),
+    date_updated: String(task.updatedAt),
+    date_closed: millis(task.closedAt),
+    tags: task.tags.map((name) => ({ name })),
+    url: taskUrl(appHostname, task.id),
   };
 }
 
@@ -341,7 +240,7 @@ function describe(action: Action): string {
   }
 }
 
-export function writeRunLog(
+function writeRunLog(
   ctx: AutomationContext,
   ruleId: string,
   taskId: string,

@@ -38,7 +38,7 @@ import {
 } from "../packages/shared/src/placeholder-email.mjs";
 
 export const DEFAULT_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-export const REQUIRED_LIVE_EMAIL_VARS = [
+const REQUIRED_LIVE_EMAIL_VARS = [
   "EMAIL_FROM",
   "EMAIL_FROM_NAME",
   "EMAIL_BRAND_NAME",
@@ -79,18 +79,6 @@ const INHERITABLE_WRANGLER_KEYS = [
   "no_bundle",
 ];
 
-function fail(message) {
-  console.error(`\n✗ deploy refused: ${message}`);
-  process.exit(1);
-}
-
-/**
- * Parse CLI arguments strictly and refuse ambient `CLOUDFLARE_ENV`,
- * `CLOUDFLARE_API_BASE_URL`, `CF_API_BASE_URL`, `CLOUDFLARE_API_HEADERS`, or
- * `CLOUDFLARE_COMPLIANCE_REGION`. Only `--config <path>`, `--config=<path>`,
- * `-c <path>`, `--env <name>`, `--env=<name>`, `-e <name>`, or
- * `FLOW_WRANGLER_CONFIG` are accepted.
- */
 const DISALLOWED_PROCESS_ENV = [
   ["CLOUDFLARE_ENV", "CLOUDFLARE_ENV is set; unset it and pass --env <name> explicitly so the target environment is unambiguous"],
   ["CLOUDFLARE_API_BASE_URL", "CLOUDFLARE_API_BASE_URL is set; unset it so deploy-guarded uses Cloudflare's default API endpoint"],
@@ -99,61 +87,55 @@ const DISALLOWED_PROCESS_ENV = [
   ["CLOUDFLARE_COMPLIANCE_REGION", "CLOUDFLARE_COMPLIANCE_REGION is set; unset it so deploy-guarded uses Cloudflare's default compliance endpoint"],
 ];
 
-function assertNoDisallowedProcessEnv(env) {
-  for (const [key, msg] of DISALLOWED_PROCESS_ENV) {
-    if (env[key]?.trim()) throw new Error(msg);
+const DEPLOY_FLAGS = [
+  { name: "config", long: "--config", short: "-c", operand: "a path", inlineOperand: "a non-empty path" },
+  { name: "env", long: "--env", short: "-e", operand: "an environment name", inlineOperand: "a non-empty environment name" },
+];
+
+/**
+ * Parse CLI arguments strictly and refuse ambient `CLOUDFLARE_ENV`,
+ * `CLOUDFLARE_API_BASE_URL`, `CF_API_BASE_URL`, `CLOUDFLARE_API_HEADERS`, or
+ * `CLOUDFLARE_COMPLIANCE_REGION`. Only `--config <path>`, `--config=<path>`,
+ * `-c <path>`, `--env <name>`, `--env=<name>`, `-e <name>`, or
+ * `FLOW_WRANGLER_CONFIG` are accepted.
+ */
+export function parseDeployArgs(argv, { cwd = process.cwd(), env = process.env, root = DEFAULT_ROOT } = {}) {
+  for (const [key, message] of DISALLOWED_PROCESS_ENV) {
+    if (env[key]?.trim()) throw new Error(message);
   }
-}
 
-function readNextFlagValue(argv, index, current, emptyMsg, dupMsg, trimValue = false) {
-  const raw = argv[index + 1];
-  const val = trimValue ? raw?.trim() : raw;
-  if (!val) throw new Error(emptyMsg);
-  if (current !== null) throw new Error(dupMsg);
-  return val;
-}
-
-export function parseDeployArgs(argv, opts = {}) {
-  const cwd = opts.cwd ?? process.cwd();
-  const env = opts.env ?? process.env;
-  const root = opts.root ?? DEFAULT_ROOT;
-
-  assertNoDisallowedProcessEnv(env);
-
-  let cliConfig = null;
-  let envName = null;
+  const values = { config: null, env: null };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--") continue;
-    if (arg === "--config" || arg === "-c") {
-      cliConfig = resolve(cwd, readNextFlagValue(argv, i++, cliConfig, `${arg} requires a path`, "duplicate config flag"));
-    } else if (arg.startsWith("--config=")) {
-      const val = arg.slice("--config=".length);
-      if (!val) throw new Error("--config= requires a non-empty path");
-      if (cliConfig !== null) throw new Error("duplicate config flag");
-      cliConfig = resolve(cwd, val);
-    } else if (arg === "--env" || arg === "-e") {
-      envName = readNextFlagValue(argv, i++, envName, `${arg} requires an environment name`, "duplicate env flag", true);
-    } else if (arg.startsWith("--env=")) {
-      const val = arg.slice("--env=".length).trim();
-      if (!val) throw new Error("--env= requires a non-empty environment name");
-      if (envName !== null) throw new Error("duplicate env flag");
-      envName = val;
-    } else {
+    const flag = DEPLOY_FLAGS.find(({ long, short }) => arg === long || arg === short || arg.startsWith(`${long}=`));
+    if (!flag) {
       throw new Error(
         `unexpected argument "${arg}"; deploy-guarded only accepts --config <path> and --env <name>`
       );
     }
+    const isInline = arg.startsWith(`${flag.long}=`);
+    const raw = isInline ? arg.slice(flag.long.length + 1) : argv[++i];
+    const value = flag.name === "env" ? raw?.trim() : raw;
+    if (!value) {
+      throw new Error(isInline ? `${flag.long}= requires ${flag.inlineOperand}` : `${arg} requires ${flag.operand}`);
+    }
+    if (values[flag.name] !== null) throw new Error(`duplicate ${flag.name} flag`);
+    values[flag.name] = value;
   }
 
-  const fromEnv = env.FLOW_WRANGLER_CONFIG?.trim();
-  const configPath = cliConfig ?? (fromEnv ? resolve(cwd, fromEnv) : join(root, "apps", "api", "wrangler.jsonc"));
-  return { configPath, envName };
+  const config = values.config ?? env.FLOW_WRANGLER_CONFIG?.trim();
+  const configPath = config ? resolve(cwd, config) : join(root, "apps", "api", "wrangler.jsonc");
+  return { configPath, envName: values.env };
 }
 
 /** Backwards-compatible wrapper returning only the resolved config path. */
-export function parseConfigArg(argv, opts = {}) {
+export function parseConfigArg(argv, opts) {
   return parseDeployArgs(argv, opts).configPath;
+}
+
+function envWithout(env, keyPattern) {
+  return Object.fromEntries(Object.entries(env).filter(([key]) => !keyPattern.test(key)));
 }
 
 /**
@@ -163,29 +145,16 @@ export function parseConfigArg(argv, opts = {}) {
  * `WRANGLER_*` override, and `CF_API_TOKEN`, `CF_ACCOUNT_ID`, `CF_API_BASE_URL`,
  * `CF_API_KEY`, and `CF_EMAIL`.
  */
-export function sanitizedWranglerEnv(env = process.env) {
-  const clean = {};
-  for (const [key, value] of Object.entries(env)) {
-    if (
-      /^(CLOUDFLARE_ENV|CLOUDFLARE_API_BASE_URL|CLOUDFLARE_API_KEY|CLOUDFLARE_EMAIL|CLOUDFLARE_API_HEADERS|CLOUDFLARE_COMPLIANCE_REGION|CLOUDFLARE_INCLUDE_PROCESS_ENV|WRANGLER_.*|CF_API_TOKEN|CF_ACCOUNT_ID|CF_API_BASE_URL|CF_API_KEY|CF_EMAIL)$/i.test(
-        key
-      )
-    ) {
-      continue;
-    }
-    clean[key] = value;
-  }
-  return clean;
+export function sanitizedWranglerEnv(env) {
+  return envWithout(
+    env,
+    /^(CLOUDFLARE_ENV|CLOUDFLARE_API_BASE_URL|CLOUDFLARE_API_KEY|CLOUDFLARE_EMAIL|CLOUDFLARE_API_HEADERS|CLOUDFLARE_COMPLIANCE_REGION|CLOUDFLARE_INCLUDE_PROCESS_ENV|WRANGLER_.*|CF_API_TOKEN|CF_ACCOUNT_ID|CF_API_BASE_URL|CF_API_KEY|CF_EMAIL)$/i
+  );
 }
 
 /** Return a copy of `env` stripped of ambient `VITE_*` variables before building the SPA. */
-export function sanitizedWebBuildEnv(env = process.env) {
-  const clean = {};
-  for (const [key, value] of Object.entries(env)) {
-    if (/^VITE_/i.test(key)) continue;
-    clean[key] = value;
-  }
-  return clean;
+export function sanitizedWebBuildEnv(env) {
+  return envWithout(env, /^VITE_/i);
 }
 
 /**
@@ -196,31 +165,17 @@ export function sanitizedWebBuildEnv(env = process.env) {
  */
 export function assertNoEnvFileOverrides(dirs, checkoutRoot) {
   const realRoot = realpathSync(checkoutRoot);
-  const visitedDirs = new Set();
-  for (const dir of dirs) {
-    if (!dir || !existsSync(dir)) continue;
-    const realDir = realpathSync(dir);
-    if (visitedDirs.has(realDir)) continue;
-    visitedDirs.add(realDir);
-
-    const names = readdirSync(realDir).sort();
-    for (const name of names) {
-      if (!ENV_FILE_NAME_PATTERN.test(name)) continue;
+  const realDirs = new Set(dirs.filter((dir) => existsSync(dir)).map((dir) => realpathSync(dir)));
+  for (const realDir of realDirs) {
+    for (const name of readdirSync(realDir).sort()) {
       const fullPath = join(realDir, name);
-      let isFile = false;
-      try {
-        isFile = statSync(fullPath).isFile();
-      } catch {
-        continue;
-      }
-      if (!isFile) continue;
+      if (!ENV_FILE_NAME_PATTERN.test(name) || !existsSync(fullPath) || !statSync(fullPath).isFile()) continue;
 
       const relFile = isWithinDir(realRoot, fullPath) ? relative(realRoot, fullPath) : fullPath;
-      const found = [];
       const raw = readFileSync(fullPath, "utf8").replace(/^\uFEFF/, "");
-      const lines = raw.split(/\r\n|\r|\n|\u2028|\u2029/);
-      for (let idx = 0; idx < lines.length; idx++) {
-        const line = lines[idx].trim();
+      const found = new Set();
+      for (const [idx, rawLine] of raw.split(/\r\n|\r|\n|\u2028|\u2029/).entries()) {
+        const line = rawLine.trim();
         if (!line || line.startsWith("#")) continue;
         const match = /^(?:export\s+)?([A-Za-z_][\w.-]*)(?:\s*=|:\s+)/.exec(line);
         if (!match) {
@@ -228,14 +183,11 @@ export function assertNoEnvFileOverrides(dirs, checkoutRoot) {
             `env file ${relFile} line ${idx + 1} cannot be parsed as KEY=value or KEY: value`
           );
         }
-        const varName = match[1];
-        if (FORBIDDEN_ENV_FILE_VAR_PATTERN.test(varName) && !found.includes(varName)) {
-          found.push(varName);
-        }
+        if (FORBIDDEN_ENV_FILE_VAR_PATTERN.test(match[1])) found.add(match[1]);
       }
-      if (found.length > 0) {
+      if (found.size > 0) {
         throw new Error(
-          `env file ${relFile} sets forbidden override variable(s): ${found.join(", ")}; remove them before running deploy-guarded`
+          `env file ${relFile} sets forbidden override variable(s): ${[...found].join(", ")}; remove them before running deploy-guarded`
         );
       }
     }
@@ -243,7 +195,7 @@ export function assertNoEnvFileOverrides(dirs, checkoutRoot) {
 }
 
 /** Return true iff `targetReal` equals `parentReal` or lies strictly inside it. */
-export function isWithinDir(parentReal, targetReal) {
+function isWithinDir(parentReal, targetReal) {
   const rel = relative(parentReal, targetReal);
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
@@ -252,17 +204,9 @@ export function isWithinDir(parentReal, targetReal) {
  * Resolve `absPath` through the deepest existing ancestor's `realpathSync`, so
  * symlinks in parent directories are caught even before build output exists.
  */
-export function resolveRealThroughAncestors(absPath) {
-  const normalized = resolve(absPath);
-  const tail = [];
-  let cur = normalized;
-  while (!existsSync(cur)) {
-    const parent = dirname(cur);
-    if (parent === cur) return normalized;
-    tail.unshift(basename(cur));
-    cur = parent;
-  }
-  return join(realpathSync(cur), ...tail);
+function resolveRealThroughAncestors(absPath) {
+  if (existsSync(absPath)) return realpathSync(absPath);
+  return join(resolveRealThroughAncestors(dirname(absPath)), basename(absPath));
 }
 
 /**
@@ -271,64 +215,15 @@ export function resolveRealThroughAncestors(absPath) {
  * `", }"` or `"//"` are never altered.
  */
 export function parseJsonc(src) {
-  let noComments = "";
-  let inString = false;
-  for (let i = 0; i < src.length; i++) {
-    const ch = src[i];
-    if (inString) {
-      noComments += ch;
-      if (ch === "\\") {
-        if (i + 1 < src.length) noComments += src[++i];
-      } else if (ch === '"') {
-        inString = false;
-      }
-    } else if (ch === '"') {
-      inString = true;
-      noComments += ch;
-    } else if (ch === "/" && src[i + 1] === "/") {
-      while (i < src.length && src[i] !== "\n") i++;
-      if (i < src.length) noComments += "\n";
-    } else if (ch === "/" && src[i + 1] === "*") {
-      const close = src.indexOf("*/", i + 2);
-      if (close === -1) throw new Error("unterminated block comment in wrangler config");
-      i = close + 1;
-    } else {
-      noComments += ch;
-    }
-  }
-
-  let cleaned = "";
-  inString = false;
-  for (let i = 0; i < noComments.length; i++) {
-    const ch = noComments[i];
-    if (inString) {
-      cleaned += ch;
-      if (ch === "\\") {
-        if (i + 1 < noComments.length) cleaned += noComments[++i];
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      cleaned += ch;
-      continue;
-    }
-    if (ch === ",") {
-      let j = i + 1;
-      while (j < noComments.length && /\s/.test(noComments[j])) j++;
-      if (noComments[j] === "}" || noComments[j] === "]") continue;
-    }
-    cleaned += ch;
-  }
-
+  // Each pattern matches whole string literals first, so the comment and comma
+  // alternatives can only ever match outside them. A bare "/*" token is a block
+  // comment that never closes.
+  const noComments = src.replace(/"(?:[^"\\]|\\[\s\S])*"?|\/\/[^\n]*|\/\*(?:[\s\S]*?\*\/)?/g, (token) => {
+    if (token === "/*") throw new Error("unterminated block comment in wrangler config");
+    return token.startsWith('"') ? token : "";
+  });
+  const cleaned = noComments.replace(/"(?:[^"\\]|\\[\s\S])*"?|,(?=\s*[}\]])/g, (token) => (token === "," ? "" : token));
   return JSON.parse(cleaned);
-}
-
-/** Read and parse a JSONC file. */
-export function readJsonc(path) {
-  return parseJsonc(readFileSync(path, "utf8"));
 }
 
 function isPlainObject(value) {
@@ -336,7 +231,7 @@ function isPlainObject(value) {
 }
 
 /** Verify a path field resolves strictly inside `realRoot` relative to `baseDir` (including symlinks). */
-function resolveContainedPath(rawValue, fieldName, baseDir, realRoot, { mustExist = false } = {}) {
+function resolveContainedPath(rawValue, fieldName, baseDir, realRoot, mustExist) {
   if (typeof rawValue !== "string" || !rawValue.trim()) {
     throw new Error(`${fieldName} must be a non-empty string`);
   }
@@ -361,6 +256,14 @@ function resolveContainedPath(rawValue, fieldName, baseDir, realRoot, { mustExis
   return ancestorReal;
 }
 
+function assertNoTopLevelOnlyKeys(envBlock, envName) {
+  for (const key of TOP_LEVEL_ONLY_WRANGLER_KEYS) {
+    if (envBlock[key] !== undefined) {
+      throw new Error(`env.${envName}.${key} is not allowed (top-level only in Wrangler)`);
+    }
+  }
+}
+
 /**
  * Compute the effective Wrangler target configuration for `envName` (or top-level
  * when `envName` is null). Follows Wrangler inheritance: inheritable settings
@@ -370,221 +273,66 @@ function resolveContainedPath(rawValue, fieldName, baseDir, realRoot, { mustExis
  * `wasm_modules`) are taken strictly from top-level `config` and refused under
  * `env.<name>`; `vars`, `define`, and bindings are NOT inherited.
  */
-export function resolveEffectiveConfig(config, envName = null) {
-  if (!envName) {
-    return {
-      environment: "(top-level)",
-      envName: null,
-      effectiveConfig: config,
-    };
-  }
+export function resolveEffectiveConfig(config, envName) {
+  if (!envName) return config;
   if (!isPlainObject(config.env) || !isPlainObject(config.env[envName])) {
     throw new Error(`wrangler environment "${envName}" is not defined in config.env`);
   }
   const envBlock = config.env[envName];
-  for (const key of TOP_LEVEL_ONLY_WRANGLER_KEYS) {
-    if (envBlock[key] !== undefined) {
-      throw new Error(`env.${envName}.${key} is not allowed (top-level only in Wrangler)`);
-    }
-  }
+  assertNoTopLevelOnlyKeys(envBlock, envName);
   const merged = {};
-  for (const key of TOP_LEVEL_ONLY_WRANGLER_KEYS) {
+  for (const key of [...TOP_LEVEL_ONLY_WRANGLER_KEYS, ...INHERITABLE_WRANGLER_KEYS]) {
     if (config[key] !== undefined) merged[key] = config[key];
   }
-  for (const key of INHERITABLE_WRANGLER_KEYS) {
-    if (envBlock[key] !== undefined) merged[key] = envBlock[key];
-    else if (config[key] !== undefined) merged[key] = config[key];
-  }
-  if (envBlock.name === undefined && typeof config.name === "string" && config.name.trim()) {
-    merged.name = `${config.name}-${envName}`;
-  }
-  // Non-inheritable bindings/vars/define come exclusively from the selected env block.
-  for (const [key, val] of Object.entries(envBlock)) {
-    if (!INHERITABLE_WRANGLER_KEYS.includes(key) && !TOP_LEVEL_ONLY_WRANGLER_KEYS.includes(key)) {
-      merged[key] = val;
-    }
-  }
-  return {
-    environment: envName,
-    envName,
-    effectiveConfig: merged,
-  };
+  if (typeof config.name === "string" && config.name.trim()) merged.name = `${config.name}-${envName}`;
+  // Object.assign, not spread: a "__proto__" key in the env block must land on
+  // merged's prototype, where validateTargetBlock still sees what it carries.
+  return Object.assign(merged, envBlock);
 }
 
-function assertEmptyObjectField(target, field, labelPrefix) {
-  const value = target[field];
-  if (value === undefined) return;
-  if (!isPlainObject(value)) throw new Error(`${labelPrefix}${field} must be an object`);
-  const keys = Object.keys(value);
-  if (keys.length > 0) {
-    throw new Error(`${labelPrefix}${field} is not allowed in guarded deploys (${keys.join(", ")})`);
-  }
+function assertOptionalObject(value, label) {
+  if (value !== undefined && !isPlainObject(value)) throw new Error(`${label} must be an object`);
 }
 
-function assertEmptyArrayField(target, field, labelPrefix) {
-  const value = target[field];
-  if (value === undefined) return;
-  if (!Array.isArray(value)) throw new Error(`${labelPrefix}${field} must be an array`);
-  if (value.length > 0) throw new Error(`${labelPrefix}${field} is not allowed in guarded deploys`);
+function assertOptionalArray(value, label) {
+  if (value !== undefined && !Array.isArray(value)) throw new Error(`${label} must be an array`);
 }
 
-function assertDisabledBooleanField(target, field, labelPrefix) {
-  const value = target[field];
-  if (value === undefined) return;
-  if (typeof value !== "boolean") throw new Error(`${labelPrefix}${field} must be a boolean`);
-  if (value) throw new Error(`${labelPrefix}${field} is not allowed in guarded deploys`);
+function assertEmptyObject(value, label) {
+  assertOptionalObject(value, label);
+  const keys = Object.keys(value ?? {});
+  if (keys.length > 0) throw new Error(`${label} is not allowed in guarded deploys (${keys.join(", ")})`);
 }
 
-function validateBuildConfig(target, labelPrefix, baseCandidates, realRoot) {
-  if (target.build === undefined) return;
-  if (!isPlainObject(target.build)) throw new Error(`${labelPrefix}build must be an object`);
-  if (target.build.command !== undefined && target.build.command !== null) {
-    throw new Error(`${labelPrefix}build.command is not allowed in guarded deploys`);
+function assertEmptyArray(value, label) {
+  assertOptionalArray(value, label);
+  if (value?.length > 0) throw new Error(`${label} is not allowed in guarded deploys`);
+}
+
+function assertDisabledBoolean(value, label) {
+  if (value !== undefined && typeof value !== "boolean") throw new Error(`${label} must be a boolean`);
+  if (value) throw new Error(`${label} is not allowed in guarded deploys`);
+}
+
+function validateDurableObjects(durableObjects, label) {
+  assertOptionalObject(durableObjects, label);
+  if (durableObjects?.script_name != null) {
+    throw new Error(`${label}.script_name is not allowed in guarded deploys`);
   }
-  if (target.build.cwd !== undefined) {
-    for (const base of baseCandidates) {
-      resolveContainedPath(target.build.cwd, `${labelPrefix}build.cwd`, base, realRoot);
-    }
-  }
-  if (target.build.watch_dir !== undefined) {
-    const dirs = Array.isArray(target.build.watch_dir) ? target.build.watch_dir : [target.build.watch_dir];
-    for (const dir of dirs) {
-      for (const base of baseCandidates) {
-        resolveContainedPath(dir, `${labelPrefix}build.watch_dir`, base, realRoot);
-      }
+  assertOptionalArray(durableObjects?.bindings, `${label}.bindings`);
+  for (const [i, binding] of (durableObjects?.bindings ?? []).entries()) {
+    assertOptionalObject(binding, `${label}.bindings[${i}]`);
+    if (String(binding.script_name ?? "").trim() !== "") {
+      throw new Error(`${label}.bindings[${i}].script_name is not allowed in guarded deploys`);
     }
   }
 }
 
-function validateSiteConfig(target, labelPrefix, configDir, realRoot, checkDefaultSiteEntry) {
-  let resolvedSiteBucket = null;
-  let resolvedSiteEntryPoint = null;
-  if (target.site === undefined) return { resolvedSiteBucket, resolvedSiteEntryPoint };
-  if (!isPlainObject(target.site)) throw new Error(`${labelPrefix}site must be an object`);
-
-  if (target.site.bucket !== undefined) {
-    resolvedSiteBucket = resolveContainedPath(
-      target.site.bucket,
-      `${labelPrefix}site.bucket`,
-      configDir,
-      realRoot,
-      { mustExist: checkDefaultSiteEntry }
-    );
-  }
-  const rawEntry = target.site["entry-point"];
-  if (rawEntry !== undefined) {
-    if (typeof rawEntry !== "string" || !rawEntry.trim()) {
-      throw new Error(`${labelPrefix}site["entry-point"] must be a non-empty string`);
-    }
-    resolvedSiteEntryPoint = resolveContainedPath(
-      rawEntry,
-      `${labelPrefix}site["entry-point"]`,
-      configDir,
-      realRoot,
-      { mustExist: true }
-    );
-  } else if (checkDefaultSiteEntry && target.main === undefined) {
-    resolvedSiteEntryPoint = resolveContainedPath(
-      "workers-site",
-      `${labelPrefix}site["entry-point"] (default workers-site)`,
-      configDir,
-      realRoot,
-      { mustExist: true }
-    );
-  }
-  return { resolvedSiteBucket, resolvedSiteEntryPoint };
-}
-
-function validateTargetPaths(target, labelPrefix, configDir, realRoot, requireAssetsExist, checkDefaultSiteEntry) {
-  // Wrangler always resolves main, assets.directory, tsconfig, and site paths
-  // relative to configDir (ignoring base_dir, which only controls moduleRoot).
-  const resolvedMain = target.main !== undefined
-    ? resolveContainedPath(target.main, `${labelPrefix}main`, configDir, realRoot, { mustExist: true })
-    : null;
-
-  let resolvedAssetsDir = null;
-  if (target.assets !== undefined) {
-    if (!isPlainObject(target.assets)) throw new Error(`${labelPrefix}assets must be an object`);
-    if (target.assets.directory !== undefined) {
-      resolvedAssetsDir = resolveContainedPath(
-        target.assets.directory,
-        `${labelPrefix}assets.directory`,
-        configDir,
-        realRoot,
-        { mustExist: requireAssetsExist }
-      );
-    }
-  }
-
-  const { resolvedSiteBucket, resolvedSiteEntryPoint } = validateSiteConfig(
-    target,
-    labelPrefix,
-    configDir,
-    realRoot,
-    checkDefaultSiteEntry
-  );
-
-  const resolvedTsconfigs = [];
-  if (target.tsconfig !== undefined) {
-    resolvedTsconfigs.push(
-      resolveContainedPath(target.tsconfig, `${labelPrefix}tsconfig`, configDir, realRoot, { mustExist: true })
-    );
-  }
-  return { resolvedMain, resolvedAssetsDir, resolvedSiteBucket, resolvedSiteEntryPoint, resolvedTsconfigs };
-}
-
-function validateBlobMaps(target, labelPrefix, baseCandidates, realRoot) {
-  for (const blobField of ["text_blobs", "data_blobs", "wasm_modules"]) {
-    if (target[blobField] === undefined) continue;
-    if (!isPlainObject(target[blobField])) throw new Error(`${labelPrefix}${blobField} must be an object`);
-    for (const [blobKey, blobPath] of Object.entries(target[blobField])) {
-      for (const base of baseCandidates) {
-        resolveContainedPath(blobPath, `${labelPrefix}${blobField}.${blobKey}`, base, realRoot);
-      }
-    }
-  }
-}
-
-function validateDurableObjectsConfig(target, labelPrefix) {
-  if (target.durable_objects === undefined) return;
-  if (!isPlainObject(target.durable_objects)) {
-    throw new Error(`${labelPrefix}durable_objects must be an object`);
-  }
-  if (target.durable_objects.script_name !== undefined && target.durable_objects.script_name !== null) {
-    throw new Error(`${labelPrefix}durable_objects.script_name is not allowed in guarded deploys`);
-  }
-  const bindings = target.durable_objects.bindings;
-  if (bindings === undefined) return;
-  if (!Array.isArray(bindings)) {
-    throw new Error(`${labelPrefix}durable_objects.bindings must be an array`);
-  }
-  for (let i = 0; i < bindings.length; i++) {
-    const binding = bindings[i];
-    if (!isPlainObject(binding)) {
-      throw new Error(`${labelPrefix}durable_objects.bindings[${i}] must be an object`);
-    }
-    if (binding.script_name !== undefined && binding.script_name !== null && String(binding.script_name).trim() !== "") {
-      throw new Error(
-        `${labelPrefix}durable_objects.bindings[${i}].script_name is not allowed in guarded deploys`
-      );
-    }
-  }
-}
-
-function validateMigrationsConfig(target, labelPrefix) {
-  if (target.migrations === undefined) return;
-  if (!Array.isArray(target.migrations)) throw new Error(`${labelPrefix}migrations must be an array`);
-  for (let i = 0; i < target.migrations.length; i++) {
-    const migration = target.migrations[i];
-    if (!isPlainObject(migration)) throw new Error(`${labelPrefix}migrations[${i}] must be an object`);
-    if (migration.deleted_classes !== undefined) {
-      if (!Array.isArray(migration.deleted_classes)) {
-        throw new Error(`${labelPrefix}migrations[${i}].deleted_classes must be an array`);
-      }
-      if (migration.deleted_classes.length > 0) {
-        throw new Error(`${labelPrefix}migrations[${i}].deleted_classes is not allowed in guarded deploys`);
-      }
-    }
+function validateMigrations(migrations, label) {
+  assertOptionalArray(migrations, label);
+  for (const [i, migration] of (migrations ?? []).entries()) {
+    assertOptionalObject(migration, `${label}[${i}]`);
+    assertEmptyArray(migration.deleted_classes, `${label}[${i}].deleted_classes`);
   }
 }
 
@@ -592,35 +340,61 @@ function validateTargetBlock(
   target,
   labelPrefix,
   configDir,
-  inheritedBaseDir,
   realRoot,
-  requireAssetsExist,
-  checkDefaultSiteEntry = false
+  { inheritedBaseDir = configDir, requireAssetsExist = false, checkDefaultSiteEntry = false }
 ) {
-  const effectiveBaseDir = target.base_dir !== undefined
-    ? resolveContainedPath(target.base_dir, `${labelPrefix}base_dir`, configDir, realRoot, { mustExist: true })
-    : inheritedBaseDir;
-  const baseCandidates = effectiveBaseDir === configDir ? [configDir] : [effectiveBaseDir, configDir];
+  // Wrangler always resolves main, assets.directory, tsconfig, and site paths
+  // relative to configDir (ignoring base_dir, which only controls moduleRoot).
+  const resolveOptional = (value, field, mustExist, baseDir = configDir) =>
+    value === undefined ? null : resolveContainedPath(value, `${labelPrefix}${field}`, baseDir, realRoot, mustExist);
 
-  assertEmptyObjectField(target, "alias", labelPrefix);
-  assertEmptyObjectField(target, "define", labelPrefix);
-  assertEmptyArrayField(target, "rules", labelPrefix);
-  assertDisabledBooleanField(target, "find_additional_modules", labelPrefix);
-  assertDisabledBooleanField(target, "no_bundle", labelPrefix);
-  validateBuildConfig(target, labelPrefix, baseCandidates, realRoot);
+  const resolvedBaseDir = resolveOptional(target.base_dir, "base_dir", true) ?? inheritedBaseDir;
+  const assertContainedFromBothBases = (value, field) => {
+    for (const baseDir of [resolvedBaseDir, configDir]) resolveOptional(value, field, false, baseDir);
+  };
 
-  const paths = validateTargetPaths(target, labelPrefix, configDir, realRoot, requireAssetsExist, checkDefaultSiteEntry);
-  validateBlobMaps(target, labelPrefix, baseCandidates, realRoot);
+  assertEmptyObject(target.alias, `${labelPrefix}alias`);
+  assertEmptyObject(target.define, `${labelPrefix}define`);
+  assertEmptyArray(target.rules, `${labelPrefix}rules`);
+  assertDisabledBoolean(target.find_additional_modules, `${labelPrefix}find_additional_modules`);
+  assertDisabledBoolean(target.no_bundle, `${labelPrefix}no_bundle`);
 
-  for (const arrayField of ["tail_consumers", "streaming_tail_consumers", "services", "containers"]) {
-    assertEmptyArrayField(target, arrayField, labelPrefix);
+  const { build, assets, site } = target;
+  assertOptionalObject(build, `${labelPrefix}build`);
+  if (build?.command != null) {
+    throw new Error(`${labelPrefix}build.command is not allowed in guarded deploys`);
   }
-  assertEmptyObjectField(target, "unsafe", labelPrefix);
-  validateDurableObjectsConfig(target, labelPrefix);
-  validateMigrationsConfig(target, labelPrefix);
+  assertContainedFromBothBases(build?.cwd, "build.cwd");
+  for (const dir of [build?.watch_dir].flat()) assertContainedFromBothBases(dir, "build.watch_dir");
 
-  return { ...paths, resolvedBaseDir: effectiveBaseDir };
+  const resolvedMain = resolveOptional(target.main, "main", true);
+  assertOptionalObject(assets, `${labelPrefix}assets`);
+  const resolvedAssetsDir = resolveOptional(assets?.directory, "assets.directory", requireAssetsExist);
+  assertOptionalObject(site, `${labelPrefix}site`);
+  const resolvedSiteBucket = resolveOptional(site?.bucket, "site.bucket", checkDefaultSiteEntry);
+  let resolvedSiteEntryPoint = resolveOptional(site?.["entry-point"], 'site["entry-point"]', true);
+  if (site && !resolvedSiteEntryPoint && !resolvedMain && checkDefaultSiteEntry) {
+    resolvedSiteEntryPoint = resolveOptional("workers-site", 'site["entry-point"] (default workers-site)', true);
+  }
+  const resolvedTsconfig = resolveOptional(target.tsconfig, "tsconfig", true);
+
+  for (const blobField of ["text_blobs", "data_blobs", "wasm_modules"]) {
+    assertOptionalObject(target[blobField], `${labelPrefix}${blobField}`);
+    for (const [blobKey, blobPath] of Object.entries(target[blobField] ?? {})) {
+      assertContainedFromBothBases(blobPath, `${blobField}.${blobKey}`);
+    }
+  }
+  for (const arrayField of ["tail_consumers", "streaming_tail_consumers", "services", "containers"]) {
+    assertEmptyArray(target[arrayField], `${labelPrefix}${arrayField}`);
+  }
+  assertEmptyObject(target.unsafe, `${labelPrefix}unsafe`);
+  validateDurableObjects(target.durable_objects, `${labelPrefix}durable_objects`);
+  validateMigrations(target.migrations, `${labelPrefix}migrations`);
+
+  return { resolvedBaseDir, resolvedMain, resolvedAssetsDir, resolvedSiteBucket, resolvedSiteEntryPoint, resolvedTsconfig };
 }
+
+const REPO_SCAN_MAX_BUFFER = 16 * 1024 * 1024;
 
 /**
  * Fail closed if any tracked file has `skip-worktree` (`S`) or `assume-unchanged`
@@ -628,20 +402,14 @@ function validateTargetBlock(
  * and `git diff`.
  */
 export function assertNoHiddenGitFlags(checkoutRoot) {
-  const realRoot = realpathSync(checkoutRoot);
-  const out = execFileSync("git", ["-c", "core.quotePath=false", "ls-files", "-v"], {
-    cwd: realRoot,
+  const flagged = execFileSync("git", ["-c", "core.quotePath=false", "ls-files", "-v"], {
+    cwd: checkoutRoot,
     encoding: "utf8",
-    maxBuffer: 16 * 1024 * 1024,
-  });
-  const flagged = [];
-  for (const line of out.split(/\r?\n/)) {
-    if (!line) continue;
-    if (/^[Sa-z] /.test(line)) {
-      const tag = line[0] === "S" ? "skip-worktree" : "assume-unchanged";
-      flagged.push(`${line.slice(2)} (${tag})`);
-    }
-  }
+    maxBuffer: REPO_SCAN_MAX_BUFFER,
+  })
+    .split(/\r?\n/)
+    .filter((line) => /^[Sa-z] /.test(line))
+    .map((line) => `${line.slice(2)} (${line[0] === "S" ? "skip-worktree" : "assume-unchanged"})`);
   if (flagged.length > 0) {
     throw new Error(
       `tracked files have skip-worktree or assume-unchanged set: ${flagged.join(", ")}`
@@ -650,31 +418,31 @@ export function assertNoHiddenGitFlags(checkoutRoot) {
 }
 
 /**
- * Fail closed if any gitignored or `.git/info/exclude` file exists under
- * `apps/api/src`, `apps/web/src`, or `packages` (ignoring only top-level
- * workspace `packages/<pkg>/node_modules/` directories). Always passes
+ * `git status` lines for `paths`, gitignored files included. Always passes
  * `-unormal` so local `status.showUntrackedFiles=no` cannot blind the scan.
  */
+function gitStatusLines(cwd, paths, opts) {
+  return execFileSync(
+    "git",
+    ["-c", "core.quotePath=false", "status", "--porcelain", "--ignored", "-unormal", "--", ...paths],
+    { cwd, encoding: "utf8", ...opts }
+  )
+    .split(/\r?\n/)
+    .filter(Boolean);
+}
+
+/**
+ * Fail closed if any gitignored or `.git/info/exclude` file exists under
+ * `apps/api/src`, `apps/web/src`, or `packages` (ignoring only top-level
+ * workspace `packages/<pkg>/node_modules/` directories).
+ */
 export function assertNoIgnoredSourceFiles(checkoutRoot) {
-  const realRoot = realpathSync(checkoutRoot);
-  const targets = ["apps/api/src", "apps/web/src", "packages"].filter((p) => existsSync(join(realRoot, p)));
+  const targets = ["apps/api/src", "apps/web/src", "packages"].filter((p) => existsSync(join(checkoutRoot, p)));
   if (targets.length === 0) return;
 
-  const out = execFileSync(
-    "git",
-    ["-c", "core.quotePath=false", "status", "--porcelain", "--ignored", "-unormal", "--", ...targets],
-    {
-      cwd: realRoot,
-      encoding: "utf8",
-      maxBuffer: 16 * 1024 * 1024,
-    }
-  );
-  const ignored = [];
-  for (const line of out.split(/\r?\n/)) {
-    if (!line.startsWith("!! ")) continue;
-    if (/^!! packages\/[^/]+\/node_modules\/$/.test(line)) continue;
-    ignored.push(line.slice(3));
-  }
+  const ignored = gitStatusLines(checkoutRoot, targets, { maxBuffer: REPO_SCAN_MAX_BUFFER })
+    .filter((line) => line.startsWith("!! ") && !/^!! packages\/[^/]+\/node_modules\/$/.test(line))
+    .map((line) => line.slice(3));
   if (ignored.length > 0) {
     throw new Error(`gitignored or excluded files exist in source trees: ${ignored.join(", ")}`);
   }
@@ -687,109 +455,67 @@ export function assertNoIgnoredSourceFiles(checkoutRoot) {
  * gitignored/excluded files exist under `apps/api/src`, `apps/web/src`, or
  * `packages`.
  */
-export function assertTrackedDeployPaths(
-  {
-    resolvedMain,
-    resolvedAssetsDir,
-    resolvedSiteBucket = null,
-    resolvedSiteEntryPoint = null,
-    resolvedTsconfigs = [],
-    configDir,
-    resolvedBaseDir,
-  },
-  checkoutRoot
+function assertTrackedDeployPaths(
+  { resolvedMain, resolvedAssetsDir, resolvedSiteBucket, resolvedSiteEntryPoint, resolvedTsconfig, resolvedBaseDir },
+  configDir,
+  realRoot
 ) {
-  const realRoot = realpathSync(checkoutRoot);
   assertNoHiddenGitFlags(realRoot);
   assertNoIgnoredSourceFiles(realRoot);
 
-  const assertGitTrackedFile = (absPath, label) => {
-    const relPath = relative(realRoot, absPath);
-    const tracked = spawnSync("git", ["ls-files", "--error-unmatch", "--", relPath], {
-      cwd: realRoot,
-      encoding: "utf8",
-    });
-    if (tracked.status !== 0) {
-      throw new Error(`${label} is not tracked by git: ${relPath}`);
-    }
+  const isTracked = (relPath) =>
+    spawnSync("git", ["ls-files", "--error-unmatch", "--", relPath], { cwd: realRoot }).status === 0;
+  const assertTracked = (relPath, label) => {
+    if (!isTracked(relPath)) throw new Error(`${label} is not tracked by git: ${relPath}`);
   };
-
-  const assertGitTrackedDir = (absDir, label) => {
+  const assertTrackedDir = (absDir, label) => {
     const relDir = relative(realRoot, absDir) || ".";
-    const trackedFiles = execFileSync("git", ["ls-files", "--", relDir], {
-      cwd: realRoot,
-      encoding: "utf8",
-    }).trim();
-    if (!trackedFiles) {
-      throw new Error(`${label} is not tracked by git: ${relDir}`);
-    }
-    const untrackedOrIgnored = execFileSync(
-      "git",
-      ["-c", "core.quotePath=false", "status", "--porcelain", "--ignored", "-unormal", "--", relDir],
-      { cwd: realRoot, encoding: "utf8" }
-    ).trim();
-    if (untrackedOrIgnored !== "") {
+    assertTracked(relDir, label);
+    if (gitStatusLines(realRoot, [relDir]).length > 0) {
       throw new Error(`${label} contains untracked or gitignored files: ${relDir}`);
     }
   };
 
   if (resolvedMain) {
-    assertGitTrackedFile(resolvedMain, "main");
+    assertTracked(relative(realRoot, resolvedMain), "main");
   }
-
   if (resolvedSiteBucket) {
-    assertGitTrackedDir(resolvedSiteBucket, "site.bucket");
+    assertTrackedDir(resolvedSiteBucket, "site.bucket");
   }
-
   if (resolvedSiteEntryPoint) {
     if (statSync(resolvedSiteEntryPoint).isDirectory()) {
-      assertGitTrackedDir(resolvedSiteEntryPoint, 'site["entry-point"]');
+      assertTrackedDir(resolvedSiteEntryPoint, 'site["entry-point"]');
     } else {
-      assertGitTrackedFile(resolvedSiteEntryPoint, 'site["entry-point"]');
+      assertTracked(relative(realRoot, resolvedSiteEntryPoint), 'site["entry-point"]');
     }
   }
 
-  const tsconfigSet = new Set(resolvedTsconfigs);
+  const tsconfigs = new Set(resolvedTsconfig ? [resolvedTsconfig] : []);
   for (const dir of [configDir, resolvedBaseDir]) {
-    if (!dir) continue;
     const implicitTsconfig = join(dir, "tsconfig.json");
-    if (existsSync(implicitTsconfig)) {
-      const realTsconfig = realpathSync(implicitTsconfig);
-      if (!isWithinDir(realRoot, realTsconfig)) {
-        throw new Error(`tsconfig.json resolves outside checkout: ${realTsconfig}`);
-      }
-      tsconfigSet.add(realTsconfig);
+    if (!existsSync(implicitTsconfig)) continue;
+    const realTsconfig = realpathSync(implicitTsconfig);
+    if (!isWithinDir(realRoot, realTsconfig)) {
+      throw new Error(`tsconfig.json resolves outside checkout: ${realTsconfig}`);
     }
+    tsconfigs.add(realTsconfig);
   }
-  for (const tsconfigPath of tsconfigSet) {
-    assertGitTrackedFile(tsconfigPath, "tsconfig");
+  for (const tsconfig of tsconfigs) {
+    assertTracked(relative(realRoot, tsconfig), "tsconfig");
   }
 
-  if (resolvedAssetsDir) {
-    const distDir = join(realRoot, "apps", "web", "dist");
-    const demoDistDir = join(realRoot, "apps", "web", "dist-demo");
-    if (resolvedAssetsDir === distDir || resolvedAssetsDir === demoDistDir) {
-      const webPkg = spawnSync(
-        "git",
-        ["ls-files", "--error-unmatch", "--", "apps/web/package.json"],
-        { cwd: realRoot, encoding: "utf8" }
-      );
-      if (webPkg.status !== 0) {
-        throw new Error("apps/web/package.json is not tracked by git");
-      }
-      const webDirty = execFileSync(
-        "git",
-        ["-c", "core.quotePath=false", "status", "--porcelain", "--ignored", "-unormal", "--", "apps/web"],
-        { cwd: realRoot, encoding: "utf8" }
-      )
-        .split(/\r?\n/)
-        .filter((line) => line && !/^!! apps\/web\/(node_modules|dist|dist-demo)\/$/.test(line));
-      if (webDirty.length > 0) {
-        throw new Error(`apps/web has uncommitted, untracked, or gitignored changes: ${webDirty.join(", ")}`);
-      }
-    } else {
-      assertGitTrackedDir(resolvedAssetsDir, "assets.directory");
+  if (selectWebBuildScript(resolvedAssetsDir, realRoot)) {
+    if (!isTracked("apps/web/package.json")) {
+      throw new Error("apps/web/package.json is not tracked by git");
     }
+    const webDirty = gitStatusLines(realRoot, ["apps/web"]).filter(
+      (line) => !/^!! apps\/web\/(node_modules|dist|dist-demo)\/$/.test(line)
+    );
+    if (webDirty.length > 0) {
+      throw new Error(`apps/web has uncommitted, untracked, or gitignored changes: ${webDirty.join(", ")}`);
+    }
+  } else if (resolvedAssetsDir) {
+    assertTrackedDir(resolvedAssetsDir, "assets.directory");
   }
 }
 
@@ -798,13 +524,9 @@ export function assertTrackedDeployPaths(
  * every path (`main`, `assets.directory`, `base_dir`, `site.bucket`,
  * `site["entry-point"]`, `tsconfig`, `text_blobs`, `build`, `alias`) inside
  * `checkoutRoot`, forbid top-level-only fields inside `env.<name>`, and verify
- * git-tracked `main`, `site`, `tsconfig`, and `assets` targets unless
- * `checkGitTracked: false`.
+ * git-tracked `main`, `site`, `tsconfig`, and `assets` targets.
  */
-export function validateDeployConfig(configPath, checkoutRoot, opts = {}) {
-  const requireAssetsExist = opts.requireAssetsExist ?? false;
-  const checkGitTracked = opts.checkGitTracked ?? true;
-  const envName = opts.envName ?? null;
+export function validateDeployConfig(configPath, checkoutRoot, { envName = null, requireAssetsExist = false } = {}) {
   const realRoot = realpathSync(checkoutRoot);
 
   if (!existsSync(configPath)) {
@@ -825,71 +547,40 @@ export function validateDeployConfig(configPath, checkoutRoot, opts = {}) {
   const configDir = dirname(realConfigPath);
   assertNoEnvFileOverrides([configDir, join(realRoot, "apps", "api"), realRoot], realRoot);
 
-  const topPaths = validateTargetBlock(
-    config,
-    "",
-    configDir,
-    configDir,
-    realRoot,
-    envName ? false : requireAssetsExist,
-    envName ? false : true
-  );
+  const topPaths = validateTargetBlock(config, "", configDir, realRoot, {
+    requireAssetsExist: !envName && requireAssetsExist,
+    checkDefaultSiteEntry: !envName,
+  });
 
-  if (config.env !== undefined) {
-    if (!isPlainObject(config.env)) {
-      throw new Error("env must be an object");
-    }
-    for (const [blockName, envBlock] of Object.entries(config.env)) {
-      if (!isPlainObject(envBlock)) {
-        throw new Error(`env.${blockName} must be an object`);
-      }
-      for (const key of TOP_LEVEL_ONLY_WRANGLER_KEYS) {
-        if (envBlock[key] !== undefined) {
-          throw new Error(`env.${blockName}.${key} is not allowed (top-level only in Wrangler)`);
-        }
-      }
-      validateTargetBlock(
-        envBlock,
-        `env.${blockName}.`,
-        configDir,
-        topPaths.resolvedBaseDir,
-        realRoot,
-        blockName === envName ? requireAssetsExist : false,
-        false
-      );
-    }
+  assertOptionalObject(config.env, "env");
+  for (const [blockName, envBlock] of Object.entries(config.env ?? {})) {
+    assertOptionalObject(envBlock, `env.${blockName}`);
+    assertNoTopLevelOnlyKeys(envBlock, blockName);
+    validateTargetBlock(envBlock, `env.${blockName}.`, configDir, realRoot, {
+      inheritedBaseDir: topPaths.resolvedBaseDir,
+      requireAssetsExist: blockName === envName && requireAssetsExist,
+    });
   }
 
-  const { environment, effectiveConfig } = resolveEffectiveConfig(config, envName);
-  const effectivePaths = validateTargetBlock(
-    effectiveConfig,
-    envName ? `env.${envName}.` : "",
-    configDir,
-    configDir,
-    realRoot,
+  const effectiveConfig = resolveEffectiveConfig(config, envName);
+  const effectivePaths = validateTargetBlock(effectiveConfig, envName ? `env.${envName}.` : "", configDir, realRoot, {
     requireAssetsExist,
-    true
-  );
-
-  if (checkGitTracked) {
-    assertTrackedDeployPaths(
-      { ...effectivePaths, configDir },
-      realRoot
-    );
-  }
+    checkDefaultSiteEntry: true,
+  });
+  assertTrackedDeployPaths(effectivePaths, configDir, realRoot);
 
   return {
     configPath: realConfigPath,
     config,
     effectiveConfig,
-    environment,
-    envName,
+    environment: envName ?? "(top-level)",
     configSha256,
-    resolvedMain: effectivePaths.resolvedMain,
-    resolvedAssetsDir: effectivePaths.resolvedAssetsDir,
-    resolvedSiteBucket: effectivePaths.resolvedSiteBucket,
-    resolvedSiteEntryPoint: effectivePaths.resolvedSiteEntryPoint,
+    ...effectivePaths,
   };
+}
+
+function configVars(effectiveConfig) {
+  return isPlainObject(effectiveConfig.vars) ? effectiveConfig.vars : {};
 }
 
 /**
@@ -897,43 +588,32 @@ export function validateDeployConfig(configPath, checkoutRoot, opts = {}) {
  * in a guarded production deploy.
  */
 export function assertDeployConfigAuthVars(effectiveConfig) {
-  if (!effectiveConfig?.main && !effectiveConfig?.site) return;
-  const vars = isPlainObject(effectiveConfig.vars) ? effectiveConfig.vars : {};
-  const raw = vars.DEV_NO_AUTH;
-  if (raw === true || String(raw ?? "").trim().toLowerCase() === "true") {
+  if (!effectiveConfig.main && !effectiveConfig.site) return;
+  if (String(configVars(effectiveConfig).DEV_NO_AUTH ?? "").trim().toLowerCase() === "true") {
     throw new Error('DEV_NO_AUTH cannot be "true" for a guarded production deploy');
   }
 }
 
+/** Map each distinct pattern in singular `route` and array `routes` to its first entry. */
+function effectiveRouteEntries({ route, routes }) {
+  const entries = new Map();
+  for (const entry of [route, ...(Array.isArray(routes) ? routes : [])]) {
+    const pattern = isPlainObject(entry) ? entry.pattern : entry;
+    if (pattern && typeof pattern === "string" && !entries.has(pattern)) entries.set(pattern, entry);
+  }
+  return entries;
+}
+
 /** Extract all effective route patterns from both singular `route` and array `routes`. */
 export function extractEffectiveRoutes(effectiveConfig) {
-  const patterns = [];
-  const addRoute = (r) => {
-    const pattern = typeof r === "string" ? r : isPlainObject(r) && typeof r.pattern === "string" ? r.pattern : null;
-    if (pattern && !patterns.includes(pattern)) patterns.push(pattern);
-  };
-  if (effectiveConfig?.route !== undefined) addRoute(effectiveConfig.route);
-  if (Array.isArray(effectiveConfig?.routes)) {
-    for (const r of effectiveConfig.routes) addRoute(r);
-  }
-  return patterns;
+  return [...effectiveRouteEntries(effectiveConfig).keys()];
 }
 
 /** Format effective route entries for display, marking `custom_domain: true` routes. */
 export function formatEffectiveRoutes(effectiveConfig) {
-  const entries = [];
-  const seen = new Set();
-  const addRoute = (r) => {
-    const pattern = typeof r === "string" ? r : isPlainObject(r) && typeof r.pattern === "string" ? r.pattern : null;
-    if (!pattern || seen.has(pattern)) return;
-    seen.add(pattern);
-    entries.push(isPlainObject(r) && r.custom_domain ? `${pattern} (custom_domain)` : pattern);
-  };
-  if (effectiveConfig?.route !== undefined) addRoute(effectiveConfig.route);
-  if (Array.isArray(effectiveConfig?.routes)) {
-    for (const r of effectiveConfig.routes) addRoute(r);
-  }
-  return entries;
+  return Array.from(effectiveRouteEntries(effectiveConfig), ([pattern, entry]) =>
+    entry.custom_domain ? `${pattern} (custom_domain)` : pattern
+  );
 }
 
 /**
@@ -941,7 +621,7 @@ export function formatEffectiveRoutes(effectiveConfig) {
  * publishing on `*.workers.dev` when unset and no `route`/`routes` exist.
  */
 export function resolveEffectiveWorkersDev(effectiveConfig) {
-  if (typeof effectiveConfig?.workers_dev === "boolean") {
+  if (typeof effectiveConfig.workers_dev === "boolean") {
     return { value: effectiveConfig.workers_dev, defaulted: false };
   }
   return { value: extractEffectiveRoutes(effectiveConfig).length === 0, defaulted: true };
@@ -952,7 +632,7 @@ export function resolveEffectiveWorkersDev(effectiveConfig) {
  * (`previews_enabled: undefined` when unset, preserving remote state).
  */
 export function resolveEffectivePreviewUrls(effectiveConfig) {
-  if (typeof effectiveConfig?.preview_urls === "boolean") {
+  if (typeof effectiveConfig.preview_urls === "boolean") {
     return { value: effectiveConfig.preview_urls, defaulted: false };
   }
   return { value: null, defaulted: true };
@@ -960,7 +640,7 @@ export function resolveEffectivePreviewUrls(effectiveConfig) {
 
 /** Extract effective cron expressions from `triggers.crons`. */
 export function extractEffectiveCrons(effectiveConfig) {
-  return Array.isArray(effectiveConfig?.triggers?.crons) ? effectiveConfig.triggers.crons : [];
+  return Array.isArray(effectiveConfig.triggers?.crons) ? effectiveConfig.triggers.crons : [];
 }
 
 function formatBoolSetting(resolved) {
@@ -968,26 +648,23 @@ function formatBoolSetting(resolved) {
   return resolved.defaulted ? `${resolved.value} (default)` : String(resolved.value);
 }
 
+const MIGRATION_CLASS_CHANGES = [
+  ["new_sqlite_classes", "new_sqlite", (name) => name],
+  ["new_classes", "new", (name) => name],
+  ["renamed_classes", "rename", (r) => `${r.from}->${r.to}`],
+  ["transferred_classes", "transfer", (t) => `${t.from}:${t.from_script}->${t.to}`],
+];
+
 /** Summarize DO migrations (tag plus added/renamed/transferred classes) for inspection. */
-export function summarizeMigrations(effectiveConfig) {
-  if (!Array.isArray(effectiveConfig?.migrations) || effectiveConfig.migrations.length === 0) {
+export function summarizeMigrations({ migrations }) {
+  if (!Array.isArray(migrations) || migrations.length === 0) {
     return "(none)";
   }
-  return effectiveConfig.migrations
+  return migrations
     .map((m) => {
-      const parts = [];
-      if (Array.isArray(m.new_sqlite_classes) && m.new_sqlite_classes.length) {
-        parts.push(`new_sqlite:${m.new_sqlite_classes.join("+")}`);
-      }
-      if (Array.isArray(m.new_classes) && m.new_classes.length) {
-        parts.push(`new:${m.new_classes.join("+")}`);
-      }
-      if (Array.isArray(m.renamed_classes) && m.renamed_classes.length) {
-        parts.push(`rename:${m.renamed_classes.map((r) => `${r.from}->${r.to}`).join("+")}`);
-      }
-      if (Array.isArray(m.transferred_classes) && m.transferred_classes.length) {
-        parts.push(`transfer:${m.transferred_classes.map((t) => `${t.from}:${t.from_script}->${t.to}`).join("+")}`);
-      }
+      const parts = MIGRATION_CLASS_CHANGES.filter(([field]) => Array.isArray(m[field]) && m[field].length).map(
+        ([field, label, describe]) => `${label}:${m[field].map(describe).join("+")}`
+      );
       const tag = m.tag ?? "(untagged)";
       return parts.length > 0 ? `${tag}(${parts.join(",")})` : tag;
     })
@@ -1001,17 +678,12 @@ export function summarizeMigrations(effectiveConfig) {
  * remains optional; Access vars do NOT mark email as live.
  */
 export function assertDeployConfigEmailVars(effectiveConfig) {
-  if (!effectiveConfig?.main && !effectiveConfig?.site) return;
-  const vars = isPlainObject(effectiveConfig.vars) ? effectiveConfig.vars : {};
-  if (vars.SANDBOX === "true") return;
-  if (vars.EMAIL_DRY_RUN !== "false") return;
+  if (!effectiveConfig.main && !effectiveConfig.site) return;
+  const vars = configVars(effectiveConfig);
+  if (vars.SANDBOX === "true" || vars.EMAIL_DRY_RUN !== "false") return;
 
-  const missing = [];
-  for (const key of REQUIRED_LIVE_EMAIL_VARS) {
-    const val = vars[key];
-    if (typeof val !== "string" || !val.trim()) missing.push(key);
-  }
-  if (typeof vars.EMAIL_FROM === "string" && vars.EMAIL_FROM.trim() && isPlaceholderEmail(vars.EMAIL_FROM)) {
+  const missing = REQUIRED_LIVE_EMAIL_VARS.filter((key) => typeof vars[key] !== "string" || !vars[key].trim());
+  if (!missing.includes("EMAIL_FROM") && isPlaceholderEmail(vars.EMAIL_FROM)) {
     missing.push(`EMAIL_FROM (placeholder "${vars.EMAIL_FROM.trim()}")`);
   }
   if (missing.length > 0) {
@@ -1031,37 +703,31 @@ export function selectWebBuildScript(resolvedAssetsDir, checkoutRoot) {
 }
 
 /** Parse `wrangler whoami --json` stdout and resolve the single target Cloudflare account. */
-export function resolveCloudflareAccount({ config, env = process.env, whoami = null }) {
+export function resolveCloudflareAccount({ config, env, whoami }) {
   const cfgId = typeof config.account_id === "string" ? config.account_id.trim() : "";
-  const envId = typeof env.CLOUDFLARE_ACCOUNT_ID === "string" ? env.CLOUDFLARE_ACCOUNT_ID.trim() : "";
+  const envId = env.CLOUDFLARE_ACCOUNT_ID?.trim();
   if (cfgId && envId && cfgId !== envId) {
     throw new Error(
       "account_id in config conflicts with CLOUDFLARE_ACCOUNT_ID; unset CLOUDFLARE_ACCOUNT_ID or align them"
     );
   }
-  const lookupId = cfgId || envId || null;
+  const lookupId = cfgId || envId;
   const accounts = Array.isArray(whoami?.accounts) ? whoami.accounts : [];
+  const describe = ({ id, name }) => ({ label: `${name} (${id})` });
 
   if (lookupId) {
-    const matched = accounts.find((a) => a && a.id === lookupId);
-    if (matched) {
-      return { id: matched.id, name: matched.name ?? null, label: `${matched.name} (${matched.id})` };
-    }
-    if (cfgId) {
-      return { id: cfgId, name: null, label: `${cfgId} (configured)` };
-    }
+    const matched = accounts.find((a) => a?.id === lookupId);
+    if (matched) return describe(matched);
+    if (cfgId) return { label: `${cfgId} (configured)` };
     throw new Error(
       "CLOUDFLARE_ACCOUNT_ID does not match any account from wrangler whoami; run `wrangler login` or set account_id in config"
     );
   }
 
-  if (!whoami || whoami.loggedIn !== true) {
+  if (whoami?.loggedIn !== true) {
     throw new Error("could not determine Cloudflare account (run `wrangler login` or set account_id)");
   }
-  if (accounts.length === 1) {
-    const acct = accounts[0];
-    return { id: acct.id, name: acct.name ?? null, label: `${acct.name} (${acct.id})` };
-  }
+  if (accounts.length === 1) return describe(accounts[0]);
   if (accounts.length > 1) {
     throw new Error(
       `multiple Cloudflare accounts (${accounts.map((a) => `${a.name} <${a.id}>`).join(", ")}); set account_id or CLOUDFLARE_ACCOUNT_ID explicitly`
@@ -1070,7 +736,7 @@ export function resolveCloudflareAccount({ config, env = process.env, whoami = n
   throw new Error("wrangler whoami returned zero Cloudflare accounts");
 }
 
-function queryWranglerWhoami(apiDir, wranglerEnv, spawnFn = spawnSync) {
+function queryWranglerWhoami(apiDir, wranglerEnv, spawnFn) {
   const res = spawnFn("pnpm", ["exec", "wrangler", "whoami", "--json"], {
     cwd: apiDir,
     env: wranglerEnv,
@@ -1088,61 +754,30 @@ function queryWranglerWhoami(apiDir, wranglerEnv, spawnFn = spawnSync) {
 }
 
 function summarizeBindings(config) {
-  const parts = [];
-  if (config.durable_objects?.bindings?.length) {
-    parts.push(
-      `DO[${config.durable_objects.bindings.map((b) => `${b.name}:${b.class_name}`).join(", ")}]`
-    );
-  }
-  if (config.r2_buckets?.length) {
-    parts.push(`R2[${config.r2_buckets.map((b) => `${b.binding}:${b.bucket_name}`).join(", ")}]`);
-  }
-  if (config.kv_namespaces?.length) {
-    parts.push(`KV[${config.kv_namespaces.map((k) => k.binding).join(", ")}]`);
-  }
-  if (config.d1_databases?.length) {
-    parts.push(`D1[${config.d1_databases.map((d) => `${d.binding}:${d.database_name ?? d.database_id ?? "?"}`).join(", ")}]`);
-  }
-  if (config.queues?.producers?.length) {
-    parts.push(`Queues[${config.queues.producers.map((q) => `${q.binding}:${q.queue}`).join(", ")}]`);
-  }
-  if (config.send_email?.length) {
-    parts.push(`Email[${config.send_email.map((e) => e.name).join(", ")}]`);
-  }
-  if (config.ratelimits?.length) {
-    parts.push(`RateLimits[${config.ratelimits.map((r) => r.name).join(", ")}]`);
-  }
-  if (config.hyperdrive?.length) {
-    parts.push(`Hyperdrive[${config.hyperdrive.map((h) => h.binding).join(", ")}]`);
-  }
-  if (config.vectorize?.length) {
-    parts.push(`Vectorize[${config.vectorize.map((v) => `${v.binding}:${v.index_name ?? "?"}`).join(", ")}]`);
-  }
-  if (config.ai?.binding) {
-    parts.push(`AI[${config.ai.binding}]`);
-  }
-  if (config.analytics_engine_datasets?.length) {
-    parts.push(`Analytics[${config.analytics_engine_datasets.map((a) => a.binding).join(", ")}]`);
-  }
-  if (config.browser?.binding) {
-    parts.push(`Browser[${config.browser.binding}]`);
-  }
-  if (config.mtls_certificates?.length) {
-    parts.push(`mTLS[${config.mtls_certificates.map((m) => m.binding).join(", ")}]`);
-  }
-  if (config.dispatch_namespaces?.length) {
-    parts.push(`Dispatch[${config.dispatch_namespaces.map((d) => `${d.binding}:${d.namespace}`).join(", ")}]`);
-  }
-  if (config.workflows?.length) {
-    parts.push(`Workflows[${config.workflows.map((w) => `${w.binding}:${w.name}`).join(", ")}]`);
-  }
-  if (config.images?.binding) {
-    parts.push(`Images[${config.images.binding}]`);
-  }
-  if (config.version_metadata?.binding) {
-    parts.push(`VersionMeta[${config.version_metadata.binding}]`);
-  }
-  return parts.join(", ") || "(none)";
+  const list = (label, items, describe) => (items?.length ? `${label}[${items.map(describe).join(", ")}]` : null);
+  const single = (label, item) => (item?.binding ? `${label}[${item.binding}]` : null);
+  const byName = ({ name }) => name;
+  const byBinding = ({ binding }) => binding;
+  const parts = [
+    list("DO", config.durable_objects?.bindings, (b) => `${b.name}:${b.class_name}`),
+    list("R2", config.r2_buckets, (b) => `${b.binding}:${b.bucket_name}`),
+    list("KV", config.kv_namespaces, byBinding),
+    list("D1", config.d1_databases, (d) => `${d.binding}:${d.database_name ?? d.database_id ?? "?"}`),
+    list("Queues", config.queues?.producers, (q) => `${q.binding}:${q.queue}`),
+    list("Email", config.send_email, byName),
+    list("RateLimits", config.ratelimits, byName),
+    list("Hyperdrive", config.hyperdrive, byBinding),
+    list("Vectorize", config.vectorize, (v) => `${v.binding}:${v.index_name ?? "?"}`),
+    single("AI", config.ai),
+    list("Analytics", config.analytics_engine_datasets, byBinding),
+    single("Browser", config.browser),
+    list("mTLS", config.mtls_certificates, byBinding),
+    list("Dispatch", config.dispatch_namespaces, (d) => `${d.binding}:${d.namespace}`),
+    list("Workflows", config.workflows, (w) => `${w.binding}:${w.name}`),
+    single("Images", config.images),
+    single("VersionMeta", config.version_metadata),
+  ];
+  return parts.filter(Boolean).join(", ") || "(none)";
 }
 
 /** Deterministically hash all files in `dirPath` (refusing symlinks). */
@@ -1152,16 +787,14 @@ export function hashDirectory(dirPath) {
   }
   const hasher = createHash("sha256");
   const walk = (cur, prefix) => {
-    const entries = readdirSync(cur, { withFileTypes: true }).sort((a, b) =>
-      a.name < b.name ? -1 : a.name > b.name ? 1 : 0
-    );
-    for (const entry of entries) {
-      const full = join(cur, entry.name);
-      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-      if (entry.isSymbolicLink() || lstatSync(full).isSymbolicLink()) {
+    for (const name of readdirSync(cur).sort()) {
+      const full = join(cur, name);
+      const rel = prefix ? `${prefix}/${name}` : name;
+      const stat = lstatSync(full);
+      if (stat.isSymbolicLink()) {
         throw new Error(`symlink not allowed in assets directory: ${rel}`);
       }
-      if (entry.isDirectory()) {
+      if (stat.isDirectory()) {
         hasher.update(`D\0${rel}\0`);
         walk(full, rel);
       } else {
@@ -1175,8 +808,8 @@ export function hashDirectory(dirPath) {
   return hasher.digest("hex");
 }
 
-/** Format full resolved deploy summary (environment, account, routes/defaults, crons, migrations, bindings, vars). */
-export function formatResolvedConfig({
+/** Label/value pairs shown both on stdout and in the approval dialog, in display order. */
+function describeDeploy({
   effectiveConfig,
   environment,
   account,
@@ -1185,123 +818,78 @@ export function formatResolvedConfig({
   gitignored,
   resolvedMain,
   resolvedAssetsDir,
-  resolvedSiteEntryPoint = null,
+  resolvedSiteEntryPoint,
   checkoutRoot,
-  head,
-  commitSubject,
 }) {
-  const realRoot = realpathSync(checkoutRoot);
-  const relConfig = relative(realRoot, configPath) || configPath;
-  const relMain = resolvedMain
-    ? relative(realRoot, resolvedMain)
-    : resolvedSiteEntryPoint
-      ? `${relative(realRoot, resolvedSiteEntryPoint)} (site entry-point)`
-      : "(none — assets only)";
-  const relAssets = resolvedAssetsDir ? relative(realRoot, resolvedAssetsDir) : "(none)";
-  const hosts = formatEffectiveRoutes(effectiveConfig);
-  const workersDev = resolveEffectiveWorkersDev(effectiveConfig);
-  const previewUrls = resolveEffectivePreviewUrls(effectiveConfig);
-  const crons = extractEffectiveCrons(effectiveConfig);
-  const migrations = summarizeMigrations(effectiveConfig);
-  const vars = isPlainObject(effectiveConfig.vars) ? effectiveConfig.vars : {};
-  const varEntries = Object.keys(vars)
-    .sort()
-    .map((key) => {
-      const value = SECRET_VAR_PATTERN.test(key) ? "[redacted]" : JSON.stringify(vars[key]);
-      return `  ${key} = ${value}`;
-    });
-
+  const fromRoot = (path) => relative(realpathSync(checkoutRoot), path);
+  let main = "(none — assets only)";
+  if (resolvedMain) main = fromRoot(resolvedMain);
+  else if (resolvedSiteEntryPoint) main = `${fromRoot(resolvedSiteEntryPoint)} (site entry-point)`;
+  const routes = formatEffectiveRoutes(effectiveConfig).join(", ") || "(none)";
+  const workersDev = formatBoolSetting(resolveEffectiveWorkersDev(effectiveConfig));
+  const previewUrls = formatBoolSetting(resolveEffectivePreviewUrls(effectiveConfig));
   return [
-    `Worker:      ${effectiveConfig.name ?? "(unnamed)"}`,
-    `Environment: ${environment ?? "(top-level)"}`,
-    `Account:     ${account?.label ?? "(unknown)"}`,
-    `Config:      ${relConfig} (${gitignored ? "gitignored" : "tracked"}, sha256 ${configSha256.slice(0, 12)})`,
-    `Main:        ${relMain}`,
-    `Assets:      ${relAssets}`,
-    `Routes:      ${hosts.join(", ") || "(none)"} (workers_dev: ${formatBoolSetting(workersDev)}, preview_urls: ${formatBoolSetting(previewUrls)})`,
-    `Crons:       ${crons.join(", ") || "(none)"}`,
-    `Migrations:  ${migrations}`,
-    `Bindings:    ${summarizeBindings(effectiveConfig)}`,
-    `Commit:      ${head.slice(0, 7)} ${commitSubject}`,
-    `Vars:`,
-    ...(varEntries.length > 0 ? varEntries : ["  (none)"]),
+    ["Worker", effectiveConfig.name ?? "(unnamed)"],
+    ["Environment", environment],
+    ["Account", account.label],
+    ["Config", `${fromRoot(configPath)} (${gitignored ? "gitignored" : "tracked"}, sha256 ${configSha256.slice(0, 12)})`],
+    ["Main", main],
+    ["Assets", resolvedAssetsDir ? fromRoot(resolvedAssetsDir) : "(none)"],
+    ["Routes", `${routes} (workers_dev: ${workersDev}, preview_urls: ${previewUrls})`],
+    ["Crons", extractEffectiveCrons(effectiveConfig).join(", ") || "(none)"],
+    ["Migrations", summarizeMigrations(effectiveConfig)],
+    ["Bindings", summarizeBindings(effectiveConfig)],
+  ];
+}
+
+function describeCommit({ head, commitSubject }) {
+  return ["Commit", `${head.slice(0, 7)} ${commitSubject}`];
+}
+
+/** Format full resolved deploy summary (environment, account, routes/defaults, crons, migrations, bindings, vars). */
+export function formatResolvedConfig(info) {
+  const vars = configVars(info.effectiveConfig);
+  const varLines = Object.keys(vars)
+    .sort()
+    .map((key) => `  ${key} = ${SECRET_VAR_PATTERN.test(key) ? "[redacted]" : JSON.stringify(vars[key])}`);
+  return [
+    ...[...describeDeploy(info), describeCommit(info)].map(([label, value]) => `${label}:`.padEnd(13) + value),
+    "Vars:",
+    ...(varLines.length > 0 ? varLines : ["  (none)"]),
   ].join("\n");
 }
 
 /** Compact summary shown inside the macOS human-presence confirmation dialog. */
-export function formatDialogSummary({
-  effectiveConfig,
-  environment,
-  account,
-  configPath,
-  configSha256,
-  gitignored,
-  resolvedMain,
-  resolvedAssetsDir,
-  resolvedSiteEntryPoint = null,
-  checkoutRoot,
-  head,
-  commitSubject,
-}) {
-  const realRoot = realpathSync(checkoutRoot);
-  const relMain = resolvedMain
-    ? relative(realRoot, resolvedMain)
-    : resolvedSiteEntryPoint
-      ? `${relative(realRoot, resolvedSiteEntryPoint)} (site entry-point)`
-      : "(none — assets only)";
-  const hosts = formatEffectiveRoutes(effectiveConfig);
-  const workersDev = resolveEffectiveWorkersDev(effectiveConfig);
-  const previewUrls = resolveEffectivePreviewUrls(effectiveConfig);
-  const crons = extractEffectiveCrons(effectiveConfig);
-  const migrations = summarizeMigrations(effectiveConfig);
-  const vars = isPlainObject(effectiveConfig.vars) ? effectiveConfig.vars : {};
-  const fmtVar = (val) => (val === undefined ? "(unset)" : JSON.stringify(val));
-  const authVars = [
-    `OWNER_EMAIL=${fmtVar(vars.OWNER_EMAIL)}`,
-    `DEV_NO_AUTH=${fmtVar(vars.DEV_NO_AUTH)}`,
-    `ACCESS_TEAM_DOMAIN=${fmtVar(vars.ACCESS_TEAM_DOMAIN)}`,
-    `ACCESS_AUD=${fmtVar(vars.ACCESS_AUD)}`,
-  ];
-  if (vars.MCP_ACCESS_OAUTH_ENABLED !== undefined || vars.MCP_ACCESS_AUD !== undefined) {
-    authVars.push(
-      `MCP_ACCESS_OAUTH_ENABLED=${fmtVar(vars.MCP_ACCESS_OAUTH_ENABLED)}`,
-      `MCP_ACCESS_AUD=${fmtVar(vars.MCP_ACCESS_AUD)}`
+export function formatDialogSummary(info) {
+  const vars = configVars(info.effectiveConfig);
+  const showVars = (keys) => keys.map((key) => `${key}=${JSON.stringify(vars[key]) ?? "(unset)"}`).join(", ");
+  const authKeys = ["OWNER_EMAIL", "DEV_NO_AUTH", "ACCESS_TEAM_DOMAIN", "ACCESS_AUD"];
+  const mcpKeys = ["MCP_ACCESS_OAUTH_ENABLED", "MCP_ACCESS_AUD"];
+  if (mcpKeys.some((key) => vars[key] !== undefined)) authKeys.push(...mcpKeys);
+  return [
+    ...describeDeploy(info),
+    ["Auth", showVars(authKeys)],
+    ["Vars", showVars(["APP_HOSTNAME", "EMAIL_FROM", "EMAIL_DRY_RUN"])],
+    describeCommit(info),
+  ]
+    .map(([label, value]) => `${label}: ${value}`)
+    .join("\n");
+}
+
+function assertMacOS(platform) {
+  if (platform !== "darwin") {
+    throw new Error(
+      "guarded production deploy requires macOS (/usr/bin/osascript) human-presence approval; off macOS, build and deploy with wrangler directly"
     );
   }
-  const keyVars = [
-    `APP_HOSTNAME=${fmtVar(vars.APP_HOSTNAME)}`,
-    `EMAIL_FROM=${fmtVar(vars.EMAIL_FROM)}`,
-    `EMAIL_DRY_RUN=${fmtVar(vars.EMAIL_DRY_RUN)}`,
-  ].join(", ");
-  return [
-    `Worker: ${effectiveConfig.name ?? "(unnamed)"}`,
-    `Environment: ${environment ?? "(top-level)"}`,
-    `Account: ${account?.label ?? "(unknown)"}`,
-    `Config: ${relative(realRoot, configPath)} (${gitignored ? "gitignored" : "tracked"}, sha256 ${configSha256.slice(0, 12)})`,
-    `Main: ${relMain}`,
-    `Assets: ${resolvedAssetsDir ? relative(realRoot, resolvedAssetsDir) : "(none)"}`,
-    `Routes: ${hosts.join(", ") || "(none)"} (workers_dev: ${formatBoolSetting(workersDev)}, preview_urls: ${formatBoolSetting(previewUrls)})`,
-    `Crons: ${crons.join(", ") || "(none)"}`,
-    `Migrations: ${migrations}`,
-    `Bindings: ${summarizeBindings(effectiveConfig)}`,
-    `Auth: ${authVars.join(", ")}`,
-    `Vars: ${keyVars}`,
-    `Commit: ${head.slice(0, 7)} ${commitSubject}`,
-  ].join("\n");
 }
 
 /**
  * Request physical macOS human-presence approval via `/usr/bin/osascript`.
  * Terminal prompts are NOT human presence; off macOS, refuse cleanly.
  */
-export async function humanApproval(summary, opts = {}) {
-  const platform = opts.platform ?? process.platform;
-  const spawn = opts.spawn ?? spawnSync;
-  if (platform !== "darwin") {
-    throw new Error(
-      "guarded production deploy requires macOS (/usr/bin/osascript) human-presence approval; off macOS, build and deploy with wrangler directly"
-    );
-  }
+export async function humanApproval(summary, { platform = process.platform, spawn = spawnSync } = {}) {
+  assertMacOS(platform);
   const text = `${summary}\n\nThis deploys to PRODUCTION.`
     .replace(/\\/g, "\\\\")
     .replace(/"/g, '\\"')
@@ -1314,11 +902,6 @@ export async function humanApproval(summary, opts = {}) {
   return result.status === 0 && /button returned:Deploy/.test(result.stdout) && !/gave up:true/.test(result.stdout);
 }
 
-/**
- * End-to-end guarded production deploy workflow. Accepts injectable runtime
- * hooks so automated tests can drive every gate cleanly without calling
- * live Cloudflare APIs.
- */
 function verifyCheckoutClean(realRoot, expectedHead, git) {
   const branch = git("branch", "--show-current");
   if (branch !== "main") throw new Error(`on branch "${branch}"; deploy from main`);
@@ -1337,29 +920,22 @@ function verifyCheckoutClean(realRoot, expectedHead, git) {
   return current;
 }
 
-function verifyConfigUnchanged(configPath, realRoot, envName, expectedSha256) {
-  const verified = validateDeployConfig(configPath, realRoot, { envName, requireAssetsExist: true });
-  if (verified.configSha256 !== expectedSha256) {
+/**
+ * Validate the config for deploy. Given the `expected` earlier result, also
+ * require that the config file is byte-identical and the built assets exist.
+ */
+function validateForDeploy(configPath, realRoot, envName, expected = null) {
+  const validated = validateDeployConfig(configPath, realRoot, { envName, requireAssetsExist: expected !== null });
+  if (expected && validated.configSha256 !== expected.configSha256) {
     throw new Error("wrangler config changed while deploy checks were running");
   }
-  assertDeployConfigAuthVars(verified.effectiveConfig);
-  assertDeployConfigEmailVars(verified.effectiveConfig);
-  return verified;
+  assertDeployConfigAuthVars(validated.effectiveConfig);
+  assertDeployConfigEmailVars(validated.effectiveConfig);
+  return validated;
 }
 
-function runWranglerDryRun(apiDir, configPath, envFlags, wranglerEnv, run) {
-  const dryRunDir = mkdtempSync(join(tmpdir(), "flow-deploy-"));
-  try {
-    run(
-      "wrangler dry run",
-      "pnpm",
-      ["exec", "wrangler", "deploy", "--dry-run", "--config", configPath, ...envFlags, "--outdir", dryRunDir],
-      apiDir,
-      wranglerEnv
-    );
-  } finally {
-    rmSync(dryRunDir, { recursive: true, force: true });
-  }
+function hashAssets({ resolvedAssetsDir }) {
+  return resolvedAssetsDir ? hashDirectory(resolvedAssetsDir) : null;
 }
 
 async function probeDeployedHealth(effectiveConfig, fetchFn, log, errLog) {
@@ -1373,38 +949,34 @@ async function probeDeployedHealth(effectiveConfig, fetchFn, log, errLog) {
   }
 }
 
-export async function runDeploy(opts = {}) {
-  const root = opts.root ?? DEFAULT_ROOT;
+/**
+ * End-to-end guarded production deploy workflow. Accepts injectable runtime
+ * hooks so automated tests can drive every gate cleanly without calling
+ * live Cloudflare APIs.
+ */
+export async function runDeploy({
+  root = DEFAULT_ROOT,
+  argv = process.argv.slice(2),
+  env = process.env,
+  cwd = process.cwd(),
+  platform = process.platform,
+  spawnSync: spawnFn = spawnSync,
+  fetch: fetchFn = fetch,
+  humanApproval: approveFn = (summary) => humanApproval(summary, { platform, spawn: spawnFn }),
+  log = console.log,
+  errorLog = console.error,
+} = {}) {
   const realRoot = realpathSync(root);
   const apiDir = join(realRoot, "apps", "api");
-  const argv = opts.argv ?? process.argv.slice(2);
-  const env = opts.env ?? process.env;
-  const cwd = opts.cwd ?? process.cwd();
-  const platform = opts.platform ?? process.platform;
-  const execFn = opts.execFileSync ?? execFileSync;
-  const spawnFn = opts.spawnSync ?? spawnSync;
-  const fetchFn = opts.fetch ?? fetch;
-  const approveFn = opts.humanApproval ?? ((summary) => humanApproval(summary, { platform, spawn: spawnFn }));
-  const log = opts.log ?? console.log;
-  const errLog = opts.errorLog ?? console.error;
-
   const { configPath, envName } = parseDeployArgs(argv, { cwd, env, root: realRoot });
-  const initial = validateDeployConfig(configPath, realRoot, { envName });
-  assertDeployConfigAuthVars(initial.effectiveConfig);
-  assertDeployConfigEmailVars(initial.effectiveConfig);
-
-  if (platform !== "darwin") {
-    throw new Error(
-      "guarded production deploy requires macOS (/usr/bin/osascript) human-presence approval; off macOS, build and deploy with wrangler directly"
-    );
-  }
+  const initial = validateForDeploy(configPath, realRoot, envName);
+  assertMacOS(platform);
 
   const wranglerEnv = sanitizedWranglerEnv(env);
-  const webBuildEnv = sanitizedWebBuildEnv(env);
-  const git = (...args) => execFn("git", args, { cwd: realRoot, encoding: "utf8" }).trim();
-  const run = (label, cmd, args, runCwd = realRoot, runEnv = env) => {
+  const git = (...args) => execFileSync("git", args, { cwd: realRoot, encoding: "utf8" }).trim();
+  const runPnpm = (label, args, runCwd = realRoot, runEnv = env) => {
     log(`\n→ ${label}`);
-    const result = spawnFn(cmd, args, { cwd: runCwd, env: runEnv, stdio: "inherit" });
+    const result = spawnFn("pnpm", args, { cwd: runCwd, env: runEnv, stdio: "inherit" });
     if (result.status !== 0) throw new Error(`${label} failed`);
   };
 
@@ -1412,30 +984,35 @@ export async function runDeploy(opts = {}) {
   git("fetch", "--quiet", "origin", "main");
   const head = verifyCheckoutClean(realRoot, null, git);
 
-  run("install (frozen lockfile)", "pnpm", ["install", "--frozen-lockfile"]);
-  run("typecheck", "pnpm", ["typecheck"]);
-  run("tests", "pnpm", ["test"]);
+  runPnpm("install (frozen lockfile)", ["install", "--frozen-lockfile"]);
+  runPnpm("typecheck", ["typecheck"]);
+  runPnpm("tests", ["test"]);
 
   const buildScript = selectWebBuildScript(initial.resolvedAssetsDir, realRoot);
-  if (buildScript && initial.resolvedAssetsDir) {
+  if (buildScript) {
     rmSync(initial.resolvedAssetsDir, { recursive: true, force: true });
-    run(`web ${buildScript}`, "pnpm", ["--filter", "@flow/web", buildScript], realRoot, webBuildEnv);
+    runPnpm(`web ${buildScript}`, ["--filter", "@flow/web", buildScript], realRoot, sanitizedWebBuildEnv(env));
   }
 
-  const afterBuild = verifyConfigUnchanged(initial.configPath, realRoot, envName, initial.configSha256);
-  const expectedAssetsHash = afterBuild.resolvedAssetsDir ? hashDirectory(afterBuild.resolvedAssetsDir) : null;
+  const afterBuild = validateForDeploy(initial.configPath, realRoot, envName, initial);
+  const expectedAssetsHash = hashAssets(afterBuild);
 
   const whoami = queryWranglerWhoami(apiDir, wranglerEnv, spawnFn);
   const account = resolveCloudflareAccount({ config: afterBuild.effectiveConfig, env: wranglerEnv, whoami });
-  const envFlags = envName ? ["--env", envName] : [];
-  runWranglerDryRun(apiDir, afterBuild.configPath, envFlags, wranglerEnv, run);
+  const targetFlags = ["--config", afterBuild.configPath, ...(envName ? ["--env", envName] : [])];
+  const dryRunDir = mkdtempSync(join(tmpdir(), "flow-deploy-"));
+  try {
+    const dryRunArgs = ["exec", "wrangler", "deploy", "--dry-run", ...targetFlags, "--outdir", dryRunDir];
+    runPnpm("wrangler dry run", dryRunArgs, apiDir, wranglerEnv);
+  } finally {
+    rmSync(dryRunDir, { recursive: true, force: true });
+  }
 
   const relConfig = relative(realRoot, afterBuild.configPath);
-  const gitignored = spawnFn("git", ["check-ignore", "-q", relConfig], { cwd: realRoot }).status === 0;
   const info = {
     ...afterBuild,
     account,
-    gitignored,
+    gitignored: spawnFn("git", ["check-ignore", "-q", relConfig], { cwd: realRoot }).status === 0,
     checkoutRoot: realRoot,
     head,
     commitSubject: git("log", "-1", "--format=%s"),
@@ -1445,27 +1022,19 @@ export async function runDeploy(opts = {}) {
   if (!(await approveFn(formatDialogSummary(info)))) throw new Error("not approved");
 
   verifyCheckoutClean(realRoot, head, git);
-  const preDeploy = verifyConfigUnchanged(initial.configPath, realRoot, envName, initial.configSha256);
-  if (
-    expectedAssetsHash !== null &&
-    (!preDeploy.resolvedAssetsDir || hashDirectory(preDeploy.resolvedAssetsDir) !== expectedAssetsHash)
-  ) {
+  const preDeploy = validateForDeploy(initial.configPath, realRoot, envName, initial);
+  if (hashAssets(preDeploy) !== expectedAssetsHash) {
     throw new Error("built assets changed while waiting for deploy approval");
   }
 
-  run("wrangler deploy", "pnpm", ["exec", "wrangler", "deploy", "--config", afterBuild.configPath, ...envFlags], apiDir, wranglerEnv);
-  await probeDeployedHealth(afterBuild.effectiveConfig, fetchFn, log, errLog);
+  runPnpm("wrangler deploy", ["exec", "wrangler", "deploy", ...targetFlags], apiDir, wranglerEnv);
+  await probeDeployedHealth(afterBuild.effectiveConfig, fetchFn, log, errorLog);
 }
 
-const isEntrypoint = (() => {
-  if (!process.argv[1]) return false;
-  try {
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return false;
-  }
-})();
-
-if (isEntrypoint) {
-  runDeploy().catch((err) => fail(err instanceof Error ? err.message : String(err)));
+const entryPath = process.argv[1] ?? "";
+if (existsSync(entryPath) && realpathSync(entryPath) === realpathSync(fileURLToPath(import.meta.url))) {
+  runDeploy().catch((err) => {
+    console.error(`\n✗ deploy refused: ${err instanceof Error ? err.message : err}`);
+    process.exit(1);
+  });
 }

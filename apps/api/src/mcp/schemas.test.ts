@@ -19,152 +19,100 @@ import {
   UpsertAutomationArgs,
 } from "./schemas.js";
 
-describe("flow_get_workspace_map input", () => {
-  it("needs no arguments and skips the tag scan unless asked", () => {
-    expect(GetWorkspaceMapArgs.parse({})).toEqual({
-      includeTags: false,
-      includeArchived: false,
-      format: "concise",
-    });
+const task = { listId: "ls_bugs", title: "Fix it" };
+const handoff = { listId: "ls_bugs", toUserId: "us_sam", title: "Pull March sessions", ask: "By page." };
+const rule = {
+  name: "Notify on urgent bugs",
+  scope: { kind: "list", listId: "ls_bugs" },
+  trigger: { kind: "status_changed", to: ["Triage"] },
+  actions: [{ kind: "add_tags", tags: ["triaged"] }],
+};
+const repeated = (length: number, item: unknown) => Array.from({ length }, () => item);
+
+describe("defaults", () => {
+  it.each<[string, z.ZodType, unknown, unknown]>([
+    [
+      "flow_get_workspace_map needs no arguments and skips the tag scan unless asked",
+      GetWorkspaceMapArgs,
+      {},
+      { includeTags: false, includeArchived: false, format: "concise" },
+    ],
+    [
+      "flow_create_task defaults the description and leaves status unset for the list's open status",
+      CreateTaskArgs,
+      task,
+      { ...task, description: "" },
+    ],
+    ["flow_update_task requires a taskId and nothing else", UpdateTaskArgs, { taskId: "tk_1" }, { taskId: "tk_1" }],
+    ["flow_move_task requires a taskId and nothing else", MoveTaskArgs, { taskId: "tk_1" }, { taskId: "tk_1" }],
+    [
+      "flow_search_tasks is entirely optional and defaults to 50 concise open tasks",
+      SearchTasksArgs,
+      {},
+      { includeClosed: false, limit: 50, format: "concise" },
+    ],
+    [
+      "flow_list_my_work defaults to the caller's open work, one concise page of 50",
+      ListMyWorkArgs,
+      {},
+      { scope: "assigned", includeClosed: false, limit: 50, format: "concise" },
+    ],
+    [
+      "flow_upsert_automation ships rules disabled with no conditions unless told otherwise",
+      UpsertAutomationArgs,
+      rule,
+      { ...rule, enabled: false, conditions: [] },
+    ],
+    ["flow_get_audit_log defaults to the 50 newest entries", GetAuditLogArgs, {}, { limit: 50 }],
+    [
+      "flow_list_handoffs defaults to incoming, 50 rows, concise, and leaves states to the DO",
+      ListHandoffsArgs,
+      {},
+      { direction: "incoming", limit: 50, format: "concise" },
+    ],
+  ])("%s", (_what, schema, input, parsed) => {
+    // Strict, so a key present but undefined counts as a difference.
+    expect(schema.parse(input)).toStrictEqual(parsed);
   });
 });
 
-describe("flow_create_task input", () => {
-  it("requires listId and a non-empty title", () => {
-    expect(CreateTaskArgs.safeParse({ title: "Fix it" }).success).toBe(false);
-    expect(CreateTaskArgs.safeParse({ listId: "ls_bugs", title: "" }).success).toBe(false);
-  });
-
-  it("defaults the description and leaves status unset for the list's open status", () => {
-    const parsed = CreateTaskArgs.parse({ listId: "ls_bugs", title: "Fix it" });
-    expect(parsed.description).toBe("");
-    expect(parsed.status).toBeUndefined();
-  });
-
-  it("takes a status NAME, not an id — any string is accepted and the DO validates it", () => {
-    expect(CreateTaskArgs.parse({ listId: "ls_bugs", title: "x", status: "In Progress" }).status).toBe(
-      "In Progress"
-    );
-  });
-
-  it("rejects an unknown priority but allows an explicit null", () => {
-    expect(
-      CreateTaskArgs.safeParse({ listId: "ls_bugs", title: "x", priority: "P0" }).success
-    ).toBe(false);
-    expect(CreateTaskArgs.parse({ listId: "ls_bugs", title: "x", priority: null }).priority).toBeNull();
-  });
-
-  it("rejects a non-integer or negative dueDate, since timestamps are epoch ms", () => {
-    expect(CreateTaskArgs.safeParse({ listId: "ls_bugs", title: "x", dueDate: 1.5 }).success).toBe(
-      false
-    );
-    expect(CreateTaskArgs.safeParse({ listId: "ls_bugs", title: "x", dueDate: -1 }).success).toBe(
-      false
-    );
-    expect(
-      CreateTaskArgs.safeParse({ listId: "ls_bugs", title: "x", dueDate: "2026-03-10" }).success
-    ).toBe(false);
-  });
-
-  it("accepts inline subtasks", () => {
-    const parsed = CreateTaskArgs.parse({
-      listId: "ls_bugs",
-      title: "x",
-      subtasks: [{ title: "Reproduce" }, { title: "Patch", assigneeId: "us_alice" }],
-    });
-    expect(parsed.subtasks).toHaveLength(2);
-  });
-});
-
-describe("flow_update_task / flow_move_task input", () => {
-  it("requires a taskId and nothing else", () => {
-    expect(UpdateTaskArgs.safeParse({}).success).toBe(false);
-    expect(UpdateTaskArgs.parse({ taskId: "tk_1" })).toEqual({ taskId: "tk_1" });
-    expect(MoveTaskArgs.parse({ taskId: "tk_1" })).toEqual({ taskId: "tk_1" });
-  });
-
-  it("distinguishes clearing a field (null) from leaving it alone (absent)", () => {
-    const cleared = UpdateTaskArgs.parse({ taskId: "tk_1", assigneeId: null, dueDate: null });
-    expect(cleared.assigneeId).toBeNull();
-    expect("assigneeId" in UpdateTaskArgs.parse({ taskId: "tk_1" })).toBe(false);
-  });
-
-  it("takes a fractional move position", () => {
-    expect(MoveTaskArgs.parse({ taskId: "tk_1", position: 1.5 }).position).toBe(1.5);
-  });
-});
-
-describe("flow_search_tasks input", () => {
-  it("is entirely optional and defaults to 50 concise open tasks", () => {
-    expect(SearchTasksArgs.parse({})).toEqual({
-      includeClosed: false,
-      limit: 50,
-      format: "concise",
-    });
-  });
-
-  it("takes status as an array of NAMES", () => {
-    expect(SearchTasksArgs.parse({ status: ["Triage", "In Progress"] }).status).toEqual([
-      "Triage",
-      "In Progress",
-    ]);
-    expect(SearchTasksArgs.safeParse({ status: "Triage" }).success).toBe(false);
-  });
-
-  it("caps limit at 200", () => {
-    expect(SearchTasksArgs.safeParse({ limit: 201 }).success).toBe(false);
-    expect(SearchTasksArgs.safeParse({ limit: 0 }).success).toBe(false);
-  });
-});
-
-describe("flow_list_my_work input", () => {
-  it("defaults to the caller's open work, one concise page of 50", () => {
-    const parsed = ListMyWorkArgs.parse({});
-    expect(parsed.assigneeId).toBeUndefined();
-    expect(parsed.cursor).toBeUndefined();
-    expect(parsed).toMatchObject({ includeClosed: false, limit: 50, format: "concise" });
-  });
-
-  it("takes a cursor, like every other pageable tool", () => {
-    expect(ListMyWorkArgs.parse({ cursor: "tk_1|1780000000000" }).cursor).toBe(
-      "tk_1|1780000000000"
-    );
-  });
-});
-
-describe("bulk and batch inputs", () => {
-  it("bulk create demands at least one task and caps the batch at 200", () => {
-    expect(BulkCreateTasksArgs.safeParse({ tasks: [] }).success).toBe(false);
-    expect(
-      BulkCreateTasksArgs.safeParse({
-        tasks: Array.from({ length: 201 }, () => ({ listId: "ls_bugs", title: "x" })),
-      }).success
-    ).toBe(false);
-    expect(
-      BulkCreateTasksArgs.parse({ tasks: [{ listId: "ls_bugs", title: "x" }] }).tasks
-    ).toHaveLength(1);
-  });
-
-  it("bulk create rejects the batch when one entry is invalid", () => {
-    const result = BulkCreateTasksArgs.safeParse({
-      tasks: [{ listId: "ls_bugs", title: "ok" }, { title: "no list" }],
-    });
-    expect(result.success).toBe(false);
-    expect(result.success === false && result.error.issues[0]!.path).toEqual(["tasks", 1, "listId"]);
-  });
-
-  it("create_subtasks needs a parent taskId and one to a hundred subtasks", () => {
-    expect(CreateSubtasksArgs.safeParse({ subtasks: [{ title: "x" }] }).success).toBe(false);
-    expect(CreateSubtasksArgs.safeParse({ taskId: "tk_1", subtasks: [] }).success).toBe(false);
-    expect(
-      CreateSubtasksArgs.safeParse({
-        taskId: "tk_1",
-        subtasks: Array.from({ length: 101 }, () => ({ title: "x" })),
-      }).success
-    ).toBe(false);
-    expect(
-      CreateSubtasksArgs.parse({ taskId: "tk_1", subtasks: [{ title: "Reproduce" }] }).subtasks
-    ).toEqual([{ title: "Reproduce" }]);
+describe("accepted input comes through unchanged", () => {
+  it.each<[string, z.ZodType, Record<string, unknown>]>([
+    // Any string: the DO is what validates it against the list.
+    ["a status NAME, not an id", CreateTaskArgs, { ...task, status: "In Progress" }],
+    ["an explicit null priority", CreateTaskArgs, { ...task, priority: null }],
+    [
+      "inline subtasks",
+      CreateTaskArgs,
+      { ...task, subtasks: [{ title: "Reproduce" }, { title: "Patch", assigneeId: "us_alice" }] },
+    ],
+    // Absent means leave it alone, which the defaults above cover.
+    ["null to clear a field", UpdateTaskArgs, { taskId: "tk_1", assigneeId: null, dueDate: null }],
+    ["a fractional move position", MoveTaskArgs, { taskId: "tk_1", position: 1.5 }],
+    ["status as an array of NAMES", SearchTasksArgs, { status: ["Triage", "In Progress"] }],
+    ["a my-work cursor, like every other pageable tool", ListMyWorkArgs, { cursor: "tk_1|1780000000000" }],
+    ["a one-task bulk create", BulkCreateTasksArgs, { tasks: [{ ...task, description: "" }] }],
+    ["a one-subtask batch", CreateSubtasksArgs, { taskId: "tk_1", subtasks: [{ title: "Reproduce" }] }],
+    ["an explicit done", ToggleSubtaskArgs, { subtaskId: "sb_1", done: true }],
+    ["a comment", CommentOnTaskArgs, { taskId: "tk_1", body: "on it" }],
+    [
+      "statuses by name in automation actions",
+      UpsertAutomationArgs,
+      { ...rule, actions: [{ kind: "set_status", statusName: "Shipped" }] },
+    ],
+    ["an audit cursor", GetAuditLogArgs, { cursor: 41823 }],
+    ["the legacy audit before", GetAuditLogArgs, { before: 41823 }],
+    [
+      "a handoff's epoch-ms dueDate, return format and context task ids",
+      RequestHandoffArgs,
+      { ...handoff, dueDate: 1_780_000_000_000, returnFormat: "a table", contextTaskIds: ["tk_1"] },
+    ],
+    ["a handoff state", ListHandoffsArgs, { states: ["needs_input"] }],
+    ["a handoff reply with a message", ReplyHandoffArgs, { taskId: "tk_1", message: "On it" }],
+    ["a handoff reply with a state", ReplyHandoffArgs, { taskId: "tk_1", state: "working" }],
+    ["a handoff reply with both", ReplyHandoffArgs, { taskId: "tk_1", message: "Done", state: "done" }],
+  ])("%s", (_what, schema, input) => {
+    expect(schema.parse(input)).toMatchObject(input);
   });
 
   it("subtasks carry no status — the field is not in the schema", () => {
@@ -176,136 +124,77 @@ describe("bulk and batch inputs", () => {
   });
 });
 
-describe("small write inputs", () => {
-  it("toggle_subtask requires an explicit done boolean", () => {
-    expect(ToggleSubtaskArgs.safeParse({ subtaskId: "sb_1" }).success).toBe(false);
-    expect(ToggleSubtaskArgs.parse({ subtaskId: "sb_1", done: true }).done).toBe(true);
+describe("rejected input", () => {
+  it.each<[string, z.ZodType, unknown, Array<string | number>, string?]>([
+    ["a task with no listId", CreateTaskArgs, { title: "Fix it" }, ["listId"]],
+    ["a task with an empty title", CreateTaskArgs, { ...task, title: "" }, ["title"]],
+    ["an unknown priority", CreateTaskArgs, { ...task, priority: "P0" }, ["priority"]],
+    // Timestamps are epoch ms.
+    ["a non-integer dueDate", CreateTaskArgs, { ...task, dueDate: 1.5 }, ["dueDate"]],
+    ["a negative dueDate", CreateTaskArgs, { ...task, dueDate: -1 }, ["dueDate"]],
+    ["a dueDate string", CreateTaskArgs, { ...task, dueDate: "2026-03-10" }, ["dueDate"]],
+    ["an update with no taskId", UpdateTaskArgs, {}, ["taskId"]],
+    ["status as a bare string", SearchTasksArgs, { status: "Triage" }, ["status"]],
+    ["a search limit over 200", SearchTasksArgs, { limit: 201 }, ["limit"]],
+    ["a search limit of 0", SearchTasksArgs, { limit: 0 }, ["limit"]],
+    ["an empty bulk create", BulkCreateTasksArgs, { tasks: [] }, ["tasks"]],
+    ["a bulk create over 200", BulkCreateTasksArgs, { tasks: repeated(201, task) }, ["tasks"]],
+    [
+      "a whole batch when one entry is invalid",
+      BulkCreateTasksArgs,
+      { tasks: [task, { title: "no list" }] },
+      ["tasks", 1, "listId"],
+    ],
+    ["subtasks with no parent", CreateSubtasksArgs, { subtasks: [{ title: "x" }] }, ["taskId"]],
+    ["an empty subtask batch", CreateSubtasksArgs, { taskId: "tk_1", subtasks: [] }, ["subtasks"]],
+    [
+      "over a hundred subtasks",
+      CreateSubtasksArgs,
+      { taskId: "tk_1", subtasks: repeated(101, { title: "x" }) },
+      ["subtasks"],
+    ],
+    ["a toggle without an explicit done", ToggleSubtaskArgs, { subtaskId: "sb_1" }, ["done"]],
+    ["an empty comment", CommentOnTaskArgs, { taskId: "tk_1", body: "" }, ["body"]],
+    ["get_task with no taskId", GetTaskArgs, {}, ["taskId"]],
+    ["a taskId under 4 characters", GetTaskArgs, { taskId: "tk" }, ["taskId"]],
+    ["a rule with no actions", UpsertAutomationArgs, { ...rule, actions: [] }, ["actions"]],
+    [
+      "an unknown trigger kind",
+      UpsertAutomationArgs,
+      { ...rule, trigger: { kind: "task_deleted" } },
+      ["trigger", "kind"],
+    ],
+    [
+      "an action missing its fields",
+      UpsertAutomationArgs,
+      { ...rule, actions: [{ kind: "set_status" }] },
+      ["actions", 0, "statusName"],
+    ],
+    ["an audit limit over 500", GetAuditLogArgs, { limit: 501 }, ["limit"]],
+    ["a handoff with no list", RequestHandoffArgs, { ...handoff, listId: undefined }, ["listId"]],
+    ["a handoff with no recipient", RequestHandoffArgs, { ...handoff, toUserId: undefined }, ["toUserId"]],
+    ["a handoff with no title", RequestHandoffArgs, { ...handoff, title: undefined }, ["title"]],
+    ["a handoff with no ask", RequestHandoffArgs, { ...handoff, ask: undefined }, ["ask"]],
+    ["a handoff with an empty ask", RequestHandoffArgs, { ...handoff, ask: "" }, ["ask"], "Describe what you need."],
+    ["a handoff with a non-integer dueDate", RequestHandoffArgs, { ...handoff, dueDate: 1.5 }, ["dueDate"]],
+    ["an unknown handoff state filter", ListHandoffsArgs, { states: ["blocked"] }, ["states", 0]],
+    ["an empty handoff state filter", ListHandoffsArgs, { states: [] }, ["states"]],
+    ["a handoff limit over 100", ListHandoffsArgs, { limit: 101 }, ["limit"]],
+    ["an unknown handoff direction", ListHandoffsArgs, { direction: "sideways" }, ["direction"]],
+    ["a handoff reply with an empty message", ReplyHandoffArgs, { taskId: "tk_1", message: "" }, ["message"]],
+    ["a handoff reply with an unknown state", ReplyHandoffArgs, { taskId: "tk_1", state: "blocked" }, ["state"]],
+  ])("%s", (_what, schema, input, path, message) => {
+    const issue = schema.safeParse(input).error?.issues[0];
+    expect(issue?.path).toEqual(path);
+    if (message !== undefined) expect(issue?.message).toBe(message);
   });
 
-  it("comment_on_task rejects an empty body", () => {
-    expect(CommentOnTaskArgs.safeParse({ taskId: "tk_1", body: "" }).success).toBe(false);
-    expect(CommentOnTaskArgs.parse({ taskId: "tk_1", body: "on it" }).body).toBe("on it");
-  });
-
-  it("get_task requires a taskId", () => {
-    expect(GetTaskArgs.safeParse({}).success).toBe(false);
-    expect(GetTaskArgs.safeParse({ taskId: "tk" }).success).toBe(false); // ids are >= 4 chars
-  });
-});
-
-describe("flow_upsert_automation input", () => {
-  const rule = {
-    name: "Notify on urgent bugs",
-    scope: { kind: "list", listId: "ls_bugs" },
-    trigger: { kind: "status_changed", to: ["Triage"] },
-    actions: [{ kind: "add_tags", tags: ["triaged"] }],
-  };
-
-  it("ships rules disabled with no conditions unless told otherwise", () => {
-    const parsed = UpsertAutomationArgs.parse(rule);
-    expect(parsed.enabled).toBe(false);
-    expect(parsed.conditions).toEqual([]);
-    expect(parsed.id).toBeUndefined();
-  });
-
-  it("requires at least one action and rejects an unknown trigger or action kind", () => {
-    expect(UpsertAutomationArgs.safeParse({ ...rule, actions: [] }).success).toBe(false);
-    expect(
-      UpsertAutomationArgs.safeParse({ ...rule, trigger: { kind: "task_deleted" } }).success
-    ).toBe(false);
-    expect(
-      UpsertAutomationArgs.safeParse({ ...rule, actions: [{ kind: "set_status" }] }).success
-    ).toBe(false);
-  });
-
-  it("names statuses in triggers and actions", () => {
-    const parsed = UpsertAutomationArgs.parse({
-      ...rule,
-      actions: [{ kind: "set_status", statusName: "Shipped" }],
-    });
-    expect(parsed.actions[0]).toEqual({ kind: "set_status", statusName: "Shipped" });
-  });
-});
-
-describe("flow_get_audit_log input", () => {
-  it("defaults to the 50 newest entries", () => {
-    expect(GetAuditLogArgs.parse({})).toEqual({ limit: 50 });
-  });
-
-  it("caps limit at 500", () => {
-    expect(GetAuditLogArgs.safeParse({ limit: 501 }).success).toBe(false);
-  });
-
-  it("takes cursor, and still accepts the legacy before", () => {
-    expect(GetAuditLogArgs.parse({ cursor: 41823 }).cursor).toBe(41823);
-    expect(GetAuditLogArgs.parse({ before: 41823 }).before).toBe(41823);
-  });
-});
-
-describe("flow_request_handoff input", () => {
-  const base = { listId: "ls_bugs", toUserId: "us_sam", title: "Pull March sessions", ask: "By page." };
-
-  it("needs a list, a recipient, a title and a non-empty ask", () => {
-    expect(RequestHandoffArgs.safeParse(base).success).toBe(true);
-    for (const key of ["listId", "toUserId", "title", "ask"] as const) {
-      const { [key]: _dropped, ...rest } = base;
-      expect(RequestHandoffArgs.safeParse(rest).success, key).toBe(false);
-    }
-    const empty = RequestHandoffArgs.safeParse({ ...base, ask: "" });
-    expect(empty.success).toBe(false);
-    expect(empty.error?.issues[0]?.message).toBe("Describe what you need.");
-  });
-
-  it("takes an epoch-ms dueDate, a return format and context task ids", () => {
-    const parsed = RequestHandoffArgs.parse({
-      ...base,
-      dueDate: 1_780_000_000_000,
-      returnFormat: "a table",
-      contextTaskIds: ["tk_1"],
-    });
-    expect(parsed).toMatchObject({ dueDate: 1_780_000_000_000, contextTaskIds: ["tk_1"] });
-    expect(RequestHandoffArgs.safeParse({ ...base, dueDate: 1.5 }).success).toBe(false);
-  });
-});
-
-describe("flow_list_handoffs input", () => {
-  it("defaults to incoming, 50 rows, concise, and leaves states to the DO", () => {
-    expect(ListHandoffsArgs.parse({})).toEqual({
-      direction: "incoming",
-      limit: 50,
-      format: "concise",
-    });
-  });
-
-  it("accepts only the five handoff states and caps limit at 100", () => {
-    expect(ListHandoffsArgs.parse({ states: ["needs_input"] }).states).toEqual(["needs_input"]);
-    expect(ListHandoffsArgs.safeParse({ states: ["blocked"] }).success).toBe(false);
-    expect(ListHandoffsArgs.safeParse({ states: [] }).success).toBe(false);
-    expect(ListHandoffsArgs.safeParse({ limit: 101 }).success).toBe(false);
-    expect(ListHandoffsArgs.safeParse({ direction: "sideways" }).success).toBe(false);
-  });
-});
-
-describe("flow_reply_handoff input", () => {
-  it("takes a message, a state, or both", () => {
-    expect(ReplyHandoffArgs.safeParse({ taskId: "tk_1", message: "On it" }).success).toBe(true);
-    expect(ReplyHandoffArgs.safeParse({ taskId: "tk_1", state: "working" }).success).toBe(true);
-    expect(
-      ReplyHandoffArgs.safeParse({ taskId: "tk_1", message: "Done", state: "done" }).success
-    ).toBe(true);
-  });
-
-  it("refuses neither, which only the whole schema can say — the registered shape cannot", () => {
+  it("refuses a bare handoff reply, which only the whole schema can say — the registered shape cannot", () => {
     const bare = ReplyHandoffArgs.safeParse({ taskId: "tk_1" });
     expect(bare.success).toBe(false);
     expect(bare.error?.issues[0]?.message).toBe("Send a message, a new state, or both.");
     // What registerTool sees: the shape alone lets it through, hence the
     // re-parse inside the tool.
     expect(z.object(ReplyHandoffArgs.shape).safeParse({ taskId: "tk_1" }).success).toBe(true);
-  });
-
-  it("rejects an empty message and an unknown state", () => {
-    expect(ReplyHandoffArgs.safeParse({ taskId: "tk_1", message: "" }).success).toBe(false);
-    expect(ReplyHandoffArgs.safeParse({ taskId: "tk_1", state: "blocked" }).success).toBe(false);
   });
 });

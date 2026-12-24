@@ -34,6 +34,8 @@
 // eviction, and is read per-hello like `maxSeq` is.
 // ---------------------------------------------------------------------------
 
+import { column } from "./sql.js";
+
 /** Replay gap above which a reconnecting client gets a fresh snapshot. */
 export const REPLAY_GAP_LIMIT = 5_000;
 
@@ -41,10 +43,7 @@ const FLOOR_KEY = "resync_floor";
 
 /** The highest seq known to be unsafe to replay from. 0 = never bumped. */
 export function resyncFloor(sql: SqlStorage): number {
-  const row = sql
-    .exec<{ value: number }>("SELECT value FROM sync_meta WHERE key = ?", FLOOR_KEY)
-    .toArray()[0];
-  return row?.value ?? 0;
+  return column<number>(sql, "SELECT value FROM sync_meta WHERE key = ?", FLOOR_KEY)[0] ?? 0;
 }
 
 /**

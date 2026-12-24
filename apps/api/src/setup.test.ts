@@ -13,24 +13,28 @@ vi.mock("cloudflare:workers", () => ({
 
 const AUD = "a".repeat(64);
 
+const TEAM = "acme.cloudflareaccess.com";
+
 describe("signInMode", () => {
-  it("is access once a real team domain and AUD are set", () => {
-    expect(signInMode({ ACCESS_TEAM_DOMAIN: "acme.cloudflareaccess.com", ACCESS_AUD: AUD })).toBe("access");
-    expect(signInMode({ ACCESS_TEAM_DOMAIN: " Acme.CloudflareAccess.com ", ACCESS_AUD: ` ${AUD.toUpperCase()} ` })).toBe(
-      "access"
-    );
-  });
-
-  it("is unconfigured for a fresh deploy's empty or placeholder values", () => {
-    expect(signInMode({ ACCESS_TEAM_DOMAIN: "", ACCESS_AUD: "" })).toBe("unconfigured");
-    expect(signInMode({ ACCESS_TEAM_DOMAIN: "your-team.cloudflareaccess.com", ACCESS_AUD: AUD })).toBe("unconfigured");
-    expect(signInMode({ ACCESS_TEAM_DOMAIN: "acme.cloudflareaccess.com", ACCESS_AUD: "" })).toBe("unconfigured");
-    expect(signInMode({ ACCESS_TEAM_DOMAIN: "acme.example.com", ACCESS_AUD: AUD })).toBe("unconfigured");
-    expect(signInMode({ ACCESS_TEAM_DOMAIN: "acme.cloudflareaccess.com", ACCESS_AUD: "not-hex" })).toBe("unconfigured");
-  });
-
-  it("is dev when DEV_NO_AUTH is on, whatever Access says", () => {
-    expect(signInMode({ ACCESS_TEAM_DOMAIN: "", ACCESS_AUD: "", DEV_NO_AUTH: "true" })).toBe("dev");
+  it.each([
+    ["access", "a real team domain and AUD", { ACCESS_TEAM_DOMAIN: TEAM, ACCESS_AUD: AUD }],
+    [
+      "access",
+      "padded or upper-case values",
+      { ACCESS_TEAM_DOMAIN: " Acme.CloudflareAccess.com ", ACCESS_AUD: ` ${AUD.toUpperCase()} ` },
+    ],
+    ["unconfigured", "a fresh deploy's empty values", { ACCESS_TEAM_DOMAIN: "", ACCESS_AUD: "" }],
+    [
+      "unconfigured",
+      "the placeholder team",
+      { ACCESS_TEAM_DOMAIN: "your-team.cloudflareaccess.com", ACCESS_AUD: AUD },
+    ],
+    ["unconfigured", "a missing AUD", { ACCESS_TEAM_DOMAIN: TEAM, ACCESS_AUD: "" }],
+    ["unconfigured", "a domain that isn't an Access team", { ACCESS_TEAM_DOMAIN: "acme.example.com", ACCESS_AUD: AUD }],
+    ["unconfigured", "an AUD that isn't hex", { ACCESS_TEAM_DOMAIN: TEAM, ACCESS_AUD: "not-hex" }],
+    ["dev", "DEV_NO_AUTH, whatever Access says", { ACCESS_TEAM_DOMAIN: "", ACCESS_AUD: "", DEV_NO_AUTH: "true" }],
+  ])("is %s for %s", (mode, _what, env) => {
+    expect(signInMode(env)).toBe(mode);
   });
 });
 

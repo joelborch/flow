@@ -1,4 +1,4 @@
-import type { Actor, AutomationRule } from "@flow/shared";
+import { type AutomationRule, errorMessage } from "@flow/shared";
 import { alarmLog } from "./alarm-observability.js";
 import { automationContext } from "./automation-apply.js";
 import { pruneDueFires, sweepDueDateAutomations } from "./automation/schedule.js";
@@ -14,12 +14,12 @@ import {
   CHANGES_RETENTION,
   DAY_MS,
   type WorkspaceHost,
-  safeJson,
-  systemUserId,
+  systemActor,
 } from "./db-helpers.js";
-import type { JobRow } from "./rows.js";
+import { type JobRow, parseJson } from "./rows.js";
 import { type SnoozedRow, WAKE_SWEEP_LIMIT, wakeCandidates } from "./snooze.js";
-import { applyTaskUpdate } from "./task-mutations.js";
+import { column, findAll, firstRow, scalar } from "./sql.js";
+import { applyTaskUpdate, clearPendingObjectDeletes } from "./task-mutations.js";
 
 // =========================================================================
 // Alarm: one alarm multiplexes every scheduled job
@@ -29,18 +29,17 @@ export async function handleAlarm(
   host: WorkspaceHost,
   alarmInfo?: AlarmInvocationInfo
 ): Promise<void> {
-  const alarmStartedAt = Date.now();
   const now = Date.now();
   // Oldest first, except the backup always goes last: it is the one job
   // heavy enough to kill the isolate (it holds every table in memory), so
   // everything else due in this alarm has already run if it does.
-  const jobs = host.sql
-    .exec<JobRow>(
-      `SELECT id, run_at, kind, payload, every_ms FROM scheduled_jobs
-       WHERE run_at <= ? ORDER BY kind = 'backup', run_at LIMIT 100`,
-      now
-    )
-    .toArray();
+  const jobs = findAll(
+    host.sql,
+    (job: JobRow) => job,
+    `SELECT id, run_at, kind, payload, every_ms FROM scheduled_jobs
+     WHERE run_at <= ? ORDER BY kind = 'backup', run_at LIMIT 100`,
+    now
+  );
   console.log(
     alarmLog({
       event: "flow.alarm.start",
@@ -95,7 +94,7 @@ export async function handleAlarm(
       due_jobs: jobs.length,
       completed,
       failed,
-      duration_ms: Math.max(0, Date.now() - alarmStartedAt),
+      duration_ms: Math.max(0, Date.now() - now),
     })
   );
 }
@@ -131,25 +130,20 @@ export function runBackupNow(host: WorkspaceHost): Promise<Record<string, number
  * and the flag.
  */
 export function getBackupStatus(sql: SqlStorage, now: number = Date.now()): BackupStatus {
-  const row = sql
-    .exec<{
-      last_success_at: number | null;
-      last_success_detail: string | null;
-      last_failure_at: number | null;
-      last_failure_error: string | null;
-    }>(
-      `SELECT last_success_at, last_success_detail, last_failure_at, last_failure_error
-       FROM job_status WHERE kind = 'backup'`
-    )
-    .toArray()[0];
+  const row = firstRow<{
+    last_success_at: number | null;
+    last_success_detail: string | null;
+    last_failure_at: number | null;
+    last_failure_error: string | null;
+  }>(
+    sql,
+    `SELECT last_success_at, last_success_detail, last_failure_at, last_failure_error
+     FROM job_status WHERE kind = 'backup'`
+  );
   const lastSuccessAt = row?.last_success_at ?? null;
-  const detail =
-    row?.last_success_detail != null
-      ? (safeJson(row.last_success_detail) as BackupStatus["lastSuccess"])
-      : null;
   return {
     lastSuccessAt,
-    lastSuccess: detail,
+    lastSuccess: parseJson<BackupStatus["lastSuccess"]>(row?.last_success_detail ?? "null", null),
     lastFailureAt: row?.last_failure_at ?? null,
     lastFailureError: row?.last_failure_error ?? null,
     stale: lastSuccessAt === null || now - lastSuccessAt > BACKUP_STALE_MS,
@@ -157,9 +151,7 @@ export function getBackupStatus(sql: SqlStorage, now: number = Date.now()): Back
 }
 
 export async function armAlarm(host: WorkspaceHost): Promise<void> {
-  const { next } = host.sql
-    .exec<{ next: number | null }>("SELECT MIN(run_at) AS next FROM scheduled_jobs")
-    .one();
+  const next = scalar<number | null>(host.sql, "SELECT MIN(run_at) AS next FROM scheduled_jobs");
   if (next === null) {
     host.armedAlarm = null;
     return;
@@ -232,8 +224,8 @@ function pruneChanges(host: WorkspaceHost): number {
 }
 
 function pruneAutomationRuns(sql: SqlStorage): number {
-  const row = sql.exec("SELECT MAX(id) AS maxId FROM automation_runs").one() as { maxId: number | null } | undefined;
-  const floor = (row?.maxId ?? 0) - AUTOMATION_RUNS_RETENTION;
+  const newest = scalar<number | null>(sql, "SELECT MAX(id) AS maxId FROM automation_runs");
+  const floor = (newest ?? 0) - AUTOMATION_RUNS_RETENTION;
   if (floor <= 0) return 0;
   return sql.exec("DELETE FROM automation_runs WHERE id <= ?", floor).rowsWritten;
 }
@@ -248,15 +240,14 @@ function pruneAudit(sql: SqlStorage, now: number): number {
   const cutoff = now - AUDIT_RETENTION_DAYS * DAY_MS;
   let deleted = 0;
   for (let batch = 0; batch < AUDIT_PRUNE_MAX_BATCHES; batch++) {
-    const n = sql
-      .exec(
-        `DELETE FROM audit WHERE id IN (
-           SELECT id FROM audit WHERE at < ? ORDER BY at LIMIT ?
-         ) RETURNING id`,
-        cutoff,
-        AUDIT_PRUNE_BATCH
-      )
-      .toArray().length;
+    const n = column(
+      sql,
+      `DELETE FROM audit WHERE id IN (
+         SELECT id FROM audit WHERE at < ? ORDER BY at LIMIT ?
+       ) RETURNING id`,
+      cutoff,
+      AUDIT_PRUNE_BATCH
+    ).length;
     deleted += n;
     if (n < AUDIT_PRUNE_BATCH) break;
   }
@@ -275,68 +266,46 @@ async function runBackup(host: WorkspaceHost, now: number): Promise<Record<strin
   let written: string | null = null;
   try {
     const tables = backupTableNames(host.sql);
-    let rows = 0;
-    const lines: string[] = [];
-    for (const table of tables) {
-      const tableRows = host.sql.exec<Record<string, SqlStorageValue>>(`SELECT * FROM ${table}`).toArray();
-      for (const row of tableRows) {
-        lines.push(JSON.stringify({ table, row }));
-        rows += 1;
-      }
-    }
+    const lines = tables.flatMap((table) =>
+      findAll(host.sql, (row) => JSON.stringify({ table, row }), `SELECT * FROM ${table}`)
+    );
+    const rows = lines.length;
     const ndjson = lines.length > 0 ? lines.join("\n") + "\n" : "";
     const gz = await gzipText(ndjson);
     const key = `backups/${backupDateKey(now)}.ndjson.gz`;
     await host.env.ATTACHMENTS.put(key, gz);
     written = key;
-    recordJobOutcome(host.sql, "backup", now, { success: { key, rows, bytes: gz.byteLength } });
+    recordBackupOutcome(host.sql, now, "success", JSON.stringify({ key, rows, bytes: gz.byteLength }));
     const pruned = await pruneOldBackups(host.env.ATTACHMENTS, BACKUP_RETENTION);
     const sweptDeletes = await sweepPendingObjectDeletes(host);
     return { processed: rows, tables: tables.length, bytes: gz.byteLength, pruned, sweptDeletes };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    recordJobOutcome(host.sql, "backup", now, {
-      failure:
-        written === null ? message : `${written} was written, but post-backup cleanup failed: ${message}`,
-    });
+    const message = errorMessage(err);
+    const failure = written === null ? message : `${written} was written, but post-backup cleanup failed: ${message}`;
+    recordBackupOutcome(host.sql, now, "failure", failure.slice(0, 2_000));
     throw err;
   }
 }
 
 /**
- * Upsert one job kind's row in `job_status`. Never throws: failing to
- * record an outcome must not turn a good backup into a failed job.
+ * Upsert the backup's row in `job_status`; a success leaves the last failure
+ * in place and vice versa. Never throws: failing to record an outcome must not
+ * turn a good backup into a failed job.
  */
-function recordJobOutcome(
-  sql: SqlStorage,
-  kind: string,
-  at: number,
-  outcome: { success: Record<string, unknown> } | { failure: string }
-): void {
+function recordBackupOutcome(sql: SqlStorage, at: number, outcome: "success" | "failure", detail: string): void {
+  const atColumn = `last_${outcome}_at`;
+  const detailColumn = outcome === "success" ? "last_success_detail" : "last_failure_error";
   try {
-    if ("success" in outcome) {
-      sql.exec(
-        `INSERT INTO job_status (kind, last_success_at, last_success_detail) VALUES (?, ?, ?)
-         ON CONFLICT (kind) DO UPDATE SET
-           last_success_at = excluded.last_success_at,
-           last_success_detail = excluded.last_success_detail`,
-        kind,
-        at,
-        JSON.stringify(outcome.success)
-      );
-    } else {
-      sql.exec(
-        `INSERT INTO job_status (kind, last_failure_at, last_failure_error) VALUES (?, ?, ?)
-         ON CONFLICT (kind) DO UPDATE SET
-           last_failure_at = excluded.last_failure_at,
-           last_failure_error = excluded.last_failure_error`,
-        kind,
-        at,
-        outcome.failure.slice(0, 2_000)
-      );
-    }
+    sql.exec(
+      `INSERT INTO job_status (kind, ${atColumn}, ${detailColumn}) VALUES ('backup', ?, ?)
+       ON CONFLICT (kind) DO UPDATE SET
+         ${atColumn} = excluded.${atColumn},
+         ${detailColumn} = excluded.${detailColumn}`,
+      at,
+      detail
+    );
   } catch (err) {
-    console.error("cannot record job outcome", kind, err);
+    console.error("cannot record job outcome", "backup", err);
   }
 }
 
@@ -351,16 +320,10 @@ function recordJobOutcome(
  * remainder just waits for tomorrow's run.
  */
 async function sweepPendingObjectDeletes(host: WorkspaceHost): Promise<number> {
-  const rows = host.sql
-    .exec<{ r2_key: string }>("SELECT r2_key FROM pending_object_deletes ORDER BY enqueued_at LIMIT 200")
-    .toArray();
-  if (rows.length === 0) return 0;
-  const keys = rows.map((r) => r.r2_key);
+  const keys = column(host.sql, "SELECT r2_key FROM pending_object_deletes ORDER BY enqueued_at LIMIT 200");
+  if (keys.length === 0) return 0;
   await host.env.ATTACHMENTS.delete(keys);
-  for (const key of keys) {
-    host.sql.exec("DELETE FROM pending_object_deletes WHERE r2_key = ?", key);
-  }
-  return keys.length;
+  return clearPendingObjectDeletes(host.sql, keys).cleared;
 }
 
 /**
@@ -372,13 +335,7 @@ function runDueDateCheck(
   host: WorkspaceHost,
   now: number
 ): ReturnType<typeof sweepDueDateAutomations> {
-  const actor: Actor = {
-    userId: systemUserId(host.sql),
-    via: "automation",
-    apiKeyId: null,
-    automationRuleId: null,
-  };
-  return host.runTurn(actor, (t) => {
+  return host.runTurn(systemActor(host.sql, "automation"), (t) => {
     const ctx: AutomationScheduleContext = {
       ...automationContext(host, t, 0),
       listTaskIdsDueBetween: (scope, fromMs, toMs) => listTaskIdsDueBetween(host.sql, scope, fromMs, toMs),
@@ -407,23 +364,17 @@ function runDueDateCheck(
  * this, nobody asked for it".
  */
 function runSnoozeWake(host: WorkspaceHost, now: number): number {
-  const rows = host.sql
-    .exec<SnoozedRow>(
-      `SELECT id, snoozed_until FROM tasks
-       WHERE snoozed_until IS NOT NULL ORDER BY snoozed_until LIMIT ?`,
-      WAKE_SWEEP_LIMIT
-    )
-    .toArray();
+  const rows = findAll(
+    host.sql,
+    (row: SnoozedRow) => row,
+    `SELECT id, snoozed_until FROM tasks
+     WHERE snoozed_until IS NOT NULL ORDER BY snoozed_until LIMIT ?`,
+    WAKE_SWEEP_LIMIT
+  );
   const woken = wakeCandidates(rows, now);
   if (woken.length === 0) return 0;
 
-  const actor: Actor = {
-    userId: systemUserId(host.sql),
-    via: "automation",
-    apiKeyId: null,
-    automationRuleId: null,
-  };
-  host.runTurn(actor, (t) => {
+  host.runTurn(systemActor(host.sql, "automation"), (t) => {
     for (const taskId of woken) {
       try {
         applyTaskUpdate(host, t, { taskId, snoozedUntil: null }, "task.wake");
@@ -451,10 +402,7 @@ function listTaskIdsDueBetween(
       : `SELECT t.id AS id FROM tasks t JOIN lists l ON l.id = t.list_id
            WHERE l.space_id = ? AND t.closed_at IS NULL
              AND t.due_date IS NOT NULL AND t.due_date >= ? AND t.due_date <= ?`;
-  return sql
-    .exec<{ id: string }>(query, scope.kind === "list" ? scope.listId : scope.spaceId, fromMs, toMs)
-    .toArray()
-    .map((r) => r.id);
+  return column(sql, query, scope.kind === "list" ? scope.listId : scope.spaceId, fromMs, toMs);
 }
 
 // --- daily backup ------------------------------------------------------
@@ -465,15 +413,14 @@ function listTaskIdsDueBetween(
  *  table + its shadow tables — full-text search is derived from `tasks` and
  *  rebuilds itself via triggers, so backing it up would only bloat the file. */
 function backupTableNames(sql: SqlStorage): string[] {
-  const rows = sql
-    .exec<{ name: string }>(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
-    )
-    .toArray();
+  const names = column(
+    sql,
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+  );
   // Leading-underscore names cover our _migrations bookkeeping AND the
   // runtime's internal _cf_KV table, which sqlite_master exposes in prod but
   // SELECTing from is prohibited (this used to kill every backup).
-  return rows.map((r) => r.name).filter((name) => !name.startsWith("_") && !name.startsWith("tasks_fts"));
+  return names.filter((name) => !name.startsWith("_") && !name.startsWith("tasks_fts"));
 }
 
 async function gzipText(text: string): Promise<ArrayBuffer> {

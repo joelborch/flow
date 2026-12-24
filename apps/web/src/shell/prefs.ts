@@ -12,33 +12,33 @@
 // Kept out of nav.ts because nav owns routing and the mobile drawer, and this
 // module has to read the store to resolve the active list's space.
 import { effect, signal, type Signal } from "@preact/signals";
+import { readStored, writeStored } from "../lib/storage.js";
 import { listById } from "../store/index.js";
 import { activeListId } from "./nav.js";
 
-export const EXPANDED_SPACES_KEY = "flow.sidebar.expandedSpaces";
-export const PINNED_LISTS_KEY = "flow.sidebar.pinnedLists";
-export const SIDEBAR_MODE_KEY = "flow.sidebar.mode";
+const EXPANDED_SPACES_KEY = "flow.sidebar.expandedSpaces";
+const PINNED_LISTS_KEY = "flow.sidebar.pinnedLists";
+const SIDEBAR_MODE_KEY = "flow.sidebar.mode";
 
-/** Both keys hold a JSON array of ids; anything else on disk is ignored. */
-function readIds(key: string): string[] {
+/** The JSON array stored under `key`; anything else on disk is ignored. */
+export function storedArray(key: string): unknown[] {
   try {
-    const raw = localStorage.getItem(key);
-    if (raw === null) return [];
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter((v): v is string => typeof v === "string");
+    const parsed: unknown = JSON.parse(readStored("localStorage", key) ?? "[]");
+    return Array.isArray(parsed) ? parsed : [];
   } catch {
-    // Bad JSON, or storage blocked (private mode, embedded webview).
     return [];
   }
 }
 
-function writeIds(key: string, ids: readonly string[]): void {
-  try {
-    localStorage.setItem(key, JSON.stringify(ids));
-  } catch {
-    // Persisting is a nicety; losing it must never break the sidebar.
-  }
+function storedIds(key: string): string[] {
+  return storedArray(key).filter((v) => typeof v === "string");
+}
+
+/** A copy of `ids` with `id` flipped in or out. */
+function toggled(ids: ReadonlySet<string>, id: string): Set<string> {
+  const next = new Set(ids);
+  if (!next.delete(id)) next.add(id);
+  return next;
 }
 
 // --- sidebar mode ----------------------------------------------------------
@@ -47,39 +47,26 @@ function writeIds(key: string, ids: readonly string[]): void {
 
 export type SidebarMode = "projects" | "recent";
 
-function readMode(): SidebarMode {
-  try {
-    return localStorage.getItem(SIDEBAR_MODE_KEY) === "recent" ? "recent" : "projects";
-  } catch {
-    return "projects";
-  }
-}
-
-export const sidebarMode: Signal<SidebarMode> = signal(readMode());
+export const sidebarMode: Signal<SidebarMode> = signal(
+  readStored("localStorage", SIDEBAR_MODE_KEY) === "recent" ? "recent" : "projects"
+);
 
 export function setSidebarMode(mode: SidebarMode): void {
   sidebarMode.value = mode;
-  try {
-    localStorage.setItem(SIDEBAR_MODE_KEY, mode);
-  } catch {
-    /* same as above: persisting is a nicety. */
-  }
+  writeStored("localStorage", SIDEBAR_MODE_KEY, mode);
 }
 
 // --- expanded spaces -------------------------------------------------------
 
-export const expandedSpaces: Signal<Set<string>> = signal(new Set(readIds(EXPANDED_SPACES_KEY)));
+export const expandedSpaces: Signal<Set<string>> = signal(new Set(storedIds(EXPANDED_SPACES_KEY)));
 
 function commitExpanded(next: Set<string>): void {
   expandedSpaces.value = next;
-  writeIds(EXPANDED_SPACES_KEY, [...next]);
+  writeStored("localStorage", EXPANDED_SPACES_KEY, JSON.stringify([...next]));
 }
 
 export function toggleSpace(spaceId: string): void {
-  const next = new Set(expandedSpaces.value);
-  if (next.has(spaceId)) next.delete(spaceId);
-  else next.add(spaceId);
-  commitExpanded(next);
+  commitExpanded(toggled(expandedSpaces.value, spaceId));
 }
 
 /**
@@ -109,10 +96,7 @@ effect(() => {
 export const dormantOpen: Signal<Set<string>> = signal(new Set());
 
 export function toggleDormant(spaceId: string): void {
-  const next = new Set(dormantOpen.value);
-  if (next.has(spaceId)) next.delete(spaceId);
-  else next.add(spaceId);
-  dormantOpen.value = next;
+  dormantOpen.value = toggled(dormantOpen.value, spaceId);
 }
 
 /**
@@ -124,7 +108,7 @@ export const DORMANT_MIN = 2;
 // --- pinned lists ----------------------------------------------------------
 
 /** Most recently pinned first — the whole ordering model, no drag handles. */
-export const pinnedLists: Signal<string[]> = signal(readIds(PINNED_LISTS_KEY));
+export const pinnedLists: Signal<string[]> = signal(storedIds(PINNED_LISTS_KEY));
 
 export function isPinned(listId: string): boolean {
   return pinnedLists.value.includes(listId);
@@ -134,5 +118,5 @@ export function togglePin(listId: string): void {
   const cur = pinnedLists.value;
   const next = cur.includes(listId) ? cur.filter((id) => id !== listId) : [listId, ...cur];
   pinnedLists.value = next;
-  writeIds(PINNED_LISTS_KEY, next);
+  writeStored("localStorage", PINNED_LISTS_KEY, JSON.stringify(next));
 }

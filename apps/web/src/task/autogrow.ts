@@ -6,18 +6,15 @@ import type { RefObject } from "preact";
 export function useAutogrow(
   ref: RefObject<HTMLTextAreaElement | null>,
   value: string,
-  opts: { min?: number; max?: number } = {}
+  min: number,
+  max = Infinity
 ): void {
   useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
+    const el = ref.current!;
     el.style.height = "auto";
-    const min = opts.min ?? 0;
-    const max = opts.max ?? Infinity;
-    const next = Math.min(Math.max(el.scrollHeight, min), max);
-    el.style.height = `${next}px`;
+    el.style.height = `${Math.min(Math.max(el.scrollHeight, min), max)}px`;
     el.style.overflowY = el.scrollHeight > max ? "auto" : "hidden";
-  }, [ref, value, opts.min, opts.max]);
+  }, [value]);
 }
 
 /** True for ⌘/Ctrl + Enter — the submit chord across the app. */

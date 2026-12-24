@@ -1,16 +1,17 @@
-import type {
-  Actor,
-  Attachment,
-  BulkResult,
-  BulkUpdateInput,
-  Comment,
-  CreateTaskInput,
-  Handoff,
-  MoveTaskInput,
-  Status,
-  Subtask,
-  Task,
-  UpdateTaskInput,
+import {
+  type Actor,
+  type Attachment,
+  type BulkResult,
+  type BulkUpdateInput,
+  type Comment,
+  type CreateTaskInput,
+  type Handoff,
+  type MoveTaskInput,
+  type Status,
+  type Subtask,
+  type Task,
+  type UpdateTaskInput,
+  errorMessage,
 } from "@flow/shared";
 import type { SideEffectPayload } from "./automation/types.js";
 import {
@@ -24,20 +25,19 @@ import {
   assertListWritable,
   assertSpaceWritable,
   assertTaskWritable,
+  commentRow,
   emailReplyTarget,
-  getAttachment,
   handoffValues,
   humanAssigner,
   insertTaskRow,
   normalizeTags,
   prevOf,
+  requireAttachment,
   requireListRow,
   requirePrivileged,
   requireSubtask,
-  requireTaskRow,
+  requireTask,
   spaceIdForTask,
-  sqlPatch,
-  taskRow,
 } from "./db-helpers.js";
 import { replySubject, type EmailReplyTarget } from "./email-intake.js";
 import { handoffStateForStatusMove, handoffTurnHolder } from "./handoffs.js";
@@ -50,8 +50,9 @@ import {
   nextTaskPosition,
   rebalanceTaskColumn,
 } from "./position.js";
-import { type CommentRow, toAttachment, tagsText, toComment, toSubtask, toTask } from "./rows.js";
+import { type ApiKeyRow, tagsText } from "./rows.js";
 import { wakesOnComment } from "./snooze.js";
+import { RowPatch, column, firstRow } from "./sql.js";
 import { getStatus, listStatuses, openStatus, resolveStatusName } from "./statuses.js";
 import { type Turn, diffOf, toActor } from "./turn.js";
 import { requireAssignee } from "./users.js";
@@ -136,7 +137,7 @@ export function applyTaskCreate(
   };
 
   insertTaskRow(sql, task);
-  t.emit("create", "task", taskId, task as unknown as Record<string, unknown>);
+  t.emit("create", "task", taskId, task);
   t.audit("task.create", taskId, { listId: task.listId, title: task.title });
 
   // Inline subtasks: each gets its own delta so clients patch incrementally.
@@ -158,31 +159,41 @@ export function updateTask(host: WorkspaceHost, input: UpdateTaskInput, actor: s
   });
 }
 
+/** A new assignee, with who chose them; see humanAssigner for who counts. */
+function patchAssignee(
+  sql: SqlStorage,
+  t: Turn,
+  p: RowPatch,
+  next: string | null | undefined,
+  current: string | null
+): void {
+  if (next === undefined || next === current) return;
+  requireAssignee(sql, next);
+  const assignedBy = humanAssigner(t, next);
+  p.set("assignee_id", next);
+  p.set("assigned_by", assignedBy);
+  p.set("assigned_at", assignedBy === null ? null : t.now);
+}
+
 function patchStatusChange(
   sql: SqlStorage,
   t: Turn,
-  p: ReturnType<typeof sqlPatch>,
+  p: RowPatch,
   before: Task,
   statusName: string | undefined,
   explicitHandoff: Handoff | undefined
 ): { endsClosed: boolean; handoff: Handoff | undefined } {
-  if (statusName === undefined) {
-    return { endsClosed: before.closedAt !== null, handoff: explicitHandoff };
-  }
-  const status = resolveStatusName(sql, before.listId, statusName);
-  if (status.id === before.statusId) {
+  const status = statusName === undefined ? undefined : resolveStatusName(sql, before.listId, statusName);
+  if (status === undefined || status.id === before.statusId) {
     return { endsClosed: before.closedAt !== null, handoff: explicitHandoff };
   }
   p.set("status_id", status.id);
   // Closed-type membership is what drives closedAt, both directions.
   const closing = status.type === "closed";
-  if (closing && before.closedAt === null) p.set("closed_at", t.now);
-  else if (!closing && before.closedAt !== null) p.set("closed_at", null);
+  if (closing !== (before.closedAt !== null)) p.set("closed_at", closing ? t.now : null);
   // The task joins the end of its new column.
   p.set("position", nextTaskPosition(sql, before.listId, status.id));
-  const handoff =
-    explicitHandoff !== undefined ? explicitHandoff : impliedHandoff(t, before, closing);
-  return { endsClosed: closing, handoff };
+  return { endsClosed: closing, handoff: explicitHandoff ?? impliedHandoff(t, before, closing) };
 }
 
 /**
@@ -197,7 +208,7 @@ function resolveNextWaitingOn(
   endsClosed: boolean
 ): string | null {
   if (endsClosed) return null;
-  if (explicitWaitingOn !== undefined) return explicitWaitingOn ?? null;
+  if (explicitWaitingOn !== undefined) return explicitWaitingOn;
   const assigneeChanged = finalAssigneeId !== before.assigneeId;
   const handoffMoved = finalHandoff !== null && finalHandoff.state !== before.handoff?.state;
   if (finalHandoff !== null && (handoffMoved || assigneeChanged)) {
@@ -207,7 +218,7 @@ function resolveNextWaitingOn(
 }
 
 function patchHandoffColumns(
-  p: ReturnType<typeof sqlPatch>,
+  p: RowPatch,
   handoff: Handoff | undefined,
   beforeHandoff: Handoff | null
 ): void {
@@ -218,6 +229,19 @@ function patchHandoffColumns(
   p.set("handoff_return", returnFormat);
   p.set("handoff_context", context);
   p.set("handoff_state_changed_at", stateChangedAt);
+}
+
+/** Emit and audit whatever differs from `before` once a task row has been rewritten. */
+function commitTaskChange(sql: SqlStorage, t: Turn, before: Task, action: string): Task {
+  const after = requireTask(sql, before.id);
+  const patch = diffOf(before, after, TASK_DIFF_KEYS);
+  if (Object.keys(patch).length === 0) return after;
+  patch.updatedAt = after.updatedAt;
+  // `prev` lets status_changed / assignee_changed / tag_added rules see what
+  // the value used to be; a Delta's data holds changed fields only.
+  t.emit("update", "task", after.id, patch, { prev: prevOf(before, patch) });
+  t.audit(action, after.id, patch);
+  return after;
 }
 
 /**
@@ -233,29 +257,22 @@ export function applyTaskUpdate(
   explicitHandoff?: Handoff
 ): Task {
   const { sql } = host;
-  const before = toTask(requireTaskRow(sql, input.taskId));
-  const p = sqlPatch();
+  const before = requireTask(sql, input.taskId);
+  const p = new RowPatch();
 
   p.setIf(input.title, before.title, "title");
   p.setIf(input.description, before.description, "description");
-  if (input.assigneeId !== undefined && (input.assigneeId ?? null) !== before.assigneeId) {
-    requireAssignee(sql, input.assigneeId);
-    const assigneeId = input.assigneeId ?? null;
-    const assignedBy = humanAssigner(t, assigneeId);
-    p.set("assignee_id", assigneeId);
-    p.set("assigned_by", assignedBy);
-    p.set("assigned_at", assignedBy === null ? null : t.now);
-  }
-  if (input.waitingOn !== undefined) requireAssignee(sql, input.waitingOn, "waitingOn");
+  patchAssignee(sql, t, p, input.assigneeId, before.assigneeId);
+  requireAssignee(sql, input.waitingOn, "waitingOn");
 
-  p.setNullable(input.priority, before.priority, "priority");
-  p.setNullable(input.dueDate, before.dueDate, "due_date");
-  p.setNullable(input.startDate, before.startDate, "start_date");
+  p.setIf(input.priority, before.priority, "priority");
+  p.setIf(input.dueDate, before.dueDate, "due_date");
+  p.setIf(input.startDate, before.startDate, "start_date");
   // Snooze and its note are ordinary nullable fields: null clears them, and
   // they ride the normal changed-fields delta. Nothing here touches the
   // status — a task wakes up exactly where it went to sleep.
-  p.setNullable(input.snoozedUntil, before.snoozedUntil, "snoozed_until");
-  p.setNullable(input.blockedNote, before.blockedNote, "blocked_note");
+  p.setIf(input.snoozedUntil, before.snoozedUntil, "snoozed_until");
+  p.setIf(input.blockedNote, before.blockedNote, "blocked_note");
   if (input.tags !== undefined) {
     const tags = normalizeTags(input.tags);
     if (JSON.stringify(tags) !== JSON.stringify(before.tags)) {
@@ -264,24 +281,15 @@ export function applyTaskUpdate(
     }
   }
 
-  const { endsClosed, handoff } = patchStatusChange(
-    sql,
-    t,
-    p,
-    before,
-    input.status,
-    explicitHandoff
-  );
-  const finalAssigneeId = input.assigneeId !== undefined ? (input.assigneeId ?? null) : before.assigneeId;
-  const finalHandoff = handoff ?? before.handoff;
+  const { endsClosed, handoff } = patchStatusChange(sql, t, p, before, input.status, explicitHandoff);
   const nextWaitingOn = resolveNextWaitingOn(
     input.waitingOn,
     before,
-    finalAssigneeId,
-    finalHandoff,
+    input.assigneeId === undefined ? before.assigneeId : input.assigneeId,
+    handoff ?? before.handoff,
     endsClosed
   );
-  if (nextWaitingOn !== before.waitingOn) p.set("waiting_on", nextWaitingOn);
+  p.setIf(nextWaitingOn, before.waitingOn, "waiting_on");
 
   // A turn note says what the next person needs to do, so it only makes
   // sense on a change that hands the turn to someone. Checked before any
@@ -295,22 +303,11 @@ export function applyTaskUpdate(
   }
   patchHandoffColumns(p, handoff, before.handoff);
 
-  if (p.sets.length === 0) return before;
+  if (p.isEmpty) return before;
 
   p.set("updated_at", t.now);
-  sql.exec(`UPDATE tasks SET ${p.sets.join(", ")} WHERE id = ?`, ...p.params, before.id);
-
-  const after = toTask(requireTaskRow(sql, before.id));
-  const patch = diffOf(
-    before as unknown as Record<string, unknown>,
-    after as unknown as Record<string, unknown>,
-    TASK_DIFF_KEYS
-  );
-  patch.updatedAt = after.updatedAt;
-  // `prev` lets status_changed / assignee_changed / tag_added rules see what
-  // the value used to be; a Delta's data holds changed fields only.
-  t.emit("update", "task", after.id, patch, { prev: prevOf(before as unknown as Record<string, unknown>, patch) });
-  t.audit(action, after.id, patch);
+  p.update(sql, "tasks", before.id);
+  const after = commitTaskChange(sql, t, before, action);
   // The note is an ordinary comment, so it shows in the thread for everyone;
   // notifyForDelta quotes it in the turn email instead of sending a second one.
   if (input.turnNote !== undefined) applyCommentCreate(host, t, { taskId: after.id, body: input.turnNote });
@@ -327,6 +324,17 @@ export function moveTask(host: WorkspaceHost, input: MoveTaskInput, actor: strin
   });
 }
 
+/** A named status, or the task's own; statuses are per-list, so a cross-list move re-resolves it by name. */
+function resolveMoveStatus(sql: SqlStorage, before: Task, targetListId: string, name: string | undefined): Status {
+  if (name !== undefined) return resolveStatusName(sql, targetListId, name);
+  const current = getStatus(sql, before.statusId);
+  const kept =
+    targetListId === before.listId
+      ? current
+      : listStatuses(sql, targetListId).find((s) => s.name.toLowerCase() === current?.name.toLowerCase());
+  return kept ?? openStatus(sql, targetListId);
+}
+
 export function applyTaskMove(
   host: WorkspaceHost,
   t: Turn,
@@ -334,29 +342,13 @@ export function applyTaskMove(
   action: string
 ): Task {
   const { sql } = host;
-  const row = requireTaskRow(sql, input.taskId);
-  const before = toTask(row);
+  const before = requireTask(sql, input.taskId);
   const targetListId = input.listId ?? before.listId;
   if (input.listId !== undefined) requireListRow(sql, input.listId);
+  const status = resolveMoveStatus(sql, before, targetListId, input.status);
 
-  // Statuses are per-list, so a cross-list move must re-resolve the status.
-  let status: Status;
-  if (input.status !== undefined) {
-    status = resolveStatusName(sql, targetListId, input.status);
-  } else if (targetListId !== before.listId) {
-    const old = getStatus(sql, before.statusId);
-    const candidates = listStatuses(sql, targetListId);
-    status =
-      (old ? candidates.find((s) => s.name.toLowerCase() === old.name.toLowerCase()) : undefined) ??
-      openStatus(sql, targetListId);
-  } else {
-    status = getStatus(sql, before.statusId) ?? openStatus(sql, targetListId);
-  }
-
-  let position: number;
-  if (input.position !== undefined) {
-    position = input.position;
-  } else {
+  let { position } = input;
+  if (position === undefined) {
     // Clients omit `position` when their own midpoint would underflow, so
     // renumber the target column first and only then append. Either way the
     // Task returned below carries the authoritative final position.
@@ -366,31 +358,20 @@ export function applyTaskMove(
     position = nextTaskPosition(sql, targetListId, status.id);
   }
 
-  const closedAt = status.type === "closed" ? (before.closedAt ?? t.now) : null;
-  const nextHandoff = impliedHandoff(t, before, status.type === "closed");
-  if (nextHandoff !== undefined) {
-    const [, state, , , stateChangedAt] = handoffValues(nextHandoff);
-    sql.exec(
-      "UPDATE tasks SET handoff_state = ?, handoff_state_changed_at = ?, waiting_on = ? WHERE id = ?",
-      state,
-      stateChangedAt,
-      handoffTurnHolder(nextHandoff.state, before.assigneeId, nextHandoff.requestedBy),
-      before.id
-    );
+  const closing = status.type === "closed";
+  const handoff = impliedHandoff(t, before, closing);
+  const p = new RowPatch();
+  p.set("list_id", targetListId);
+  p.set("status_id", status.id);
+  p.set("position", position);
+  p.set("closed_at", closing ? (before.closedAt ?? t.now) : null);
+  p.set("updated_at", t.now);
+  if (closing) p.set("waiting_on", null);
+  else if (handoff !== undefined) {
+    p.set("waiting_on", handoffTurnHolder(handoff.state, before.assigneeId, handoff.requestedBy));
   }
-
-  sql.exec(
-    `UPDATE tasks SET list_id = ?, status_id = ?, position = ?, closed_at = ?, updated_at = ?,
-       waiting_on = CASE WHEN ? = 1 THEN NULL ELSE waiting_on END
-     WHERE id = ?`,
-    targetListId,
-    status.id,
-    position,
-    closedAt,
-    t.now,
-    status.type === "closed" ? 1 : 0,
-    before.id
-  );
+  patchHandoffColumns(p, handoff, before.handoff);
+  p.update(sql, "tasks", before.id);
 
   // A client-supplied midpoint can collapse after enough inserts; renumber
   // the column once and re-read rather than let ordering go non-deterministic.
@@ -409,18 +390,7 @@ export function applyTaskMove(
   if (needsRebalance(neighbours.prev, position) || needsRebalance(position, neighbours.next)) {
     rebalanceTaskColumn(sql, targetListId, status.id);
   }
-
-  const after = toTask(requireTaskRow(sql, before.id));
-  const patch = diffOf(
-    before as unknown as Record<string, unknown>,
-    after as unknown as Record<string, unknown>,
-    TASK_DIFF_KEYS
-  );
-  if (Object.keys(patch).length === 0) return after;
-  patch.updatedAt = after.updatedAt;
-  t.emit("update", "task", after.id, patch, { prev: prevOf(before as unknown as Record<string, unknown>, patch) });
-  t.audit(action, after.id, patch);
-  return after;
+  return commitTaskChange(sql, t, before, action);
 }
 
 /**
@@ -445,12 +415,22 @@ export function bulkUpdate(
         results.push({
           taskId: update.taskId ?? null,
           ok: false,
-          error: err instanceof Error ? err.message : String(err),
+          error: errorMessage(err),
         });
       }
     }
     return { results };
   });
+}
+
+/**
+ * An attachments row about to be deleted is the only record of its R2 key, so
+ * park the key in pending_object_deletes first: the route's waitUntil (or the
+ * backup job's daily sweep, if the Worker is evicted before that runs) deletes
+ * the object and clears the row afterward.
+ */
+function parkObjectDelete(sql: SqlStorage, r2Key: string, now: number): void {
+  sql.exec("INSERT OR IGNORE INTO pending_object_deletes (r2_key, enqueued_at) VALUES (?, ?)", r2Key, now);
 }
 
 /** Returns the r2Keys of any deleted attachments so the caller can clean up R2. */
@@ -461,40 +441,28 @@ export function deleteTask(
 ): { ok: true; r2Keys: string[] } {
   return host.runTurn(toActor(actor), (t) => {
     const { sql } = host;
-    const row = requireTaskRow(sql, taskId);
+    const task = requireTask(sql, taskId);
     const spaceId = spaceIdForTask(sql, taskId);
     assertSpaceWritable(sql, t.actor, spaceId);
     // Subtasks are in the snapshot, so they need their own delete deltas.
     // Comments and attachments are lazy-loaded per task and need none.
-    const subtaskIds = sql
-      .exec<{ id: string }>("SELECT id FROM subtasks WHERE task_id = ?", taskId)
-      .toArray()
-      .map((r) => r.id);
-    // The attachments row is about to be the only record of these R2 keys,
-    // so park them in pending_object_deletes before dropping the row: the
-    // caller's waitUntil (or the backup job's sweep, if that never runs)
-    // deletes the objects and clears the rows afterward.
-    const r2Keys = sql
-      .exec<{ r2_key: string }>("SELECT r2_key FROM attachments WHERE task_id = ?", taskId)
-      .toArray()
-      .map((r) => r.r2_key);
-    for (const r2Key of r2Keys) {
-      sql.exec("INSERT OR IGNORE INTO pending_object_deletes (r2_key, enqueued_at) VALUES (?, ?)", r2Key, t.now);
-    }
+    const subtaskIds = column(sql, "SELECT id FROM subtasks WHERE task_id = ?", taskId);
+    const r2Keys = column(sql, "SELECT r2_key FROM attachments WHERE task_id = ?", taskId);
+    for (const r2Key of r2Keys) parkObjectDelete(sql, r2Key, t.now);
 
-    sql.exec("DELETE FROM subtasks WHERE task_id = ?", taskId);
-    sql.exec("DELETE FROM comments WHERE task_id = ?", taskId);
-    sql.exec("DELETE FROM attachments WHERE task_id = ?", taskId);
-    // The engine's due-date fired-guard would otherwise keep dead rows.
-    sql.exec("DELETE FROM automation_due_fires WHERE task_id = ?", taskId);
+    // automation_due_fires: the engine's due-date fired-guard would otherwise
+    // keep dead rows.
+    for (const table of ["subtasks", "comments", "attachments", "automation_due_fires"]) {
+      sql.exec(`DELETE FROM ${table} WHERE task_id = ?`, taskId);
+    }
     sql.exec("DELETE FROM tasks WHERE id = ?", taskId);
 
     // The rows are gone by now, so the space is passed explicitly: the
     // broadcast filter still has to know which board these deletes belong to.
     for (const sid of subtaskIds) t.emit("delete", "subtask", sid, null, { taskId, spaceId });
     t.emit("delete", "task", taskId, null, { spaceId });
-    t.audit("task.delete", taskId, { listId: row.list_id, title: row.title });
-    return { ok: true, r2Keys } as const;
+    t.audit("task.delete", taskId, { listId: task.listId, title: task.title });
+    return { ok: true, r2Keys };
   });
 }
 
@@ -542,7 +510,7 @@ export function applySubtaskCreate(
   input: { taskId: string; title: string; assigneeId: string | null; dueDate: number | null; note?: string | null }
 ): Subtask {
   const { sql } = host;
-  requireTaskRow(sql, input.taskId);
+  requireTask(sql, input.taskId);
   requireAssignee(sql, input.assigneeId);
   const assignedBy = humanAssigner(t, input.assigneeId);
   const subtask: Subtask = {
@@ -573,10 +541,15 @@ export function applySubtaskCreate(
     subtask.position,
     subtask.createdAt
   );
-  t.emit("create", "subtask", subtask.id, subtask as unknown as Record<string, unknown>, {
-    taskId: subtask.taskId,
-  });
+  t.emit("create", "subtask", subtask.id, subtask, { taskId: subtask.taskId });
   t.audit("subtask.create", subtask.id, { taskId: subtask.taskId, title: subtask.title });
+  return subtask;
+}
+
+/** The subtask, once the actor is known to be allowed to change its task. */
+function writableSubtask(sql: SqlStorage, t: Turn, subtaskId: string): Subtask {
+  const subtask = requireSubtask(sql, subtaskId);
+  assertTaskWritable(sql, t.actor, subtask.taskId);
   return subtask;
 }
 
@@ -594,29 +567,26 @@ export function updateSubtask(
 ): Subtask {
   return host.runTurn(toActor(actor), (t) => {
     const { sql } = host;
-    const before = requireSubtask(sql, input.subtaskId);
-    assertTaskWritable(sql, t.actor, before.taskId);
-    const p = sqlPatch();
+    const before = writableSubtask(sql, t, input.subtaskId);
+    const p = new RowPatch();
     p.setIf(input.title, before.title, "title");
-    if (input.assigneeId !== undefined && (input.assigneeId ?? null) !== before.assigneeId) {
-      requireAssignee(sql, input.assigneeId);
-      const assigneeId = input.assigneeId ?? null;
-      const assignedBy = humanAssigner(t, assigneeId);
-      p.set("assignee_id", assigneeId);
-      p.set("assigned_by", assignedBy);
-      p.set("assigned_at", assignedBy === null ? null : t.now);
-    }
-    p.setNullable(input.dueDate, before.dueDate, "due_date");
-    p.setNullable(input.note, before.note, "note");
+    patchAssignee(sql, t, p, input.assigneeId, before.assigneeId);
+    p.setIf(input.dueDate, before.dueDate, "due_date");
+    p.setIf(input.note, before.note, "note");
     p.setIf(input.position, before.position, "position");
-    if (p.sets.length === 0) return before;
-    sql.exec(`UPDATE subtasks SET ${p.sets.join(", ")} WHERE id = ?`, ...p.params, before.id);
+    if (p.isEmpty) return before;
+    p.update(sql, "subtasks", before.id);
     const after = requireSubtask(sql, before.id);
-    const patch = diffOf(
-      before as unknown as Record<string, unknown>,
-      after as unknown as Record<string, unknown>,
-      ["title", "assigneeId", "assignedBy", "assignedAt", "dueDate", "note", "position", "done"]
-    );
+    const patch = diffOf(before, after, [
+      "title",
+      "assigneeId",
+      "assignedBy",
+      "assignedAt",
+      "dueDate",
+      "note",
+      "position",
+      "done",
+    ]);
     t.emit("update", "subtask", after.id, patch, { taskId: after.taskId });
     t.audit("subtask.update", after.id, patch);
     return after;
@@ -630,15 +600,14 @@ export function toggleSubtask(
 ): Subtask {
   return host.runTurn(toActor(actor), (t) => {
     const { sql } = host;
-    const before = requireSubtask(sql, input.subtaskId);
-    assertTaskWritable(sql, t.actor, before.taskId);
-    if (before.done === input.done) return before;
-    sql.exec("UPDATE subtasks SET done = ? WHERE id = ?", input.done ? 1 : 0, before.id);
-    const after = requireSubtask(sql, before.id);
-    t.emit("update", "subtask", after.id, { done: after.done }, { taskId: after.taskId });
-    t.audit("subtask.toggle", after.id, { done: after.done, taskId: after.taskId });
+    const before = writableSubtask(sql, t, input.subtaskId);
+    const { done } = input;
+    if (before.done === done) return before;
+    sql.exec("UPDATE subtasks SET done = ? WHERE id = ?", done ? 1 : 0, before.id);
     // all_subtasks_done is a trigger the engine derives from this delta.
-    return after;
+    t.emit("update", "subtask", before.id, { done }, { taskId: before.taskId });
+    t.audit("subtask.toggle", before.id, { done, taskId: before.taskId });
+    return { ...before, done };
   });
 }
 
@@ -649,13 +618,12 @@ export function deleteSubtask(
 ): { ok: true } {
   return host.runTurn(toActor(actor), (t) => {
     const { sql } = host;
-    const before = requireSubtask(sql, subtaskId);
-    assertTaskWritable(sql, t.actor, before.taskId);
-    const spaceId = spaceIdForTask(sql, before.taskId);
+    const { taskId } = writableSubtask(sql, t, subtaskId);
+    const spaceId = spaceIdForTask(sql, taskId);
     sql.exec("DELETE FROM subtasks WHERE id = ?", subtaskId);
-    t.emit("delete", "subtask", subtaskId, null, { taskId: before.taskId, spaceId });
-    t.audit("subtask.delete", subtaskId, { taskId: before.taskId });
-    return { ok: true } as const;
+    t.emit("delete", "subtask", subtaskId, null, { taskId, spaceId });
+    t.audit("subtask.delete", subtaskId, { taskId });
+    return { ok: true };
   });
 }
 
@@ -677,19 +645,20 @@ export function createComment(
     const reply = input.emailToRequester === true ? requireEmailReply(host, t.actor, input.taskId) : null;
     const comment = applyCommentCreate(host, t, input, reply?.target.to ?? null);
     if (reply !== null) {
+      const { target, title } = reply;
       const payload: SideEffectPayload = {
         kind: "email-reply",
-        to: reply.target.to,
-        alias: reply.target.alias,
-        subject: replySubject(reply.title),
+        to: target.to,
+        alias: target.alias,
+        subject: replySubject(title),
         body: comment.body,
-        inReplyTo: reply.target.inReplyTo,
-        references: reply.target.references,
+        inReplyTo: target.inReplyTo,
+        references: target.references,
         taskId: comment.taskId,
         commentId: comment.id,
       };
       t.enqueue(payload);
-      t.audit("comment.email_reply", comment.id, { taskId: comment.taskId, to: reply.target.to });
+      t.audit("comment.email_reply", comment.id, { taskId: comment.taskId, to: target.to });
     }
     return comment;
   });
@@ -712,7 +681,7 @@ function requireEmailReply(
     );
   }
   if (!isEmailIntakeReplyEnabled(host.env)) throw new Error("Email replies are turned off.");
-  const task = toTask(requireTaskRow(host.sql, taskId));
+  const task = requireTask(host.sql, taskId);
   const target = emailReplyTarget(host, task);
   if (target === null) {
     throw new Error(`Task ${taskId} has no email sender to reply to.`);
@@ -723,12 +692,11 @@ function requireEmailReply(
 function mayEmailRequesters(sql: SqlStorage, actor: Actor): boolean {
   if (actor.via === "ui") return actor.apiKeyId === null;
   if (actor.via !== "api" || actor.apiKeyId === null) return false;
-  const row = sql
-    .exec<{ can_email_requesters: number; revoked_at: number | null }>(
-      "SELECT can_email_requesters, revoked_at FROM api_keys WHERE id = ?",
-      actor.apiKeyId
-    )
-    .toArray()[0];
+  const row = firstRow<Pick<ApiKeyRow, "can_email_requesters" | "revoked_at">>(
+    sql,
+    "SELECT can_email_requesters, revoked_at FROM api_keys WHERE id = ?",
+    actor.apiKeyId
+  );
   return row !== undefined && row.revoked_at === null && row.can_email_requesters === 1;
 }
 
@@ -740,7 +708,7 @@ export function applyCommentCreate(
   emailTo: string | null = null
 ): Comment {
   const { sql } = host;
-  const tRow = requireTaskRow(sql, input.taskId);
+  const { snoozedUntil } = requireTask(sql, input.taskId);
   const comment: Comment = {
     id: id("cm_"),
     taskId: input.taskId,
@@ -765,14 +733,12 @@ export function applyCommentCreate(
     comment.emailTo,
     comment.emailStatus
   );
-  t.emit("create", "comment", comment.id, comment as unknown as Record<string, unknown>, {
-    taskId: comment.taskId,
-  });
+  t.emit("create", "comment", comment.id, comment, { taskId: comment.taskId });
   t.audit("comment.create", comment.id, { taskId: comment.taskId });
   // Activity wakes a snoozed task, in this same turn: the comment delta and
   // the task's snoozedUntil -> null delta commit and broadcast together, so
   // nobody ever sees the comment land on a card that is still asleep.
-  if (wakesOnComment(tRow.snoozed_until ?? null)) {
+  if (wakesOnComment(snoozedUntil)) {
     applyTaskUpdate(host, t, { taskId: comment.taskId, snoozedUntil: null }, "task.wake");
   }
   return comment;
@@ -785,16 +751,14 @@ export function deleteComment(
 ): { ok: true } {
   return host.runTurn(toActor(actor), (t) => {
     const { sql } = host;
-    const row = sql
-      .exec<CommentRow>("SELECT id, task_id, author_id, body, created_at, via, email_to, email_status FROM comments WHERE id = ?", commentId)
-      .toArray()[0];
+    const row = commentRow(sql, commentId);
     if (!row) throw new Error(`Comment ${commentId} not found.`);
     assertTaskWritable(sql, t.actor, row.task_id);
     const spaceId = spaceIdForTask(sql, row.task_id);
     sql.exec("DELETE FROM comments WHERE id = ?", commentId);
     t.emit("delete", "comment", commentId, null, { spaceId });
     t.audit("comment.delete", commentId, { taskId: row.task_id });
-    return { ok: true } as const;
+    return { ok: true };
   });
 }
 
@@ -808,7 +772,7 @@ export function createAttachment(
   actor: string | Actor
 ): Attachment {
   return host.runTurn(toActor(actor), (t) => {
-    requireTaskRow(host.sql, input.taskId);
+    requireTask(host.sql, input.taskId);
     assertTaskWritable(host.sql, t.actor, input.taskId);
     return applyAttachmentCreate(host, t, input);
   });
@@ -850,9 +814,7 @@ export function applyAttachmentCreate(
     attachment.uploadedBy,
     attachment.createdAt
   );
-  t.emit("create", "attachment", attachment.id, attachment as unknown as Record<string, unknown>, {
-    taskId: attachment.taskId,
-  });
+  t.emit("create", "attachment", attachment.id, attachment, { taskId: attachment.taskId });
   t.audit("attachment.create", attachment.id, {
     taskId: attachment.taskId,
     filename: attachment.filename,
@@ -872,8 +834,7 @@ export function setAttachmentDriveStorage(
   return host.runTurn(toActor(actor), (t) => {
     const { sql } = host;
     requirePrivileged(sql, t.actor, "Finalizing Drive attachment storage");
-    const before = getAttachment(sql, input.attachmentId);
-    if (!before) throw new Error(`Attachment ${input.attachmentId} not found.`);
+    const before = requireAttachment(sql, input.attachmentId);
     if (before.storageProvider === "drive") {
       if (
         before.driveFileId !== input.driveFileId ||
@@ -897,11 +858,8 @@ export function setAttachmentDriveStorage(
       input.driveDestination,
       input.attachmentId
     );
-    const after = getAttachment(sql, input.attachmentId);
-    if (!after) throw new Error(`Attachment ${input.attachmentId} disappeared after update.`);
-    t.emit("update", "attachment", after.id, after as unknown as Record<string, unknown>, {
-      taskId: after.taskId,
-    });
+    const after = requireAttachment(sql, input.attachmentId);
+    t.emit("update", "attachment", after.id, after, { taskId: after.taskId });
     t.audit("attachment.storage.drive", after.id, {
       taskId: after.taskId,
       driveFileId: after.driveFileId,
@@ -922,8 +880,7 @@ export function markAttachmentDriveCleanupComplete(
   return host.runTurn(toActor(actor), (t) => {
     const { sql } = host;
     requirePrivileged(sql, t.actor, "Completing Drive attachment cleanup");
-    const before = getAttachment(sql, attachmentId);
-    if (!before) throw new Error(`Attachment ${attachmentId} not found.`);
+    const before = requireAttachment(sql, attachmentId);
     if (before.storageProvider !== "drive" || before.driveFileId !== driveFileId) {
       throw new Error(`Attachment ${attachmentId} does not match Drive file ${driveFileId}.`);
     }
@@ -932,11 +889,8 @@ export function markAttachmentDriveCleanupComplete(
       throw new Error(`Attachment ${attachmentId} is not awaiting R2 cleanup.`);
     }
     sql.exec("UPDATE attachments SET migration_state = 'complete' WHERE id = ?", attachmentId);
-    const after = getAttachment(sql, attachmentId);
-    if (!after) throw new Error(`Attachment ${attachmentId} disappeared after cleanup.`);
-    t.emit("update", "attachment", after.id, after as unknown as Record<string, unknown>, {
-      taskId: after.taskId,
-    });
+    const after = requireAttachment(sql, attachmentId);
+    t.emit("update", "attachment", after.id, after, { taskId: after.taskId });
     t.audit("attachment.storage.r2_deleted", after.id, {
       taskId: after.taskId,
       driveFileId,
@@ -957,18 +911,13 @@ export function deleteAttachment(
 ): { ok: true; r2Key: string } {
   return host.runTurn(toActor(actor), (t) => {
     const { sql } = host;
-    const before = getAttachment(sql, attachmentId);
-    if (!before) throw new Error(`Attachment ${attachmentId} not found.`);
+    const before = requireAttachment(sql, attachmentId);
     assertTaskWritable(sql, t.actor, before.taskId);
     const spaceId = spaceIdForTask(sql, before.taskId);
-    // Same parking as deleteTask: this row is the only record of the R2
-    // key, so persist it before dropping the row. The route's waitUntil
-    // deletes the object and clears the pending row; if the Worker is
-    // evicted first, the backup job's daily sweep picks it up.
-    sql.exec("INSERT OR IGNORE INTO pending_object_deletes (r2_key, enqueued_at) VALUES (?, ?)", before.r2Key, t.now);
+    parkObjectDelete(sql, before.r2Key, t.now);
     sql.exec("DELETE FROM attachments WHERE id = ?", attachmentId);
     t.emit("delete", "attachment", attachmentId, null, { spaceId });
     t.audit("attachment.delete", attachmentId, { taskId: before.taskId });
-    return { ok: true as const, r2Key: before.r2Key };
+    return { ok: true, r2Key: before.r2Key };
   });
 }

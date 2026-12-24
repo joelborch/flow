@@ -1,10 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { buildTaskView } from "./match.js";
 import { buildVars, formatDueDate, render, renderTemplate, taskUrl } from "./template.js";
-import { HOSTNAME, makeFacts, makeTask, STATUS_NAMES, taskDelta } from "./testkit.js";
+import { createdDelta, HOSTNAME, makeFacts, makeTask, taskDelta, viewOf } from "./testkit.js";
 
-const view = (facts = makeFacts()) =>
-  buildTaskView(facts, null, HOSTNAME, (id) => STATUS_NAMES[id] ?? null);
+const BOB = { id: "us_bob", name: "Bob", email: "bob@example.com" };
 
 describe("renderTemplate", () => {
   it("substitutes known keys and tolerates whitespace", () => {
@@ -32,7 +30,7 @@ describe("renderTemplate", () => {
 
 describe("buildVars", () => {
   it("exposes the documented variable set", () => {
-    const vars = buildVars(view());
+    const vars = buildVars(viewOf());
     expect(Object.keys(vars).sort()).toEqual([
       "list.name",
       "space.name",
@@ -54,12 +52,12 @@ describe("buildVars", () => {
         dueDate: Date.UTC(2026, 6, 27, 15, 0, 0),
         description: "draft one",
       }),
-      assignee: { id: "us_bob", name: "Bob", email: "bob@example.com" },
+      assignee: BOB,
     });
     const out = render(
       "{{task.title}} | {{task.status}} | {{task.url}} | {{task.assignee}} | " +
         "{{task.dueDate}} | {{task.description}} | {{list.name}} | {{space.name}}",
-      view(facts)
+      viewOf(facts)
     );
     expect(out).toBe(
       "Write the launch article | IN REVIEW | https://flow.example.com/t/tk_abc | " +
@@ -68,15 +66,13 @@ describe("buildVars", () => {
   });
 
   it("swaps {{task.assignee}} to the email address for recipient lists", () => {
-    const facts = makeFacts({
-      assignee: { id: "us_bob", name: "Bob", email: "bob@example.com" },
-    });
-    expect(render("{{task.assignee}}", view(facts), "email")).toBe("bob@example.com");
-    expect(render("{{task.assignee}}", view(facts), "name")).toBe("Bob");
+    const view = viewOf(makeFacts({ assignee: BOB }));
+    expect(render("{{task.assignee}}", view, "email")).toBe("bob@example.com");
+    expect(render("{{task.assignee}}", view, "name")).toBe("Bob");
   });
 
   it("renders an unassigned task's assignee as empty", () => {
-    expect(render("[{{task.assignee}}]", view())).toBe("[]");
+    expect(render("[{{task.assignee}}]", viewOf())).toBe("[]");
   });
 });
 
@@ -93,31 +89,20 @@ describe("formatDueDate / taskUrl", () => {
 
 describe("buildTaskView derived fields", () => {
   it("derives added tags from the previous tag list, case-insensitively", () => {
-    const facts = makeFacts({ task: makeTask({ tags: ["QA", "urgent"] }) });
-    const v = buildTaskView(
-      facts,
-      taskDelta({ tags: ["QA", "urgent"] }, { tags: ["urgent"] }),
-      HOSTNAME,
-      () => null
-    );
-    expect(v.addedTags).toEqual(["QA"]);
+    const facts = makeFacts({ task: makeTask({ tags: ["QA", "Urgent"] }) });
+    const view = viewOf(facts, taskDelta({ tags: ["QA", "Urgent"] }, { tags: ["urgent"] }));
+    expect(view.addedTags).toEqual(["QA"]);
   });
 
   it("treats every tag on a freshly created task as added", () => {
     const facts = makeFacts({ task: makeTask({ tags: ["qa"] }) });
-    const v = buildTaskView(facts, taskDelta(null, null, "create"), HOSTNAME, () => null);
-    expect(v.addedTags).toEqual(["qa"]);
+    expect(viewOf(facts, createdDelta()).addedTags).toEqual(["qa"]);
   });
 
   it("resolves the previous status name from prev.statusId", () => {
     const facts = makeFacts({ task: makeTask({ statusId: "st_sent" }) });
-    const v = buildTaskView(
-      facts,
-      taskDelta({ statusId: "st_sent" }, { statusId: "st_editing" }),
-      HOSTNAME,
-      (id) => STATUS_NAMES[id] ?? null
-    );
-    expect(v.prevStatusName).toBe("EDITING");
-    expect(v.statusName).toBe("SENT TO CLIENT");
+    const view = viewOf(facts, taskDelta({ statusId: "st_sent" }, { statusId: "st_editing" }));
+    expect(view.prevStatusName).toBe("EDITING");
+    expect(view.statusName).toBe("SENT TO CLIENT");
   });
 });

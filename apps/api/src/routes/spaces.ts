@@ -1,10 +1,11 @@
 import { Hono } from "hono";
 import { z } from "zod";
-import { CreateSpaceInput, Id, SpaceVisibility, UpdateSpaceMembersInput } from "@flow/shared";
+import { CreateSpaceInput, SpaceVisibility, UpdateSpaceMembersInput } from "@flow/shared";
 import { requireAdmin, requireAuth } from "../auth.js";
 import { workspace } from "../do.js";
 import type { AppEnv } from "../env.js";
-import { notFound, parseOrThrow, readJson } from "../errors.js";
+import { idParam, notFound, readInput } from "../errors.js";
+import { withoutInboundToken } from "./lists.js";
 
 export const spaceRoutes = new Hono<AppEnv>();
 
@@ -30,7 +31,7 @@ spaceRoutes.get("/spaces", async (c) => {
 
 spaceRoutes.get("/spaces/:spaceId", async (c) => {
   const auth = requireAuth(c);
-  const spaceId = parseOrThrow(Id, c.req.param("spaceId"), "spaceId");
+  const spaceId = idParam(c, "spaceId");
   // A private space the caller cannot see is absent from their snapshot, so it
   // falls through to the same 404 a genuinely missing id gets.
   const snapshot = await workspace(c.env).getSnapshot(auth.user.id);
@@ -40,39 +41,30 @@ spaceRoutes.get("/spaces/:spaceId", async (c) => {
     space,
     // Belt and braces: the DO already nulls inboundToken on snapshot lists, and
     // this drops the field so a regression there cannot leak through here.
-    lists: snapshot.lists
-      .filter((l) => l.spaceId === spaceId)
-      .map(({ inboundToken: _secret, ...rest }) => rest),
+    lists: snapshot.lists.filter((l) => l.spaceId === spaceId).map(withoutInboundToken),
   });
 });
 
 spaceRoutes.post("/spaces", async (c) => {
   const auth = requireAdmin(c);
-  const input = parseOrThrow(CreateSpaceInput, await readJson(c));
+  const input = await readInput(c, CreateSpaceInput);
   return c.json(await workspace(c.env).createSpace(input, auth.actor), 201);
 });
 
 spaceRoutes.patch("/spaces/:spaceId", async (c) => {
   const auth = requireAdmin(c);
-  const spaceId = parseOrThrow(Id, c.req.param("spaceId"), "spaceId");
-  const { visibility, ...patch } = parseOrThrow(UpdateSpaceBody, await readJson(c));
+  const spaceId = idParam(c, "spaceId");
+  const { visibility, ...patch } = await readInput(c, UpdateSpaceBody);
   const ws = workspace(c.env);
 
   // Visibility first, so a body that both renames and privatises a space cannot
   // broadcast the new name to people who are about to lose access to it.
-  let space =
-    visibility !== undefined
-      ? await ws.setSpaceVisibility({ spaceId, visibility }, auth.actor)
-      : null;
-
+  let space = visibility && (await ws.setSpaceVisibility({ spaceId, visibility }, auth.actor));
   if (Object.keys(patch).length > 0) {
     space = await ws.updateSpace({ spaceId, ...patch }, auth.actor);
   }
-  if (space === null) {
-    const snapshot = await ws.getSnapshot(auth.user.id);
-    space = snapshot.spaces.find((s) => s.id === spaceId) ?? null;
-    if (space === null) throw notFound(`no space ${spaceId}`);
-  }
+  space ??= (await ws.getSnapshot(auth.user.id)).spaces.find((s) => s.id === spaceId);
+  if (!space) throw notFound(`no space ${spaceId}`);
   return c.json(space);
 });
 
@@ -82,25 +74,21 @@ spaceRoutes.patch("/spaces/:spaceId", async (c) => {
  */
 spaceRoutes.get("/spaces/:spaceId/members", async (c) => {
   requireAdmin(c);
-  const spaceId = parseOrThrow(Id, c.req.param("spaceId"), "spaceId");
+  const spaceId = idParam(c, "spaceId");
   return c.json({ spaceId, userIds: await workspace(c.env).listSpaceMembers(spaceId) });
 });
 
 /** PUT, not PATCH: `userIds` is the complete membership afterwards. */
 spaceRoutes.put("/spaces/:spaceId/members", async (c) => {
   const auth = requireAdmin(c);
-  const spaceId = parseOrThrow(Id, c.req.param("spaceId"), "spaceId");
-  const body = await readJson(c);
-  const input = parseOrThrow(UpdateSpaceMembersInput, {
-    ...(typeof body === "object" && body !== null ? body : {}),
-    spaceId,
-  });
+  const spaceId = idParam(c, "spaceId");
+  const input = await readInput(c, UpdateSpaceMembersInput, { spaceId });
   return c.json(await workspace(c.env).setSpaceMembers(input, auth.actor));
 });
 
 spaceRoutes.delete("/spaces/:spaceId", async (c) => {
   const auth = requireAdmin(c);
-  const spaceId = parseOrThrow(Id, c.req.param("spaceId"), "spaceId");
+  const spaceId = idParam(c, "spaceId");
   await workspace(c.env).deleteSpace(spaceId, auth.actor);
   return c.json({ ok: true, deleted: spaceId });
 });

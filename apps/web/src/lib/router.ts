@@ -5,39 +5,34 @@
 //   /s/:spaceId/l/:listId        board
 //   /t/:taskId                   task deep link (the shell renders the panel)
 //   /s/:spaceId/l/:listId/t/:taskId  both
-import { computed, signal, type ReadonlySignal } from "@preact/signals";
-
-export type Route = {
-  spaceId: string | null;
-  listId: string | null;
-  taskId: string | null;
-  /** True on /my-work. It has its own path so a reload or a reopened tab stays on it. */
-  myWork: boolean;
-  path: string;
-};
+import { computed, signal } from "@preact/signals";
 
 export const MY_WORK_PATH = "/my-work";
 
-function parse(path: string): Route {
+function parse(path: string) {
   const seg = path.split("/").filter(Boolean);
-  const at = (key: string): string | null => {
+  const after = (key: string): string | null => {
     const i = seg.indexOf(key);
-    if (i === -1) return null;
-    return seg[i + 1] ?? null;
+    return i === -1 ? null : (seg[i + 1] ?? null);
   };
-  return { spaceId: at("s"), listId: at("l"), taskId: at("t"), myWork: seg[0] === "my-work", path };
+  return {
+    spaceId: after("s"),
+    listId: after("l"),
+    taskId: after("t"),
+    /** True on /my-work. It has its own path so a reload or a reopened tab stays on it. */
+    myWork: seg[0] === "my-work",
+    path,
+  };
 }
 
-export const route = signal<Route>(parse(location.pathname));
+export const route = signal(parse(location.pathname));
 
-export const routeListId: ReadonlySignal<string | null> = computed(() => route.value.listId);
-export const routeTaskId: ReadonlySignal<string | null> = computed(() => route.value.taskId);
+export const routeListId = computed(() => route.value.listId);
+export const routeTaskId = computed(() => route.value.taskId);
 
-if (typeof window !== "undefined") {
-  addEventListener("popstate", () => {
-    route.value = parse(location.pathname);
-  });
-}
+addEventListener("popstate", () => {
+  route.value = parse(location.pathname);
+});
 
 export function navigate(path: string, opts?: { replace?: boolean }): void {
   if (path === route.value.path) return;

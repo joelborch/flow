@@ -9,29 +9,23 @@ const NOW = Date.UTC(2026, 2, 10, 12, 0, 0);
 const utcNoon = (day: number) => Date.UTC(2026, 2, day, 12, 0, 0);
 
 describe("dueBucket", () => {
-  it("buckets by whole UTC day, not by instant", () => {
-    // 09:00 today is still today's work at 12:00, and 23:59 today is not "later".
-    expect(dueBucket(Date.UTC(2026, 2, 10, 9, 0, 0), NOW)).toBe("today");
-    expect(dueBucket(Date.UTC(2026, 2, 10, 23, 59, 59), NOW)).toBe("today");
-    expect(dueBucket(Date.UTC(2026, 2, 10, 0, 0, 0), NOW)).toBe("today");
-  });
-
-  it("treats anything before today as overdue", () => {
-    expect(dueBucket(Date.UTC(2026, 2, 9, 23, 59, 59), NOW)).toBe("overdue");
-    expect(dueBucket(NOW - 30 * DAY, NOW)).toBe("overdue");
-    expect(dueBucket(0, NOW)).toBe("overdue");
-  });
-
-  it("puts the next seven days in thisWeek and day eight in later", () => {
-    expect(dueBucket(utcNoon(11), NOW)).toBe("thisWeek");
-    expect(dueBucket(utcNoon(17), NOW)).toBe("thisWeek");
-    expect(dueBucket(utcNoon(18), NOW)).toBe("later");
-    expect(dueBucket(utcNoon(40), NOW)).toBe("later");
-  });
-
-  it("reports a missing due date as noDate", () => {
-    expect(dueBucket(null, NOW)).toBe("noDate");
-    expect(dueBucket(undefined, NOW)).toBe("noDate");
+  // By whole UTC day, not by instant: 09:00 today is still today's work at
+  // 12:00, and 23:59 today is not "later".
+  it.each([
+    ["today", "09:00 today", Date.UTC(2026, 2, 10, 9, 0, 0)],
+    ["today", "the last second of today", Date.UTC(2026, 2, 10, 23, 59, 59)],
+    ["today", "the first second of today", Date.UTC(2026, 2, 10, 0, 0, 0)],
+    ["overdue", "the last second of yesterday", Date.UTC(2026, 2, 9, 23, 59, 59)],
+    ["overdue", "a month ago", NOW - 30 * DAY],
+    ["overdue", "the epoch", 0],
+    ["thisWeek", "tomorrow", utcNoon(11)],
+    ["thisWeek", "day seven", utcNoon(17)],
+    ["later", "day eight", utcNoon(18)],
+    ["later", "a month out", utcNoon(40)],
+    ["noDate", "null", null],
+    ["noDate", "undefined", undefined],
+  ])("%s: %s", (bucket, _what, dueDate) => {
+    expect(dueBucket(dueDate, NOW)).toBe(bucket);
   });
 });
 
@@ -48,26 +42,19 @@ describe("groupByDueBucket", () => {
   ];
 
   it("always returns all five buckets", () => {
-    const grouped = groupByDueBucket([], NOW);
-    expect(Object.keys(grouped)).toEqual([...DUE_BUCKETS]);
-    for (const bucket of DUE_BUCKETS) expect(grouped[bucket]).toEqual([]);
+    expect(Object.entries(groupByDueBucket([], NOW))).toEqual(DUE_BUCKETS.map((bucket) => [bucket, []]));
   });
 
-  it("places every row in exactly one bucket", () => {
+  it("places every row in exactly one bucket, soonest first, with undated rows in search order", () => {
     const grouped = groupByDueBucket(rows, NOW);
-    const total = DUE_BUCKETS.reduce((n, bucket) => n + grouped[bucket].length, 0);
-    expect(total).toBe(rows.length);
-    expect(grouped.overdue.map((r) => r.id)).toEqual(["overdue-old", "overdue-recent"]);
-    expect(grouped.today.map((r) => r.id)).toEqual(["today"]);
-    expect(grouped.thisWeek.map((r) => r.id)).toEqual(["week-early", "week-late"]);
-    expect(grouped.later.map((r) => r.id)).toEqual(["later"]);
-    expect(grouped.noDate.map((r) => r.id)).toEqual(["none", "none-2"]);
-  });
-
-  it("sorts dated buckets soonest-first and leaves undated rows in search order", () => {
-    const grouped = groupByDueBucket(rows, NOW);
-    expect(grouped.overdue[0]!.dueDate).toBeLessThan(grouped.overdue[1]!.dueDate!);
-    expect(grouped.noDate.map((r) => r.id)).toEqual(["none", "none-2"]);
+    const ids = Object.fromEntries(DUE_BUCKETS.map((bucket) => [bucket, grouped[bucket].map((r) => r.id)]));
+    expect(ids).toEqual({
+      overdue: ["overdue-old", "overdue-recent"],
+      today: ["today"],
+      thisWeek: ["week-early", "week-late"],
+      later: ["later"],
+      noDate: ["none", "none-2"],
+    });
   });
 });
 
@@ -119,7 +106,7 @@ describe("buildNameIndex", () => {
     expect(names.listName("ls_bugs")).toBe("Bugs");
     expect(names.spaceNameForList("ls_bugs")).toBe("Engineering");
     expect(names.userName("us_alice")).toBe("Alice");
-    expect(names.statusesForList("ls_bugs").map((s) => s.name)).toEqual(["Triage", "Shipped"]);
+    expect(names.statusName("st_done")).toBe("Shipped");
   });
 
   it("degrades to the raw id rather than to null, so results stay actionable", () => {

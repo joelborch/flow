@@ -37,7 +37,7 @@ export function titleFromSubject(subject: string | null | undefined): string {
 const MARKDOWN_INLINE_RE = /[\\`*_[\]()<>!~]/g;
 
 /** Backslash-escape the characters that open inline markdown (emphasis, code, links, images, HTML). */
-export function escapeMarkdown(text: string): string {
+function escapeMarkdown(text: string): string {
   return text.replace(MARKDOWN_INLINE_RE, "\\$&");
 }
 

@@ -1,30 +1,20 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AccessJwtError } from "./access-jwt.js";
 import { Hono } from "hono";
-import type { ApiKey, User } from "@flow/shared";
+import type { ApiKey } from "@flow/shared";
 import type { AppEnv, Env } from "./env.js";
 import { onError } from "./errors.js";
+import { errorOf, testUser } from "./routes/testkit.js";
 import { generateApiToken } from "./tokens.js";
 
 // The CSRF gate on ambient browser credentials. JWT verification and the DO
 // are stubbed: what is under test is which requests reach them at all.
 
-const mocks = vi.hoisted(() => {
-  const user = {
-    id: "us_admin",
-    email: "admin@example.com",
-    name: "Admin",
-    role: "admin",
-    deactivated: false,
-    createdAt: 1_700_000_000_000,
-  } as const;
-  return {
-    user,
-    verifyAccessJwt: vi.fn(async () => ({ email: user.email })),
-    resolveMemberEmail: vi.fn(async () => user as User | null),
-    resolveApiKey: vi.fn(),
-  };
-});
+const mocks = vi.hoisted(() => ({
+  verifyAccessJwt: vi.fn(),
+  resolveMemberEmail: vi.fn(),
+  resolveApiKey: vi.fn(),
+}));
 
 vi.mock("./access-jwt.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./access-jwt.js")>()),
@@ -40,8 +30,14 @@ vi.mock("./do.js", () => ({
 import { authMiddleware } from "./auth.js";
 
 const ORIGIN = "https://flow.example.com";
-const COOKIE = "CF_Authorization=header.payload.sig";
-const user = mocks.user as unknown as User;
+const EVIL = { Origin: "https://evil.example" };
+const COOKIE = { Cookie: "CF_Authorization=header.payload.sig" };
+const ASSERTION = { "Cf-Access-Jwt-Assertion": "header.payload.sig" };
+const OAUTH_BEARER = { Authorization: "Bearer oauth:test-only-opaque-token" };
+const OAUTH = { ...OAUTH_BEARER, ...ASSERTION };
+const API_KEY = { Authorization: `Bearer ${generateApiToken()}` };
+
+const user = testUser("admin");
 const key: ApiKey = {
   id: "ak_1",
   userId: user.id,
@@ -59,157 +55,99 @@ const env = {
   OWNER_EMAIL: user.email,
 } as unknown as Env;
 
-function makeApp(): Hono<AppEnv> {
-  const app = new Hono<AppEnv>();
-  app.onError(onError);
-  app.use("/api/*", authMiddleware);
-  app.use("/mcp", authMiddleware);
-  app.use("/mcp/*", authMiddleware);
-  app.all("/api/automations", (c) => c.json({ ok: true, via: c.get("auth").actor.via }));
-  app.all("/api/inbound/:token", (c) => c.json({ ok: true }));
-  app.all("/mcp", (c) => c.json({ ok: true, via: c.get("auth").actor.via }));
-  app.all("/mcp/oauth", (c) => c.json({ ok: true, via: c.get("auth").actor.via }));
-  return app;
+const app = new Hono<AppEnv>();
+app.onError(onError);
+app.use("/api/*", authMiddleware);
+app.use("/mcp", authMiddleware);
+app.use("/mcp/*", authMiddleware);
+for (const path of ["/api/automations", "/mcp", "/mcp/oauth"]) {
+  app.all(path, (c) => c.json({ ok: true, via: c.get("auth").actor.via }));
 }
+app.all("/api/inbound/:token", (c) => c.json({ ok: true }));
 
-async function send(
+const send = async (
   path: string,
-  init: { method?: string; headers?: Record<string, string>; env?: Env } = {}
-) {
-  return makeApp().request(
+  headers: Record<string, string> = {},
+  vars: Partial<Env> = {},
+  method = "POST"
+) =>
+  app.request(
     `${ORIGIN}${path}`,
-    { method: init.method ?? "POST", headers: init.headers, body: init.method === "GET" ? undefined : "{}" },
-    init.env ?? env
+    { method, headers, body: method === "GET" ? undefined : "{}" },
+    { ...env, ...vars }
   );
-}
 
 beforeEach(() => {
   vi.resetAllMocks();
-  mocks.verifyAccessJwt.mockResolvedValue({ email: mocks.user.email });
+  mocks.verifyAccessJwt.mockResolvedValue({ email: user.email });
   mocks.resolveMemberEmail.mockResolvedValue(user);
   mocks.resolveApiKey.mockResolvedValue({ user, key });
 });
 
 describe("authMiddleware — opt-in Managed OAuth on MCP only", () => {
-  const oauthEnv = { ...env, MCP_ACCESS_OAUTH_ENABLED: "true", MCP_ACCESS_AUD: "mcp-audience" } as Env;
-  const headers = {
-    Authorization: "Bearer oauth:test-only-opaque-token",
-    "Cf-Access-Jwt-Assertion": "header.payload.sig",
-  };
+  const ENABLED = { MCP_ACCESS_OAUTH_ENABLED: "true", MCP_ACCESS_AUD: "mcp-audience" };
+  const oauth = (headers: Record<string, string>) => send("/mcp/oauth", headers, ENABLED);
 
-  it("verifies the Access assertion and resolves the workspace user without an API key", async () => {
-    const res = await send("/mcp/oauth", { headers, env: oauthEnv });
+  // Access may strip the OAuth bearer before forwarding, so the signed
+  // assertion alone has to be enough.
+  it.each([
+    ["the OAuth bearer and the Access assertion", OAUTH],
+    ["the signed assertion when Access strips the bearer", ASSERTION],
+  ])("resolves the workspace user without an API key from %s", async (_what, headers) => {
+    const res = await oauth(headers);
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true, via: "mcp" });
     expect(mocks.verifyAccessJwt).toHaveBeenCalledWith("header.payload.sig", env.ACCESS_TEAM_DOMAIN, "mcp-audience");
-    expect(mocks.resolveMemberEmail).toHaveBeenCalledWith(oauthEnv, user.email);
+    expect(mocks.resolveMemberEmail).toHaveBeenCalledWith({ ...env, ...ENABLED }, user.email);
     expect(mocks.resolveApiKey).not.toHaveBeenCalled();
   });
 
-  it("accepts the signed assertion when Access strips the OAuth bearer before forwarding", async () => {
-    const res = await send("/mcp/oauth", {
-      headers: { "Cf-Access-Jwt-Assertion": headers["Cf-Access-Jwt-Assertion"] },
-      env: oauthEnv,
-    });
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true, via: "mcp" });
-    expect(mocks.verifyAccessJwt).toHaveBeenCalledWith("header.payload.sig", env.ACCESS_TEAM_DOMAIN, "mcp-audience");
-    expect(mocks.resolveApiKey).not.toHaveBeenCalled();
-  });
-
-  it("never accepts an anonymous request when Access strips the bearer", async () => {
-    const res = await send("/mcp/oauth", { env: oauthEnv });
+  it.each<[string, string, Record<string, string>, Partial<Env>]>([
+    ["an anonymous request when Access strips the bearer", "/mcp/oauth", {}, {}],
+    ["anything while the flag is unset", "/mcp/oauth", OAUTH, { MCP_ACCESS_OAUTH_ENABLED: undefined }],
+    ['anything while the flag is "false"', "/mcp/oauth", OAUTH, { MCP_ACCESS_OAUTH_ENABLED: "false" }],
+    ['anything while the flag is "TRUE"', "/mcp/oauth", OAUTH, { MCP_ACCESS_OAUTH_ENABLED: "TRUE" }],
+    ["OAuth credentials on REST", "/api/automations", OAUTH, {}],
+    ["OAuth credentials on the original /mcp", "/mcp", OAUTH, {}],
+    ["OAuth without its own application audience", "/mcp/oauth", OAUTH, { MCP_ACCESS_AUD: "" }],
+    ["a browser cookie or token prefix without the assertion", "/mcp/oauth", { ...OAUTH_BEARER, ...COOKIE }, {}],
+  ])("401s %s, before any JWT is verified", async (_what, path, headers, vars) => {
+    const res = await send(path, headers, { ...ENABLED, ...vars });
     expect(res.status).toBe(401);
+    expect(mocks.verifyAccessJwt).not.toHaveBeenCalled();
     expect(mocks.resolveMemberEmail).not.toHaveBeenCalled();
   });
 
-  it("rejects an invalid assertion even without a bearer", async () => {
+  it.each([
+    ["with a bearer", OAUTH],
+    ["without a bearer", ASSERTION],
+  ])("rejects an invalid or expired assertion %s", async (_what, headers) => {
     mocks.verifyAccessJwt.mockRejectedValueOnce(new AccessJwtError("wrong audience or expired assertion"));
-    const res = await send("/mcp/oauth", {
-      headers: { "Cf-Access-Jwt-Assertion": headers["Cf-Access-Jwt-Assertion"] },
-      env: oauthEnv,
-    });
-    expect(res.status).toBe(401);
+    expect((await oauth(headers)).status).toBe(401);
     expect(mocks.resolveMemberEmail).not.toHaveBeenCalled();
   });
 
-  it.each([undefined, "false", "TRUE"])("stays disabled for flag %s", async (flag) => {
-    const res = await send("/mcp/oauth", { headers, env: { ...oauthEnv, MCP_ACCESS_OAUTH_ENABLED: flag } as Env });
-    expect(res.status).toBe(401);
+  it.each([
+    ["a verified identity that is not a workspace member", null],
+    ["a deactivated workspace member", { ...user, deactivated: true }],
+  ])("rejects %s", async (_what, member) => {
+    mocks.resolveMemberEmail.mockResolvedValueOnce(member);
+    expect((await oauth(OAUTH)).status).toBe(403);
+  });
+
+  it.each<Record<string, string>>([
+    { ...OAUTH, ...EVIL },
+    { ...OAUTH, Origin: "null" },
+    { ...OAUTH, "Sec-Fetch-Site": "cross-site" },
+    { ...OAUTH, "Sec-Fetch-Site": "same-site" },
+    { ...ASSERTION, ...COOKIE },
+  ])("preserves the browser CSRF gate for %j", async (headers) => {
+    expect((await oauth(headers)).status).toBe(403);
     expect(mocks.verifyAccessJwt).not.toHaveBeenCalled();
-  });
-
-  it("does not accept OAuth credentials on REST", async () => {
-    const res = await send("/api/automations", { headers, env: oauthEnv });
-    expect(res.status).toBe(401);
-    expect(mocks.verifyAccessJwt).not.toHaveBeenCalled();
-  });
-
-  it("does not change the original /mcp authentication", async () => {
-    const res = await send("/mcp", { headers, env: oauthEnv });
-    expect(res.status).toBe(401);
-    expect(mocks.verifyAccessJwt).not.toHaveBeenCalled();
-  });
-
-  it("requires a separately configured OAuth application audience", async () => {
-    const res = await send("/mcp/oauth", { headers, env: { ...oauthEnv, MCP_ACCESS_AUD: "" } });
-    expect(res.status).toBe(401);
-    expect(mocks.verifyAccessJwt).not.toHaveBeenCalled();
-  });
-
-  it("requires the assertion, not a browser cookie or token prefix alone", async () => {
-    const res = await send("/mcp/oauth", {
-      headers: { Authorization: headers.Authorization, Cookie: COOKIE },
-      env: oauthEnv,
-    });
-    expect(res.status).toBe(401);
-    expect(mocks.verifyAccessJwt).not.toHaveBeenCalled();
-  });
-
-  it("rejects an invalid or expired signed assertion", async () => {
-    mocks.verifyAccessJwt.mockRejectedValueOnce(new AccessJwtError("invalid assertion"));
-    const res = await send("/mcp/oauth", { headers, env: oauthEnv });
-    expect(res.status).toBe(401);
-    expect(mocks.resolveMemberEmail).not.toHaveBeenCalled();
-  });
-
-  it("rejects a verified identity that is not a workspace member", async () => {
-    mocks.resolveMemberEmail.mockResolvedValueOnce(null);
-    const res = await send("/mcp/oauth", { headers, env: oauthEnv });
-    expect(res.status).toBe(403);
-  });
-
-  it("rejects a deactivated workspace member", async () => {
-    mocks.resolveMemberEmail.mockResolvedValueOnce({ ...user, deactivated: true });
-    const res = await send("/mcp/oauth", { headers, env: oauthEnv });
-    expect(res.status).toBe(403);
-  });
-
-  const browserCases: Record<string, string>[] = [
-    { Origin: "https://evil.example" },
-    { Origin: "null" },
-    { "Sec-Fetch-Site": "cross-site" },
-    { "Sec-Fetch-Site": "same-site" },
-  ];
-  it.each(browserCases)("preserves the browser CSRF gate for %j", async (browserHeaders) => {
-    const res = await send("/mcp/oauth", { headers: { ...headers, ...browserHeaders }, env: oauthEnv });
-    expect(res.status).toBe(403);
-    expect(mocks.verifyAccessJwt).not.toHaveBeenCalled();
-  });
-
-  it("does not exempt browser cookie sessions from CSRF on MCP", async () => {
-    const res = await send("/mcp/oauth", {
-      headers: { "Cf-Access-Jwt-Assertion": headers["Cf-Access-Jwt-Assertion"], Cookie: COOKIE },
-      env: oauthEnv,
-    });
-    expect(res.status).toBe(403);
   });
 
   it("keeps the Claude/CLI API-key path working with OAuth enabled", async () => {
-    const res = await send("/mcp", {
-      headers: { Authorization: `Bearer ${generateApiToken()}` },
-      env: oauthEnv,
-    });
+    const res = await send("/mcp", API_KEY, ENABLED);
     expect(res.status).toBe(200);
     expect(mocks.resolveApiKey).toHaveBeenCalled();
     expect(mocks.verifyAccessJwt).not.toHaveBeenCalled();
@@ -217,97 +155,55 @@ describe("authMiddleware — opt-in Managed OAuth on MCP only", () => {
 });
 
 describe("authMiddleware — CSRF gate for cookie and Access-header sessions", () => {
-  it.each(["POST", "PATCH", "PUT", "DELETE"])("403s a cross-origin cookie %s", async (method) => {
-    const res = await send("/api/automations", {
-      method,
-      headers: { Cookie: COOKIE, Origin: "https://evil.example" },
-    });
+  const fromEvil = `Origin ${EVIL.Origin} is not ${ORIGIN}`;
+
+  it.each<[string, string, Record<string, string>, string]>([
+    ["POST", "a cross-origin cookie", { ...COOKIE, ...EVIL }, fromEvil],
+    ["PATCH", "a cross-origin cookie", { ...COOKIE, ...EVIL }, fromEvil],
+    ["PUT", "a cross-origin cookie", { ...COOKIE, ...EVIL }, fromEvil],
+    ["DELETE", "a cross-origin cookie", { ...COOKIE, ...EVIL }, fromEvil],
+    ["POST", "a cross-origin Access JWT header", { ...ASSERTION, ...EVIL }, fromEvil],
+    ["POST", "the opaque Origin a sandboxed frame sends", { ...COOKIE, Origin: "null" }, "Origin null is not"],
+    ["POST", "cross-site without an Origin", { ...COOKIE, "Sec-Fetch-Site": "cross-site" }, "Sec-Fetch-Site"],
+    ["POST", "same-site without an Origin", { ...COOKIE, "Sec-Fetch-Site": "same-site" }, "Sec-Fetch-Site"],
+    ["POST", "neither Origin nor Sec-Fetch-Site", COOKIE, "Sec-Fetch-Site"],
+  ])("403s a %s with %s before the JWT is even verified", async (method, _what, headers, reason) => {
+    const res = await send("/api/automations", headers, {}, method);
     expect(res.status).toBe(403);
-    expect(((await res.json()) as { error: string }).error).toContain("cross-origin request refused");
-    // Refused before the JWT is even verified.
+    const error = await errorOf(res);
+    expect(error).toContain("cross-origin request refused");
+    expect(error).toContain(reason);
     expect(mocks.verifyAccessJwt).not.toHaveBeenCalled();
   });
 
-  it("lets a same-origin cookie POST through", async () => {
-    const res = await send("/api/automations", { headers: { Cookie: COOKIE, Origin: ORIGIN } });
+  it.each<[string, Record<string, string>, string]>([
+    ["a same-origin cookie POST", { ...COOKIE, Origin: ORIGIN }, "POST"],
+    ["a cookie POST with Sec-Fetch-Site and no Origin", { ...COOKIE, "Sec-Fetch-Site": "same-origin" }, "POST"],
+    ["a same-origin Access JWT header", { ...ASSERTION, Origin: ORIGIN }, "POST"],
+    ["a GET, even from a foreign origin", { ...COOKIE, ...EVIL }, "GET"],
+  ])("lets %s through", async (_what, headers, method) => {
+    const res = await send("/api/automations", headers, {}, method);
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true, via: "ui" });
-  });
-
-  it("falls back to Sec-Fetch-Site when Origin is absent", async () => {
-    const res = await send("/api/automations", {
-      headers: { Cookie: COOKIE, "Sec-Fetch-Site": "same-origin" },
-    });
-    expect(res.status).toBe(200);
-  });
-
-  it.each(["cross-site", "same-site"])("403s Sec-Fetch-Site %s without an Origin", async (site) => {
-    const res = await send("/api/automations", {
-      headers: { Cookie: COOKIE, "Sec-Fetch-Site": site },
-    });
-    expect(res.status).toBe(403);
-  });
-
-  it("403s a cookie POST carrying neither Origin nor Sec-Fetch-Site", async () => {
-    const res = await send("/api/automations", { headers: { Cookie: COOKIE } });
-    expect(res.status).toBe(403);
-    expect(((await res.json()) as { error: string }).error).toContain("Sec-Fetch-Site");
-  });
-
-  it("403s the opaque Origin a sandboxed frame sends", async () => {
-    const res = await send("/api/automations", { headers: { Cookie: COOKIE, Origin: "null" } });
-    expect(res.status).toBe(403);
-  });
-
-  it("applies the same gate to the Access JWT header", async () => {
-    const jwt = { "Cf-Access-Jwt-Assertion": "header.payload.sig" };
-    const cross = await send("/api/automations", {
-      headers: { ...jwt, Origin: "https://evil.example" },
-    });
-    expect(cross.status).toBe(403);
-    const same = await send("/api/automations", { headers: { ...jwt, Origin: ORIGIN } });
-    expect(same.status).toBe(200);
-  });
-
-  it("does not gate a GET, even from a foreign origin", async () => {
-    const res = await send("/api/automations", {
-      method: "GET",
-      headers: { Cookie: COOKIE, Origin: "https://evil.example" },
-    });
-    expect(res.status).toBe(200);
   });
 });
 
 describe("authMiddleware — credentials the gate leaves alone", () => {
-  it("lets a bearer api key POST from a foreign origin or with no origin at all", async () => {
-    const bearer = { Authorization: `Bearer ${generateApiToken()}` };
-    const foreign = await send("/api/automations", {
-      headers: { ...bearer, Origin: "https://evil.example" },
-    });
-    expect(foreign.status).toBe(200);
-    expect(await foreign.json()).toEqual({ ok: true, via: "api" });
-    const bare = await send("/api/automations", { headers: bearer });
-    expect(bare.status).toBe(200);
-  });
-
-  it("lets a bearer api key through /mcp even with a stray cookie", async () => {
-    const res = await send("/mcp", {
-      headers: { Authorization: `Bearer ${generateApiToken()}`, Cookie: COOKIE },
-    });
+  it.each<[string, string, Record<string, string>, string]>([
+    ["a bearer api key POST from a foreign origin", "/api/automations", { ...API_KEY, ...EVIL }, "api"],
+    ["a bearer api key POST with no origin at all", "/api/automations", API_KEY, "api"],
+    ["a bearer api key through /mcp even with a stray cookie", "/mcp", { ...API_KEY, ...COOKIE }, "mcp"],
+  ])("lets %s", async (_what, path, headers, via) => {
+    const res = await send(path, headers);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true, via: "mcp" });
+    expect(await res.json()).toEqual({ ok: true, via });
   });
 
   it("skips /api/inbound/*, which authenticates by its own token", async () => {
-    const res = await send("/api/inbound/inb_token", { headers: { Origin: "https://evil.example" } });
-    expect(res.status).toBe(200);
+    expect((await send("/api/inbound/inb_token", EVIL)).status).toBe(200);
   });
 
   it("leaves the DEV_NO_AUTH path ungated", async () => {
-    const res = await send("/api/automations", {
-      headers: { Origin: "https://evil.example" },
-      env: { ...env, DEV_NO_AUTH: "true" } as Env,
-    });
-    expect(res.status).toBe(200);
+    expect((await send("/api/automations", EVIL, { DEV_NO_AUTH: "true" })).status).toBe(200);
   });
 });

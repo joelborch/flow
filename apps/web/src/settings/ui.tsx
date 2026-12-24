@@ -1,19 +1,23 @@
 // Primitives shared by the three settings panels.
 // Deliberately small: the settings area is dense, mostly-text, and reuses the
 // shell's tokens rather than inventing a second visual language.
+import type { Signal } from "@preact/signals";
 import type { ComponentChildren } from "preact";
-import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useState } from "preact/hooks";
 import { errorMessage } from "../lib/api.js";
 import { cn } from "../shell/format.js";
-import {
-  Button, Check, ChevronDown, ChevronRight, CopyBlock, ErrorNote, PILL, PILL_TONE, useCopy, X,
-} from "../shell/ui.js";
+import { Button, Chevron, ErrorNote } from "../shell/ui.js";
 
-export { Button, Check, ChevronDown, ChevronRight, CopyBlock, ErrorNote, errorMessage, useCopy, X };
+export { Button, CopyBlock, CopyButton, ErrorNote, Tag, useSubmit, X } from "../shell/ui.js";
 
 // --- async loading ---------------------------------------------------------
 
-export type AsyncStatus = "loading" | "ok" | "error";
+type AsyncResult<T> = {
+  status: "loading" | "ok" | "error";
+  data: T | null;
+  error: string | null;
+  reload: () => void;
+};
 
 /**
  * One fetch, with a reload handle. Panels use this instead of ad-hoc effects so
@@ -21,18 +25,16 @@ export type AsyncStatus = "loading" | "ok" | "error";
  * thrown render.
  */
 export function useAsync<T>(load: () => Promise<T>, deps: readonly unknown[]) {
-  const [status, setStatus] = useState<AsyncStatus>("loading");
+  const [status, setStatus] = useState<AsyncResult<T>["status"]>("loading");
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [nonce, setNonce] = useState(0);
-  const loadRef = useRef(load);
-  loadRef.current = load;
 
   useEffect(() => {
     let alive = true;
     setStatus("loading");
     setError(null);
-    loadRef.current().then(
+    load().then(
       (value) => {
         if (!alive) return;
         setData(value);
@@ -52,6 +54,41 @@ export function useAsync<T>(load: () => Promise<T>, deps: readonly unknown[]) {
 
   const reload = useCallback(() => setNonce((n) => n + 1), []);
   return { status, data, error, reload, setData } as const;
+}
+
+/** The body of an API-backed section: loading, the failure with a retry, or
+ *  `children` with the data. */
+export function AsyncBody<T>({
+  result: { status, data, error, reload },
+  children,
+}: {
+  result: AsyncResult<T>;
+  children: (data: T) => ComponentChildren;
+}) {
+  if (status === "loading") return <Loading />;
+  if (status === "error") return error && <ErrorNote message={error} onRetry={reload} />;
+  return data && <>{children(data)}</>;
+}
+
+// --- optimistic rows -------------------------------------------------------
+
+/** Patch one row of a store list now, then settle it on the server's copy. A
+ *  failure puts the list back as it was and rethrows. */
+export async function saveOptimistically<T extends { id: string }>(
+  list: Signal<T[]>,
+  id: string,
+  patch: Partial<T>,
+  save: () => Promise<T>
+): Promise<void> {
+  const before = list.value;
+  list.value = before.map((row) => (row.id === id ? { ...row, ...patch } : row));
+  try {
+    const saved = await save();
+    list.value = list.value.map((row) => (row.id === saved.id ? saved : row));
+  } catch (err) {
+    list.value = before;
+    throw err;
+  }
 }
 
 // --- layout ----------------------------------------------------------------
@@ -81,16 +118,12 @@ export function Panel({
   );
 }
 
-export function Row({ children, class: cls }: { children: ComponentChildren; class?: string }) {
-  return <div class={cn("border-b border-line px-4 py-2.5 last:border-b-0", cls)}>{children}</div>;
-}
-
 export function Empty({ children }: { children: ComponentChildren }) {
   return <p class="px-4 py-6 text-center text-[13px] text-faint">{children}</p>;
 }
 
-export function Loading({ children = "Loading…" }: { children?: ComponentChildren }) {
-  return <p class="px-4 py-6 text-center text-[13px] text-faint">{children}</p>;
+export function Loading() {
+  return <Empty>Loading…</Empty>;
 }
 
 // --- controls --------------------------------------------------------------
@@ -167,50 +200,62 @@ export function Switch({
   );
 }
 
-/** Inline confirm strip. Used for anything that acts on real data. */
+/** The chevron button that opens a row's details. */
+export function ExpandButton({
+  name,
+  expanded,
+  onToggle,
+  class: cls,
+}: {
+  name: string;
+  expanded: boolean;
+  onToggle: () => void;
+  class?: string;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      aria-expanded={expanded}
+      aria-label={`${expanded ? "Collapse" : "Expand"} ${name}`}
+      class={cn(cls, "shrink-0 rounded p-0.5 text-faint hover:bg-bg hover:text-text")}
+    >
+      <Chevron open={expanded} class="h-3.5 w-3.5" />
+    </button>
+  );
+}
+
+/** Inline confirm strip. Used for anything that acts on real data. Either
+ *  answer closes it. */
 export function Confirm({
   message,
   confirmLabel,
   tone = "primary",
   onConfirm,
-  onCancel,
+  onClose,
 }: {
   message: string;
   confirmLabel: string;
   tone?: "primary" | "danger";
   onConfirm: () => void;
-  onCancel: () => void;
+  onClose: () => void;
 }) {
   return (
     <div class="mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-warn/30 bg-warn/[0.07] px-2.5 py-2">
       <p class="min-w-0 flex-1 text-[12px] text-text">{message}</p>
-      <Button tone={tone} size="xs" onClick={onConfirm}>
+      <Button
+        tone={tone}
+        size="xs"
+        onClick={() => {
+          onClose();
+          onConfirm();
+        }}
+      >
         {confirmLabel}
       </Button>
-      <Button tone="ghost" size="xs" onClick={onCancel}>
+      <Button tone="ghost" size="xs" onClick={onClose}>
         Cancel
       </Button>
     </div>
-  );
-}
-
-// --- chips -----------------------------------------------------------------
-
-export function Tag({
-  children,
-  tone = "neutral",
-  title,
-}: {
-  children: ComponentChildren;
-  tone?: "neutral" | "accent" | "ok" | "warn" | "danger";
-  title?: string;
-}) {
-  return (
-    <span
-      title={title}
-      class={cn(PILL, PILL_TONE[tone])}
-    >
-      <span class="truncate">{children}</span>
-    </span>
   );
 }

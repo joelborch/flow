@@ -4,27 +4,29 @@ import {
   type CreateApiKeyInput,
   type ParsedListInput,
   type ParsedSpaceInput,
-  USER_COLUMNS,
   type UpsertUserInput,
   type WorkspaceHost,
   addSpaceMember,
   assertSpaceWritable,
   emailIntakeForList,
+  ownerId,
+  prevOf,
   requireListRow,
   requirePrivileged,
   requireSpace,
-  sqlPatch,
+  userById,
 } from "./db-helpers.js";
 import { isSandbox } from "./env.js";
 import { id, token } from "./id.js";
-import { nextPosition } from "./position.js";
+import { nextListPosition, nextSpacePosition } from "./position.js";
 import { getUserByEmail } from "./reads.js";
-import { type ApiKeyRow, type ListRow, type UserRow, toApiKey, toList, toUser } from "./rows.js";
+import { type ApiKeyRow, toApiKey, toList } from "./rows.js";
 import { seedSandboxWorkspace } from "./sandbox-seed.js";
 import { PLACEHOLDER_EMAIL_DOMAIN } from "./schema.js";
+import { RowPatch, column, firstRow, scalar } from "./sql.js";
 import { insertStatuses, listStatuses, normalizeStatusSpecs } from "./statuses.js";
 import { bumpResyncFloor } from "./sync-floor.js";
-import { type Turn, toActor } from "./turn.js";
+import { type Turn, diffOf, toActor } from "./turn.js";
 import { isPrivilegedRole, listSpaceMemberIds, roleOf } from "./visibility.js";
 import { broadcastWs, closeSocket, resyncFor, sendWs, socketsFor } from "./ws.js";
 
@@ -39,7 +41,7 @@ export function createSpace(host: WorkspaceHost, input: ParsedSpaceInput, actor:
       id: id("sp_"),
       name: input.name,
       color: input.color ?? null,
-      position: nextPosition(sql, "spaces"),
+      position: nextSpacePosition(sql),
       archived: false,
       // Spaces are born private (private is the norm for this workspace);
       // a caller may opt into workspace-wide visibility explicitly, and
@@ -66,7 +68,7 @@ export function createSpace(host: WorkspaceHost, input: ParsedSpaceInput, actor:
     if (space.visibility === "private") {
       addSpaceMember(sql, space.id, t.actor.userId, t.now);
     }
-    t.emit("create", "space", space.id, space as unknown as Record<string, unknown>);
+    t.emit("create", "space", space.id, space);
     t.audit("space.create", space.id, { name: space.name, visibility: space.visibility });
     return space;
   });
@@ -80,18 +82,15 @@ export function updateSpace(
   return host.runTurn(toActor(actor), (t) => {
     const { sql } = host;
     const before = requireSpace(sql, input.spaceId);
-    const p = sqlPatch();
+    const p = new RowPatch();
     p.setIf(input.name, before.name, "name");
-    p.setNullable(input.color, before.color, "color");
-    p.setIf(input.archived === undefined ? undefined : input.archived ? 1 : 0, before.archived ? 1 : 0, "archived");
+    p.setIf(input.color, before.color, "color");
+    p.setIf(input.archived, before.archived, "archived");
     p.setIf(input.position, before.position, "position");
-    if (p.sets.length === 0) return before;
-    sql.exec(`UPDATE spaces SET ${p.sets.join(", ")} WHERE id = ?`, ...p.params, before.id);
+    if (p.isEmpty) return before;
+    p.update(sql, "spaces", before.id);
     const after = requireSpace(sql, before.id);
-    const patch: Record<string, unknown> = {};
-    for (const key of ["name", "color", "archived", "position"] as const) {
-      if (before[key] !== after[key]) patch[key] = after[key];
-    }
+    const patch = diffOf(before, after, ["name", "color", "archived", "position"]);
     t.emit("update", "space", after.id, patch);
     t.audit("space.update", after.id, patch);
     return after;
@@ -117,10 +116,7 @@ export function setSpaceVisibility(
     sql.exec("UPDATE spaces SET visibility = ? WHERE id = ?", input.visibility, input.spaceId);
 
     if (input.visibility === "private") {
-      const createdBy =
-        sql
-          .exec<{ created_by: string | null }>("SELECT created_by FROM spaces WHERE id = ?", input.spaceId)
-          .toArray()[0]?.created_by ?? null;
+      const createdBy = column<string | null>(sql, "SELECT created_by FROM spaces WHERE id = ?", input.spaceId)[0];
       addSpaceMember(sql, input.spaceId, createdBy ?? t.actor.userId, t.now);
     }
 
@@ -157,23 +153,18 @@ export function setSpaceMembers(
     requirePrivileged(sql, t.actor, "Changing a space's members");
     const space = requireSpace(sql, input.spaceId);
 
-    const seen = new Set<string>();
-    const wanted: string[] = [];
-    for (const userId of input.userIds) {
-      if (seen.has(userId)) continue;
-      seen.add(userId);
-      const exists = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM users WHERE id = ?", userId).one().n;
-      if (exists === 0) throw new Error(`Cannot add unknown user ${userId} to space ${space.id}.`);
-      wanted.push(userId);
-    }
+    const wanted = [...new Set(input.userIds)];
+    const unknown = wanted.find((userId) => userById(sql, userId) === null);
+    if (unknown !== undefined) throw new Error(`Cannot add unknown user ${unknown} to space ${space.id}.`);
 
-    const before = new Set(listSpaceMemberIds(sql, space.id));
+    const before = listSpaceMemberIds(sql, space.id);
     sql.exec("DELETE FROM space_members WHERE space_id = ?", space.id);
     for (const userId of wanted) addSpaceMember(sql, space.id, userId, t.now);
 
-    const changedUsers = new Set<string>();
-    for (const userId of before) if (!seen.has(userId)) changedUsers.add(userId);
-    for (const userId of wanted) if (!before.has(userId)) changedUsers.add(userId);
+    const changedUsers = new Set([
+      ...before.filter((userId) => !wanted.includes(userId)),
+      ...wanted.filter((userId) => !before.includes(userId)),
+    ]);
 
     // Membership is not board content: it is audited, but there is no member
     // delta to broadcast — the affected clients resync instead.
@@ -195,7 +186,7 @@ export function deleteSpace(host: WorkspaceHost, spaceId: string, actor: string 
   return host.runTurn(toActor(actor), (t) => {
     const { sql } = host;
     const before = requireSpace(sql, spaceId);
-    const { n } = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM lists WHERE space_id = ?", spaceId).one();
+    const n = scalar(sql, "SELECT COUNT(*) FROM lists WHERE space_id = ?", spaceId);
     if (n > 0) {
       throw new Error(
         `Space ${spaceId} ("${before.name}") still has ${n} list(s). ` +
@@ -206,51 +197,31 @@ export function deleteSpace(host: WorkspaceHost, spaceId: string, actor: string 
     sql.exec("DELETE FROM spaces WHERE id = ?", spaceId);
     t.emit("delete", "space", spaceId, null, { spaceId });
     t.audit("space.delete", spaceId, { name: before.name });
-    return { ok: true } as const;
+    return { ok: true };
   });
 }
 
 export function createList(host: WorkspaceHost, input: ParsedListInput, actor: string | Actor): List {
   return host.runTurn(toActor(actor), (t) => {
-    assertSpaceWritable(host.sql, t.actor, input.spaceId);
-    return applyListCreate(host.sql, t, input);
+    const { sql } = host;
+    assertSpaceWritable(sql, t.actor, input.spaceId);
+    requireSpace(sql, input.spaceId);
+    const specs = normalizeStatusSpecs(input.statuses);
+    const listId = id("ls_");
+    sql.exec(
+      `INSERT INTO lists (id, space_id, name, position, archived, inbound_token, created_at)
+       VALUES (?, ?, ?, ?, 0, NULL, ?)`,
+      listId,
+      input.spaceId,
+      input.name,
+      nextListPosition(sql, input.spaceId),
+      t.now
+    );
+    const list = toList(requireListRow(sql, listId), insertStatuses(sql, listId, specs));
+    t.emit("create", "list", listId, list);
+    t.audit("list.create", listId, { spaceId: list.spaceId, name: list.name });
+    return list;
   });
-}
-
-function applyListCreate(
-  sql: SqlStorage,
-  t: Turn,
-  input: ParsedListInput,
-  clickupId: string | null = null
-): List {
-  requireSpace(sql, input.spaceId);
-  const specs = normalizeStatusSpecs(input.statuses);
-  const listId = id("ls_");
-  const row: ListRow = {
-    id: listId,
-    space_id: input.spaceId,
-    name: input.name,
-    position: nextPosition(sql, "lists", input.spaceId),
-    archived: 0,
-    inbound_token: null,
-    created_at: t.now,
-    clickup_id: clickupId,
-  };
-  sql.exec(
-    `INSERT INTO lists (id, space_id, name, position, archived, inbound_token, created_at, clickup_id)
-     VALUES (?, ?, ?, ?, 0, NULL, ?, ?)`,
-    row.id,
-    row.space_id,
-    row.name,
-    row.position,
-    row.created_at,
-    row.clickup_id
-  );
-  const statuses = insertStatuses(sql, listId, specs);
-  const list = toList(row, statuses);
-  t.emit("create", "list", listId, list as unknown as Record<string, unknown>);
-  t.audit("list.create", listId, { spaceId: list.spaceId, name: list.name });
-  return list;
 }
 
 export function updateList(
@@ -264,28 +235,21 @@ export function updateList(
     assertSpaceWritable(sql, t.actor, row.space_id);
     if (input.spaceId !== undefined) assertSpaceWritable(sql, t.actor, input.spaceId);
     const before = toList(row, listStatuses(sql, row.id));
-    const p = sqlPatch();
+    const p = new RowPatch();
     p.setIf(input.name, before.name, "name");
-    p.setIf(input.archived === undefined ? undefined : input.archived ? 1 : 0, before.archived ? 1 : 0, "archived");
+    p.setIf(input.archived, before.archived, "archived");
     p.setIf(input.position, before.position, "position");
     if (input.spaceId !== undefined && input.spaceId !== before.spaceId) {
       requireSpace(sql, input.spaceId);
       p.set("space_id", input.spaceId);
     }
-    if (p.sets.length === 0) return before;
-    sql.exec(`UPDATE lists SET ${p.sets.join(", ")} WHERE id = ?`, ...p.params, before.id);
-    const after = toList(requireListRow(sql, before.id), listStatuses(sql, before.id));
-    const patch: Record<string, unknown> = {};
-    const prev: Record<string, unknown> = {};
-    for (const key of ["name", "archived", "position", "spaceId"] as const) {
-      if (before[key] !== after[key]) {
-        patch[key] = after[key];
-        prev[key] = before[key];
-      }
-    }
+    if (p.isEmpty) return before;
+    p.update(sql, "lists", before.id);
+    const after = toList(requireListRow(sql, before.id), before.statuses);
+    const patch = diffOf(before, after, ["name", "archived", "position", "spaceId"]);
     // `prev.spaceId` is how resyncForSpaceMoves spots a cross-space move: the
     // list and every task under it just changed visibility for someone.
-    t.emit("update", "list", after.id, patch, { prev });
+    t.emit("update", "list", after.id, patch, { prev: prevOf(before, patch) });
     t.audit("list.update", after.id, patch);
     return after;
   });
@@ -317,7 +281,7 @@ export function deleteList(host: WorkspaceHost, listId: string, actor: string | 
     const { sql } = host;
     const row = requireListRow(sql, listId);
     assertSpaceWritable(sql, t.actor, row.space_id);
-    const { n } = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM tasks WHERE list_id = ?", listId).one();
+    const n = scalar(sql, "SELECT COUNT(*) FROM tasks WHERE list_id = ?", listId);
     if (n > 0) {
       throw new Error(
         `List ${listId} ("${row.name}") still has ${n} task(s). Move or delete them first, ` +
@@ -335,7 +299,7 @@ export function deleteList(host: WorkspaceHost, listId: string, actor: string | 
       name: row.name,
       ...(intake === null ? {} : { emailIntakeAlias: intake.alias }),
     });
-    return { ok: true } as const;
+    return { ok: true };
   });
 }
 
@@ -377,6 +341,8 @@ export function upsertUser(host: WorkspaceHost, input: UpsertUserInput, actor: s
   return after;
 }
 
+const isPlaceholderEmail = (email: string): boolean => email.endsWith(`@${PLACEHOLDER_EMAIL_DOMAIN}`);
+
 function insertNewUser(sql: SqlStorage, t: Turn, email: string, input: UpsertUserInput): User {
   const user: User = {
     id: input.id ?? id("us_"),
@@ -386,56 +352,39 @@ function insertNewUser(sql: SqlStorage, t: Turn, email: string, input: UpsertUse
     deactivated: input.deactivated ?? false,
     createdAt: t.now,
   };
-  const placeholder = email.endsWith("@placeholder.flow") ? 1 : 0;
   sql.exec(
-    `INSERT INTO users (id, email, name, role, deactivated, created_at, needs_email_update, clickup_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO users (id, email, name, role, deactivated, created_at, needs_email_update)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
     user.id,
     user.email,
     user.name,
     user.role,
-    user.deactivated ? 1 : 0,
+    Number(user.deactivated),
     user.createdAt,
-    placeholder,
-    input.clickupId ?? null
+    Number(isPlaceholderEmail(email))
   );
-  t.emit("create", "user", user.id, user as unknown as Record<string, unknown>);
+  t.emit("create", "user", user.id, user);
   t.audit("user.create", user.id, { email: user.email, role: user.role });
   return user;
 }
 
-function updateExistingUser(
-  sql: SqlStorage,
-  t: Turn,
-  existing: UserRow,
-  email: string,
-  input: UpsertUserInput
-): { before: User; after: User } {
-  const before = toUser(existing);
-  const p = sqlPatch();
+function updateExistingUser(sql: SqlStorage, t: Turn, before: User, email: string, input: UpsertUserInput): User {
+  const p = new RowPatch();
   if (email !== "" && email.toLowerCase() !== before.email.toLowerCase()) {
     p.set("email", email);
-    p.set("needs_email_update", email.endsWith("@placeholder.flow") ? 1 : 0);
+    p.set("needs_email_update", isPlaceholderEmail(email));
   }
   p.setIf(input.name, before.name, "name");
   p.setIf(input.role, before.role, "role");
-  p.setIf(
-    input.deactivated === undefined ? undefined : input.deactivated ? 1 : 0,
-    before.deactivated ? 1 : 0,
-    "deactivated"
-  );
-  p.setIf(input.clickupId, existing.clickup_id, "clickup_id");
-  if (p.sets.length === 0) return { before, after: before };
+  p.setIf(input.deactivated, before.deactivated, "deactivated");
+  if (p.isEmpty) return before;
 
-  sql.exec(`UPDATE users SET ${p.sets.join(", ")} WHERE id = ?`, ...p.params, before.id);
-  const after = toUser(sql.exec<UserRow>(`SELECT ${USER_COLUMNS} FROM users WHERE id = ?`, before.id).one());
-  const patch: Record<string, unknown> = {};
-  for (const key of ["email", "name", "role", "deactivated"] as const) {
-    if (before[key] !== after[key]) patch[key] = after[key];
-  }
+  p.update(sql, "users", before.id);
+  const after = userById(sql, before.id)!;
+  const patch = diffOf(before, after, ["email", "name", "role", "deactivated"]);
   t.emit("update", "user", after.id, patch);
   t.audit("user.update", after.id, patch);
-  return { before, after };
+  return after;
 }
 
 /** `before` is null for a newly created user, and equals `after` on a no-op. */
@@ -445,16 +394,17 @@ function applyUserUpsert(
   input: UpsertUserInput
 ): { before: User | null; after: User } {
   const email = input.email.trim();
-  const existing = sql
-    .exec<UserRow>(
-      `SELECT ${USER_COLUMNS}
-       FROM users WHERE ${input.id !== undefined ? "id = ?" : "lower(email) = lower(?)"}`,
-      input.id ?? email
-    )
-    .toArray()[0];
+  const before = input.id === undefined ? getUserByEmail(sql, email) : userById(sql, input.id);
+  const after =
+    before === null ? insertNewUser(sql, t, email, input) : updateExistingUser(sql, t, before, email, input);
+  return { before, after };
+}
 
-  if (!existing) return { before: null, after: insertNewUser(sql, t, email, input) };
-  return updateExistingUser(sql, t, existing, email, input);
+/** The key's row, or the error every key mutation gives for an unknown id. */
+function requireApiKeyRow(sql: SqlStorage, keyId: string): ApiKeyRow {
+  const row = firstRow<ApiKeyRow>(sql, `SELECT ${API_KEY_COLUMNS} FROM api_keys WHERE id = ?`, keyId);
+  if (!row) throw new Error(`API key ${keyId} not found.`);
+  return row;
 }
 
 export function createApiKey(
@@ -464,8 +414,7 @@ export function createApiKey(
 ): ApiKey {
   return host.runTurn(toActor(actor), (t) => {
     const { sql } = host;
-    const users = sql.exec<{ id: string }>("SELECT id FROM users WHERE id = ?", input.userId).toArray();
-    if (users.length === 0) {
+    if (userById(sql, input.userId) === null) {
       throw new Error(`Cannot create an API key for unknown user ${input.userId}.`);
     }
     const key: ApiKey = {
@@ -496,11 +445,10 @@ export function createApiKey(
 export function revokeApiKey(host: WorkspaceHost, keyId: string, actor: string | Actor): { ok: true } {
   return host.runTurn(toActor(actor), (t) => {
     const { sql } = host;
-    const rows = sql.exec<{ id: string }>("SELECT id FROM api_keys WHERE id = ?", keyId).toArray();
-    if (rows.length === 0) throw new Error(`API key ${keyId} not found.`);
+    requireApiKeyRow(sql, keyId);
     sql.exec("UPDATE api_keys SET revoked_at = ? WHERE id = ?", t.now, keyId);
     t.audit("api_key.revoke", keyId, null);
-    return { ok: true } as const;
+    return { ok: true };
   });
 }
 
@@ -523,13 +471,13 @@ export function setApiKeyEmailRequesters(
     if (!isPrivilegedRole(roleOf(sql, t.actor.userId))) {
       throw new Error("Only a workspace owner or admin can change whether a key may email requesters.");
     }
-    const row = sql.exec<ApiKeyRow>(`SELECT ${API_KEY_COLUMNS} FROM api_keys WHERE id = ?`, keyId).toArray()[0];
-    if (!row) throw new Error(`API key ${keyId} not found.`);
+    const row = requireApiKeyRow(sql, keyId);
     if (row.revoked_at !== null) throw new Error(`API key ${keyId} is revoked.`);
-    sql.exec("UPDATE api_keys SET can_email_requesters = ? WHERE id = ?", allowed ? 1 : 0, keyId);
+    const can_email_requesters = Number(allowed);
+    sql.exec("UPDATE api_keys SET can_email_requesters = ? WHERE id = ?", can_email_requesters, keyId);
     // Like create and revoke: audited, not board state, so no delta.
     t.audit("api_key.email_requesters", keyId, { allowed });
-    return toApiKey({ ...row, can_email_requesters: allowed ? 1 : 0 });
+    return toApiKey({ ...row, can_email_requesters });
   });
 }
 
@@ -546,11 +494,9 @@ export function seedSandbox(host: WorkspaceHost, now: number = Date.now()): { ok
   if (!isSandbox(host.env)) {
     throw new Error('seedSandbox only runs on the sandbox Worker (SANDBOX="true").');
   }
-  const owner = host.sql
-    .exec<{ id: string }>("SELECT id FROM users WHERE role = 'owner' ORDER BY created_at LIMIT 1")
-    .toArray()[0];
-  if (!owner) throw new Error("sandbox workspace has no owner to seed as");
-  seedSandboxWorkspace(host.sql, owner.id, now);
+  const owner = ownerId(host.sql);
+  if (owner === null) throw new Error("sandbox workspace has no owner to seed as");
+  seedSandboxWorkspace(host.sql, owner, now);
   bumpResyncFloor(host.sql, host.maxSeq());
   broadcastWs(host.ctx, { type: "resync" });
   return { ok: true };

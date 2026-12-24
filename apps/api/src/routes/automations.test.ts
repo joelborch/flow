@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AutomationRunLog, Role } from "@flow/shared";
 import { automationRoutes, RunsQuery, runsPage } from "./automations.js";
-import { authedApp, workspaceEnv } from "./testkit.js";
+import { apiClient, errorOf } from "./testkit.js";
 
 const run = (id: number): AutomationRunLog => ({
   id,
@@ -14,54 +14,29 @@ const run = (id: number): AutomationRunLog => ({
 });
 
 describe("RunsQuery", () => {
-  it("defaults to a 100-run page with no cursor", () => {
-    const parsed = RunsQuery.parse({});
-    expect(parsed).toEqual({ limit: 100 });
+  it.each([
+    ["defaults to a 100-run page with no cursor", {}, { limit: 100 }],
+    ["coerces limit and before from query strings", { limit: "25", before: "41823" }, { limit: 25, before: 41823 }],
+    ["takes the largest limit", { limit: "500" }, { limit: 500 }],
+    ["takes an optional taskId filter", { taskId: "tk_abc123" }, { limit: 100, taskId: "tk_abc123" }],
+  ])("%s", (_what, query, parsed) => {
+    expect(RunsQuery.parse(query)).toEqual(parsed);
   });
 
-  it("coerces limit and before from query strings", () => {
-    expect(RunsQuery.parse({ limit: "25", before: "41823" })).toEqual({
-      limit: 25,
-      before: 41823,
-    });
-  });
-
-  it("refuses a limit outside 1..500 rather than silently clamping", () => {
-    expect(RunsQuery.safeParse({ limit: "0" }).success).toBe(false);
-    expect(RunsQuery.safeParse({ limit: "501" }).success).toBe(false);
-    expect(RunsQuery.safeParse({ limit: "500" }).success).toBe(true);
-  });
-
-  it("takes an optional taskId filter", () => {
-    expect(RunsQuery.parse({ taskId: "tk_abc123" }).taskId).toBe("tk_abc123");
-  });
-
-  it("rejects a non-numeric or non-positive cursor", () => {
-    expect(RunsQuery.safeParse({ before: "abc" }).success).toBe(false);
-    expect(RunsQuery.safeParse({ before: "0" }).success).toBe(false);
+  // Refused rather than silently clamped.
+  it.each([{ limit: "0" }, { limit: "501" }, { before: "abc" }, { before: "0" }])("rejects %j", (query) => {
+    expect(RunsQuery.safeParse(query).success).toBe(false);
   });
 });
 
 describe("runsPage", () => {
-  it("hands back a cursor when the page came back full", () => {
-    const page = runsPage([run(30), run(29), run(28)], 3);
-    expect(page.cursor).toBe(28);
-    expect(page.runs).toHaveLength(3);
-  });
-
-  it("has no cursor on a short page — that is the end of the log", () => {
-    expect(runsPage([run(30), run(29)], 3).cursor).toBeNull();
-  });
-
-  it("has no cursor on an empty page", () => {
-    expect(runsPage([], 3)).toEqual({ runs: [], cursor: null });
-  });
-
-  it("keeps the per-action results intact — dry runs are only visible here", () => {
-    const page = runsPage([run(30)], 100);
-    expect(page.runs[0]?.results).toEqual([
-      { action: "send_email", ok: true, dryRun: true, detail: "queued to a@b.c" },
-    ]);
+  // The rows come back whole, per-action results included: dry runs are only visible here.
+  it.each([
+    ["hands back a cursor when the page came back full", [run(30), run(29), run(28)], 28],
+    ["has no cursor on a short page — that is the end of the log", [run(30), run(29)], null],
+    ["has no cursor on an empty page", [], null],
+  ])("%s", (_what, runs, cursor) => {
+    expect(runsPage(runs, 3)).toEqual({ runs, cursor });
   });
 });
 
@@ -72,35 +47,32 @@ describe("runsPage", () => {
 // ---------------------------------------------------------------------------
 
 const rule = { id: "ar_1", name: "Rule one" };
-const env = workspaceEnv({
-  listAutomations: async () => [rule],
-  listAutomationRuns: async () => [],
-});
-
-const appAs = (role: Role) => authedApp(role, automationRoutes);
-
-const READS = [
-  "/api/automations",
-  "/api/automations/ar_1",
-  "/api/automation-runs",
-  "/api/automations/ar_1/runs",
-] as const;
+const get = (role: Role, path: string) =>
+  apiClient(role, automationRoutes, {
+    listAutomations: async () => [rule],
+    listAutomationRuns: async () => [],
+  })("GET", path);
 
 describe("automation reads — admin gate", () => {
+  const READS = [
+    "/api/automations",
+    "/api/automations/ar_1",
+    "/api/automation-runs",
+    "/api/automations/ar_1/runs",
+  ];
+
   it.each(READS)("403s a member on GET %s", async (path) => {
-    const res = await appAs("member").request(path, {}, env);
+    const res = await get("member", path);
     expect(res.status).toBe(403);
-    const body = (await res.json()) as { error: string };
-    expect(body.error).toContain("owner or admin");
+    expect(await errorOf(res)).toContain("owner or admin");
   });
 
   it.each(READS)("still serves an admin on GET %s", async (path) => {
-    const res = await appAs("admin").request(path, {}, env);
-    expect(res.status).toBe(200);
+    expect((await get("admin", path)).status).toBe(200);
   });
 
   it("still gives an owner the rule list itself", async () => {
-    const res = await appAs("owner").request("/api/automations", {}, env);
+    const res = await get("owner", "/api/automations");
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ automations: [rule] });
   });

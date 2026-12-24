@@ -24,6 +24,10 @@
 // a lower row cap and a per-minute budget (QueryRateLimiter); owners/admins
 // keep neither limit.
 
+import { errorMessage } from "@flow/shared";
+import { RollingMinute } from "./rolling-minute.js";
+import { column } from "./sql.js";
+
 /**
  * The views, built for one caller. `visible` is visibleSpaceIds's answer: null
  * for an owner/admin, who sees every space, or the ids of the spaces a member
@@ -90,7 +94,7 @@ export const QUERY_VIEWS: Record<string, string> = queryViews(null);
 
 export const QUERY_MAX_ROWS = 1000;
 export const QUERY_DEFAULT_ROWS = 200;
-export const QUERY_MAX_LENGTH = 10_000;
+const QUERY_MAX_LENGTH = 10_000;
 /** A member's row cap; owners/admins get QUERY_MAX_ROWS. */
 export const QUERY_MEMBER_MAX_ROWS = 200;
 /** Queries a member may run per rolling minute. Owners/admins are unlimited. */
@@ -227,12 +231,9 @@ export function prepareQuery(
   // Drop a trailing semicolon; WITH RECURSIVE allows ordinary CTEs too, so the
   // caller's own WITH (recursive or not) merges into one clause.
   const body = text.slice(0, contentEnd);
-  if (first.word === "with") {
-    const second = tokens[1];
-    const rest = second?.word === "recursive" ? body.slice(second.end) : body.slice(first.end);
-    return `WITH RECURSIVE ${ctes},\n${rest}`;
-  }
-  return `WITH RECURSIVE ${ctes}\n${body}`;
+  if (first.word !== "with") return `WITH RECURSIVE ${ctes}\n${body}`;
+  const keyword = tokens[1]?.word === "recursive" ? tokens[1] : first;
+  return `WITH RECURSIVE ${ctes},\n${body.slice(keyword.end)}`;
 }
 
 /**
@@ -241,9 +242,8 @@ export function prepareQuery(
  * "no such column: x" is exactly what an agent needs to fix it.
  */
 function sqliteMessage(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err);
   // Offsets count the prepended views, so they'd point at the wrong place.
-  const message = raw.replace(/:?\s*SQLITE_[A-Z_]+/g, "").replace(/ at offset \d+/g, "").trim();
+  const message = errorMessage(err).replace(/:?\s*SQLITE_[A-Z_]+/g, "").replace(/ at offset \d+/g, "").trim();
   return `query failed: ${message}`;
 }
 
@@ -254,13 +254,9 @@ class ReadDone extends Error {
   }
 }
 
-/**
- * A member's query budget: QUERY_MEMBER_PER_MINUTE over a rolling minute,
- * counted in DO memory. It resets when the DO is evicted, which only ever
- * forgives, and since the workspace is one DO the count is global.
- */
+/** Each member's query budget: QUERY_MEMBER_PER_MINUTE over a rolling minute. */
 export class QueryRateLimiter {
-  private readonly calls = new Map<string, number[]>();
+  private readonly budgets = new Map<string, RollingMinute>();
 
   constructor(
     private readonly perMinute = QUERY_MEMBER_PER_MINUTE,
@@ -269,17 +265,14 @@ export class QueryRateLimiter {
 
   /** Counts one query for userId, or throws QueryRateLimited when the budget is spent. */
   take(userId: string): void {
-    const now = this.now();
-    const recent = (this.calls.get(userId) ?? []).filter((at) => at > now - 60_000);
-    if (recent.length >= this.perMinute) {
-      const wait = Math.max(1, Math.ceil((recent[0]! + 60_000 - now) / 1000));
-      this.calls.set(userId, recent);
+    const budget = this.budgets.get(userId) ?? new RollingMinute(this.perMinute, this.now);
+    this.budgets.set(userId, budget);
+    const wait = budget.take();
+    if (wait > 0) {
       throw new QueryRateLimited(
         `too many queries: members may run ${this.perMinute} a minute; try again in ${wait}s`
       );
     }
-    recent.push(now);
-    this.calls.set(userId, recent);
   }
 }
 
@@ -301,12 +294,8 @@ export function runReadOnlyQuery(
 ): QueryResult {
   const cap = visible === null ? QUERY_MAX_ROWS : QUERY_MEMBER_MAX_ROWS;
   const limit = Math.min(Math.max(Math.trunc(maxRows), 1), cap);
-  const forbidden = new Set(
-    sql
-      .exec<{ name: string }>(`SELECT name FROM sqlite_master WHERE type IN ('table', 'view')`)
-      .toArray()
-      .map((row) => row.name.toLowerCase())
-  );
+  const names = column(sql, "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')");
+  const forbidden = new Set(names.map((name) => name.toLowerCase()));
   const statement = prepareQuery(text, forbidden, queryViews(visible));
   try {
     transaction(() => {

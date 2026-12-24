@@ -1,15 +1,10 @@
 // Asana-style checklist: done/not-done plus optional
 // assignee and due date. No statuses — that's the board's job, not a step's.
 import { useRef, useState } from "preact/hooks";
-import type { Subtask, User } from "@flow/shared";
+import type { Subtask } from "@flow/shared";
 import { LIMITS } from "@flow/shared/limits";
 import {
-  createSubtask,
-  setSubtaskAssignee,
-  setSubtaskNote,
-  subtasks as subtaskStore,
-  toggleSubtask,
-  users,
+  createSubtask, setSubtaskAssignee, setSubtaskNote, subtasks, toggleSubtask, users,
 } from "../store/index.js";
 import { userById } from "../shell/data.js";
 import { cn, formatDue, isOverdue } from "../shell/format.js";
@@ -21,11 +16,10 @@ import { isSubmitChord, useAutogrow } from "./autogrow.js";
 function NoteEditor({ subtask, onClose }: { subtask: Subtask; onClose: () => void }) {
   const [draft, setDraft] = useState(subtask.note ?? "");
   const ref = useRef<HTMLTextAreaElement>(null);
-  useAutogrow(ref, draft, { min: 34, max: 180 });
+  useAutogrow(ref, draft, 34, 180);
 
   const save = () => {
-    const next = draft.trim() === "" ? null : draft.trim();
-    if (next !== (subtask.note ?? null)) void setSubtaskNote(subtask.id, next);
+    void setSubtaskNote(subtask.id, draft.trim() || null);
     onClose();
   };
 
@@ -36,7 +30,7 @@ function NoteEditor({ subtask, onClose }: { subtask: Subtask; onClose: () => voi
       value={draft}
       maxLength={LIMITS.subtaskNoteMax}
       placeholder="Add a note…"
-      onInput={(e) => setDraft((e.currentTarget as HTMLTextAreaElement).value)}
+      onInput={(e) => setDraft(e.currentTarget.value)}
       onBlur={save}
       onKeyDown={(e) => {
         if (isSubmitChord(e)) {
@@ -53,7 +47,8 @@ function NoteEditor({ subtask, onClose }: { subtask: Subtask; onClose: () => voi
   );
 }
 
-function SubtaskAssignee({ subtask, assignee }: { subtask: Subtask; assignee: User | undefined }) {
+function SubtaskAssignee({ subtask }: { subtask: Subtask }) {
+  const assignee = userById(subtask.assigneeId);
   return (
     <UserSearchMenu
       label={assignee ? `Assigned to ${assignee.name}` : "Assign subtask"}
@@ -85,12 +80,8 @@ function SubtaskAssignee({ subtask, assignee }: { subtask: Subtask; assignee: Us
 }
 
 export function Subtasks({ taskId, fallback }: { taskId: string; fallback: Subtask[] }) {
-  // The store carries subtasks from the snapshot and keeps them live through
-  // deltas; the detail payload is the fallback for anything it hasn't seen.
-  const fromStore = subtaskStore.value.get(taskId);
-  const [local, setLocal] = useState<Subtask[]>(fallback);
+  const [local, setLocal] = useState(fallback);
   const [draft, setDraft] = useState("");
-  const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [noteEditId, setNoteEditId] = useState<string | null>(null);
   // Synchronous re-entry guard. State alone can't prevent the double-fire:
@@ -98,15 +89,16 @@ export function Subtasks({ taskId, fallback }: { taskId: string; fallback: Subta
   // -> the browser fires blur -> onBlur's stale closure still sees saving=false.
   const savingRef = useRef(false);
 
-  const rows = [...(fromStore ?? local)].sort((a, b) => a.position - b.position);
+  // The store carries subtasks from the snapshot and the detail fetch, and keeps
+  // them live through deltas. A resync drops the rows of a task outside the
+  // snapshot (an archived one, say), so an open panel falls back to its own copy.
+  const rows = subtasks.value.get(taskId) ?? local;
   const done = rows.filter((s) => s.done).length;
   const pct = rows.length === 0 ? 0 : Math.round((done / rows.length) * 100);
 
-  const toggle = (s: Subtask) => {
-    // Optimistic locally as well, so the row reacts even when this task's
-    // subtasks came from the detail fetch rather than the snapshot.
-    setLocal((prev) => prev.map((x) => (x.id === s.id ? { ...x, done: !s.done } : x)));
-    void toggleSubtask(s.id, !s.done);
+  const toggle = ({ id, done: wasDone }: Subtask) => {
+    setLocal((prev) => prev.map((s) => (s.id === id ? { ...s, done: !wasDone } : s)));
+    void toggleSubtask(id, !wasDone);
   };
 
   const add = async () => {
@@ -114,16 +106,10 @@ export function Subtasks({ taskId, fallback }: { taskId: string; fallback: Subta
     if (!title || savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
-    setError(null);
-    try {
-      setDraft("");
-      await createSubtask(taskId, title);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not add that subtask.");
-    } finally {
-      savingRef.current = false;
-      setSaving(false);
-    }
+    setDraft("");
+    await createSubtask(taskId, title);
+    savingRef.current = false;
+    setSaving(false);
   };
 
   return (
@@ -151,7 +137,7 @@ export function Subtasks({ taskId, fallback }: { taskId: string; fallback: Subta
 
       <ul class="-mx-2">
         {rows.map((s) => {
-          const assignee = userById(s.assigneeId);
+          const editingNote = noteEditId === s.id;
           return (
             <li key={s.id} class="group rounded-lg px-2 py-2.5 hover:bg-raised sm:py-[7px]">
               <div class="flex items-center gap-2.5">
@@ -197,7 +183,7 @@ export function Subtasks({ taskId, fallback }: { taskId: string; fallback: Subta
                   {formatDue(s.dueDate)}
                 </span>
               )}
-              {!s.note && noteEditId !== s.id && (
+              {!s.note && !editingNote && (
                 // Same hover-quiet treatment as the unassigned avatar slot:
                 // visible on touch, revealed on hover elsewhere.
                 <button
@@ -209,13 +195,13 @@ export function Subtasks({ taskId, fallback }: { taskId: string; fallback: Subta
                   <NoteLines class="h-3.5 w-3.5" />
                 </button>
               )}
-              <SubtaskAssignee subtask={s} assignee={assignee} />
+              <SubtaskAssignee subtask={s} />
               </div>
 
               {/* The note lives under the title, indented past the checkbox. */}
-              {(noteEditId === s.id || s.note) && (
+              {(editingNote || s.note) && (
                 <div class="mt-1 pl-[26px] pr-1">
-                  {noteEditId === s.id ? (
+                  {editingNote ? (
                     <NoteEditor subtask={s} onClose={() => setNoteEditId(null)} />
                   ) : (
                     <button
@@ -240,7 +226,7 @@ export function Subtasks({ taskId, fallback }: { taskId: string; fallback: Subta
           value={draft}
           disabled={saving}
           placeholder="Add a subtask"
-          onInput={(e) => setDraft((e.currentTarget as HTMLInputElement).value)}
+          onInput={(e) => setDraft(e.currentTarget.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter") {
               e.preventDefault();
@@ -255,8 +241,6 @@ export function Subtasks({ taskId, fallback }: { taskId: string; fallback: Subta
           class="w-full bg-transparent text-[16px] text-text placeholder:text-faint focus:outline-none disabled:opacity-50 sm:text-[14px]"
         />
       </div>
-
-      {error && <p class="mt-1 px-2 text-[12px] text-danger">{error}</p>}
     </section>
   );
 }

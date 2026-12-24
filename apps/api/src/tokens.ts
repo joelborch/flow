@@ -11,30 +11,31 @@ const TOKEN_BYTES = 32;
 
 /** base64url, no padding — safe in headers, URLs and shell quoting. */
 export function base64UrlEncode(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return btoa(String.fromCharCode(...bytes))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
 }
 
-export function base64UrlDecode(value: string): Uint8Array {
+export function base64UrlDecode(value: string): Uint8Array<ArrayBuffer> {
   const padded = value.replace(/-/g, "+").replace(/_/g, "/");
   const binary = atob(padded + "=".repeat((4 - (padded.length % 4)) % 4));
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
-  return out;
+  return Uint8Array.from(binary, (char) => char.charCodeAt(0));
 }
 
 /** Mint a fresh bearer token. Uses the CSPRNG, never Math.random. */
 export function generateApiToken(): string {
-  const bytes = new Uint8Array(TOKEN_BYTES);
-  crypto.getRandomValues(bytes);
-  return TOKEN_PREFIX + base64UrlEncode(bytes);
+  return TOKEN_PREFIX + base64UrlEncode(crypto.getRandomValues(new Uint8Array(TOKEN_BYTES)));
 }
 
-/** Lowercase sha256 hex of the token, as stored in ApiKey.tokenHash. */
-export async function hashToken(token: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+/** Lowercase hex. */
+export function toHex(bytes: ArrayBuffer): string {
+  return [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Lowercase sha256 hex of a string. For an api key, what ApiKey.tokenHash stores. */
+export async function sha256Hex(text: string): Promise<string> {
+  return toHex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
 }
 
 /** True when the value looks like one of our tokens. Cheap pre-filter only. */
@@ -47,8 +48,5 @@ export function looksLikeApiToken(value: string): boolean {
  * Returns null for a missing or non-Bearer header.
  */
 export function parseBearer(header: string | null | undefined): string | null {
-  if (!header) return null;
-  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
-  const token = match?.[1]?.trim();
-  return token && token.length > 0 ? token : null;
+  return /^Bearer\s+(.+)$/i.exec((header ?? "").trim())?.[1]?.trim() || null;
 }

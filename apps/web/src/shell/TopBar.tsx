@@ -1,7 +1,7 @@
 // Hamburger, breadcrumb, palette trigger, connection.
 import { connected, me } from "../store/index.js";
-import { listById, spaceOfList } from "./data.js";
-import { activeView } from "./nav.js";
+import { listById, spaceById } from "./data.js";
+import { activeListId, activeView } from "./nav.js";
 import { openSettings } from "../settings/route.js";
 import { DrawerButton, PaletteIconButton, PaletteTrigger } from "./palette.js";
 import { Avatar } from "./ui.js";
@@ -26,16 +26,15 @@ function ConnectionDot() {
 }
 
 export function TopBar() {
-  const view = activeView.value;
-  const list = view.kind === "list" ? listById(view.listId) : undefined;
-  const space = view.kind === "list" ? spaceOfList(view.listId) : undefined;
+  const list = listById(activeListId.value);
+  const space = spaceById(list?.spaceId);
 
   return (
     <header class="flex h-[52px] shrink-0 items-center gap-2.5 border-b border-line bg-surface pl-3 pr-1 sm:gap-3 sm:pl-5 sm:pr-2">
       <DrawerButton />
 
       <div class="flex min-w-0 flex-1 items-center gap-1.5">
-        {view.kind === "my-work" ? (
+        {activeView.value.kind === "my-work" ? (
           <h1 class="truncate text-[14px] font-semibold tracking-[-0.01em] text-text">My Work</h1>
         ) : (
           <>

@@ -1,6 +1,6 @@
 // Board filter state. Client-side only — it narrows the tasks already loaded.
 // Full-text search across the workspace goes through /api/tasks/search later.
-import { computed, signal, type ReadonlySignal } from "@preact/signals";
+import { computed, signal } from "@preact/signals";
 import { isSnoozed } from "../lib/fmt.js";
 import { me, type StoreTask } from "../store/index.js";
 
@@ -17,7 +17,7 @@ export const search = signal("");
  */
 export const showSnoozed = signal(false);
 
-export const filtersActive: ReadonlySignal<boolean> = computed(
+export const filtersActive = computed(
   () =>
     statusFilter.value.size > 0 ||
     assigneeFilter.value !== null ||
@@ -34,25 +34,20 @@ export function clearFilters(): void {
 }
 
 /** A card the snooze gate hides: parked, and the reveal toggle is off. */
-export function hiddenBySnooze(task: StoreTask, now = Date.now()): boolean {
-  return !showSnoozed.value && isSnoozed(task.snoozedUntil, now);
+export function hiddenBySnooze(task: StoreTask): boolean {
+  return !showSnoozed.value && isSnoozed(task.snoozedUntil);
 }
 
 export function toggleStatus(statusId: string): void {
   const next = new Set(statusFilter.value);
-  if (next.has(statusId)) next.delete(statusId);
-  else next.add(statusId);
+  if (!next.delete(statusId)) next.add(statusId);
   statusFilter.value = next;
 }
 
 /** Predicate over everything except status (columns handle that themselves). */
-export const cardFilter: ReadonlySignal<(task: StoreTask) => boolean> = computed(() => {
+export const cardFilter = computed(() => {
   const q = search.value.trim().toLowerCase();
   const assignee = mineOnly.value ? (me.value?.id ?? null) : assigneeFilter.value;
-  if (!q && !assignee) return () => true;
-  return (task: StoreTask) => {
-    if (assignee && task.assigneeId !== assignee) return false;
-    if (q && !task.title.toLowerCase().includes(q)) return false;
-    return true;
-  };
+  return (task: StoreTask): boolean =>
+    (!assignee || task.assigneeId === assignee) && task.title.toLowerCase().includes(q);
 });

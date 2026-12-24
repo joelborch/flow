@@ -1,38 +1,12 @@
 import { describe, expect, it } from "vitest";
-import {
-  ASSIGNEE_HINT_LIMIT,
-  type UserHint,
-  requireAssignee,
-  unknownAssigneeMessage,
-} from "./users.js";
+import { migratedDb } from "./testkit.js";
+import { ASSIGNEE_HINT_LIMIT, type UserHint, requireAssignee, unknownAssigneeMessage } from "./users.js";
 
 const USERS: UserHint[] = [
   { id: "us_alice", name: "Alice", deactivated: false },
   { id: "us_amy", name: "Amy", deactivated: false },
   { id: "us_gone", name: "Former Contractor", deactivated: true },
 ];
-
-/** Minimal SqlStorage stand-in over a fixed user table. */
-function fakeSql(users: UserHint[]): SqlStorage {
-  return {
-    exec(query: string, ...bindings: unknown[]) {
-      if (query.includes("COUNT(*)")) {
-        return { toArray: () => [{ n: users.length }], one: () => ({ n: users.length }) };
-      }
-      if (query.includes("WHERE id = ?")) {
-        const hit = users.filter((u) => u.id === bindings[0]).map((u) => ({ id: u.id }));
-        return { toArray: () => hit };
-      }
-      const limit = Number(bindings[0] ?? users.length);
-      return {
-        toArray: () =>
-          users
-            .slice(0, limit)
-            .map((u) => ({ id: u.id, name: u.name, deactivated: u.deactivated ? 1 : 0 })),
-      };
-    },
-  } as unknown as SqlStorage;
-}
 
 describe("unknownAssigneeMessage", () => {
   it("names the offending id and lists every valid one", () => {
@@ -64,7 +38,16 @@ describe("unknownAssigneeMessage", () => {
 });
 
 describe("requireAssignee", () => {
-  const sql = fakeSql(USERS);
+  const { sql } = migratedDb();
+  for (const { id, name, deactivated } of USERS) {
+    sql.exec(
+      "INSERT INTO users (id, email, name, role, deactivated, created_at) VALUES (?, ?, ?, 'member', ?, 0)",
+      id,
+      `${id}@example.com`,
+      name,
+      Number(deactivated)
+    );
+  }
 
   it("accepts an existing user", () => {
     expect(() => requireAssignee(sql, "us_alice")).not.toThrow();

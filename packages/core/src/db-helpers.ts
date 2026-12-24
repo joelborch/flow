@@ -12,9 +12,7 @@ import type {
   Delta,
   EmailIntake,
   Handoff,
-  List,
   Role,
-  ServerMsg,
   Space,
   Subtask,
   Task,
@@ -24,15 +22,8 @@ import type {
 import { EMAIL_REPLY_REFERENCE_LIMIT, SYNTHETIC_ID_PREFIX, type EmailReplyTarget } from "./email-intake.js";
 import { QueryRateLimiter } from "./query.js";
 import {
-  type AttachmentRow,
   type CommentRow,
-  type EmailIntakeRow,
   type ListRow,
-  type RuleRow,
-  type SpaceRow,
-  type SubtaskRow,
-  type TaskRowSql,
-  type UserRow,
   tagsText,
   toAttachment,
   toComment,
@@ -40,19 +31,14 @@ import {
   toRule,
   toSpace,
   toSubtask,
+  toTask,
   toUser,
 } from "./rows.js";
 import { SandboxWriteBudget } from "./sandbox-seed.js";
 import { PLACEHOLDER_EMAIL_DOMAIN } from "./schema.js";
-import { type Turn } from "./turn.js";
-import {
-  canSeeSpace,
-  isSpaceMember,
-  isPrivilegedRole,
-  isSystemActor,
-  privateSpaceError,
-  roleOf,
-} from "./visibility.js";
+import { column, findAll, findOne, firstRow } from "./sql.js";
+import { type Turn, toActor } from "./turn.js";
+import { isPrivilegedRole, isSystemActor, privateSpaceError, roleOf, userSeesSpace } from "./visibility.js";
 import { isEmailIntakeReplyEnabled, type CoreEnv } from "./env.js";
 
 export type { CoreEnv };
@@ -74,7 +60,6 @@ export interface UpsertUserInput {
   name?: string;
   role?: Role;
   deactivated?: boolean;
-  clickupId?: string | null;
 }
 
 export interface CreateApiKeyInput {
@@ -115,8 +100,6 @@ export type ParsedCommentInput = ReturnType<typeof CreateCommentInput.parse>;
 export const DAY_MS = 86_400_000;
 /** Closed tasks older than this drop out of the board snapshot. */
 export const SNAPSHOT_CLOSED_WINDOW_MS = 60 * DAY_MS;
-// REPLAY_GAP_LIMIT lives in ./sync-floor.ts with the rest of the
-// snapshot-vs-replay decision; re-exported below to keep the surface stable.
 /** Rows kept by the prune_changes job. */
 export const CHANGES_RETENTION = 50_000;
 /**
@@ -159,7 +142,7 @@ export const EMAIL_RATE_WINDOW_MS = 3_600_000;
 export const EMAIL_THREAD_REFERENCE_LIMIT = 20;
 
 /** core-0013-handoffs; mapped to `Task.handoff` by `toHandoff` in ./rows.ts. */
-export const HANDOFF_COLUMNS = `handoff_requested_by, handoff_state, handoff_return, handoff_context,
+const HANDOFF_COLUMNS = `handoff_requested_by, handoff_state, handoff_return, handoff_context,
   handoff_state_changed_at`;
 export const TASK_COLUMNS = `id, list_id, title, description, status_id, assignee_id, assigned_by, assigned_at,
   waiting_on, priority, due_date, start_date, snoozed_until, blocked_note, tags, position,
@@ -180,11 +163,12 @@ export const EMAIL_INTAKE_COLUMNS = `list_id, alias, allowed_senders, created_at
 /** Every api key read goes through this; can_email_requesters is core-0014-email-replies. */
 export const API_KEY_COLUMNS = `id, user_id, name, token_hash, created_at, last_used_at, revoked_at, can_email_requesters`;
 /** Every comment read goes through this; `email_*` is core-0014-email-replies. */
-export const COMMENT_COLUMNS = `id, task_id, author_id, body, created_at, via, email_to, email_status`;
+const COMMENT_COLUMNS = `id, task_id, author_id, body, created_at, via, email_to, email_status`;
+export const RULE_COLUMNS = `id, name, enabled, scope, trigger, conditions, actions, created_at, updated_at`;
 export const USER_COLUMNS = `id, email, name, role, deactivated, created_at, needs_email_update, clickup_id`;
-export const SUBTASK_COLUMNS = `id, task_id, title, done, assignee_id, assigned_by, assigned_at,
+const SUBTASK_COLUMNS = `id, task_id, title, done, assignee_id, assigned_by, assigned_at,
   due_date, note, position, created_at`;
-export const ATTACHMENT_COLUMNS = `id, task_id, filename, r2_key, storage_provider, drive_file_id,
+const ATTACHMENT_COLUMNS = `id, task_id, filename, r2_key, storage_provider, drive_file_id,
   drive_web_view_link, drive_destination, migration_state, size, mime_type, uploaded_by, created_at`;
 
 export const TASK_DIFF_KEYS = [
@@ -217,50 +201,18 @@ export interface WorkspaceHost {
   readonly sandboxWrites: SandboxWriteBudget;
   armedAlarm: number | null;
   maxSeq(): number;
-  runTurn<T>(actor: Actor, fn: (t: Turn) => T, silent?: boolean): T;
+  runTurn<T>(actor: Actor, fn: (t: Turn) => T): T;
   runTaskTurn(actor: Actor, fn: (t: Turn) => Task): Task;
   armAlarm(): Promise<void>;
   getSnapshot(forUserId?: string): BoardSnapshot;
 }
 
-export function sqlPatch() {
-  const sets: string[] = [];
-  const params: SqlStorageValue[] = [];
-  const set = (col: string, val: SqlStorageValue): void => {
-    sets.push(`${col} = ?`);
-    params.push(val);
-  };
-  const setIf = <T extends SqlStorageValue>(next: T | undefined, current: T, col: string): void => {
-    if (next !== undefined && next !== current) set(col, next);
-  };
-  const setNullable = <T extends SqlStorageValue>(
-    next: T | null | undefined,
-    current: T | null,
-    col: string
-  ): void => {
-    if (next !== undefined && (next ?? null) !== current) set(col, next ?? null);
-  };
-  return { sets, params, set, setIf, setNullable };
-}
-
-export function safeJson(text: string): unknown {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return null;
-  }
-}
-
 // --- module-local helpers ---------------------------------------------------
 
 /** The pre-mutation values for exactly the keys a patch touched. */
-export function prevOf(
-  before: Record<string, unknown>,
-  patch: Record<string, unknown>
-): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const key of Object.keys(patch)) out[key] = before[key];
-  return out;
+export function prevOf(before: object, patch: object): Record<string, unknown> {
+  const values = before as Record<string, unknown>;
+  return Object.fromEntries(Object.keys(patch).map((key) => [key, values[key]]));
 }
 
 /**
@@ -305,24 +257,23 @@ export function contractInput<T>(
 
 /** Trim, drop empties, de-duplicate case-insensitively, keep first casing. */
 export function normalizeTags(tags: readonly string[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
+  const byKey = new Map<string, string>();
   for (const raw of tags) {
     const tag = raw.trim();
-    if (tag === "") continue;
     const key = tag.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(tag);
+    if (tag !== "" && !byKey.has(key)) byKey.set(key, tag);
   }
-  return out;
+  return [...byKey.values()];
 }
 
-export function systemUserId(sql: SqlStorage): string {
-  const row = sql
-    .exec<{ id: string }>("SELECT id FROM users WHERE role = 'owner' ORDER BY created_at LIMIT 1")
-    .toArray()[0];
-  return row?.id ?? "us_system";
+/** The oldest owner, who system-made changes are recorded under. */
+export function ownerId(sql: SqlStorage): string | null {
+  return column(sql, "SELECT id FROM users WHERE role = 'owner' ORDER BY created_at LIMIT 1")[0] ?? null;
+}
+
+/** The actor for changes the workspace makes on its own (sweeps, delivery reports). */
+export function systemActor(sql: SqlStorage, via: Actor["via"]): Actor {
+  return toActor(ownerId(sql) ?? "us_system", via);
 }
 
 /** Attribute only deliberate human/API assignment choices. A rule, import,
@@ -336,41 +287,17 @@ export function humanAssigner(t: Turn, assigneeId: string | null): string | null
 }
 
 export function spaceIdForList(sql: SqlStorage, listId: string): string | null {
-  return (
-    sql
-      .exec<{ space_id: string }>("SELECT space_id FROM lists WHERE id = ?", listId)
-      .toArray()[0]?.space_id ?? null
-  );
+  return column(sql, "SELECT space_id FROM lists WHERE id = ?", listId)[0] ?? null;
 }
 
 export function spaceIdForTask(sql: SqlStorage, taskId: string): string | null {
   return (
-    sql
-      .exec<{ space_id: string }>(
-        `SELECT l.space_id AS space_id FROM tasks t JOIN lists l ON l.id = t.list_id
-         WHERE t.id = ?`,
-        taskId
-      )
-      .toArray()[0]?.space_id ?? null
+    column(sql, "SELECT l.space_id FROM tasks t JOIN lists l ON l.id = t.list_id WHERE t.id = ?", taskId)[0] ??
+    null
   );
 }
 
-export function spaceIdForChild(
-  sql: SqlStorage,
-  table: "subtasks" | "comments" | "attachments",
-  childId: string
-): string | null {
-  return (
-    sql
-      .exec<{ space_id: string }>(
-        `SELECT l.space_id AS space_id FROM ${table} c
-           JOIN tasks t ON t.id = c.task_id JOIN lists l ON l.id = t.list_id
-         WHERE c.id = ?`,
-        childId
-      )
-      .toArray()[0]?.space_id ?? null
-  );
-}
+const CHILD_TABLES = { subtask: "subtasks", comment: "comments", attachment: "attachments" } as const;
 
 // =========================================================================
 // Per-space permissions
@@ -399,13 +326,11 @@ export function spaceIdForDelta(
       return spaceIdForTask(sql, entityId);
     case "subtask":
     case "comment":
-    case "attachment":
-      if (taskId !== undefined) return spaceIdForTask(sql, taskId);
-      return spaceIdForChild(
-        sql,
-        entity === "subtask" ? "subtasks" : entity === "comment" ? "comments" : "attachments",
-        entityId
-      );
+    case "attachment": {
+      const parentId =
+        taskId ?? column(sql, `SELECT task_id FROM ${CHILD_TABLES[entity]} WHERE id = ?`, entityId)[0];
+      return parentId === undefined ? null : spaceIdForTask(sql, parentId);
+    }
     default:
       return null;
   }
@@ -414,17 +339,10 @@ export function spaceIdForDelta(
 /** The write guard's verdict without the throw: the error message, or null when allowed. */
 export function spaceWriteRefusal(sql: SqlStorage, actor: Actor, spaceId: string | null): string | null {
   if (spaceId === null || isSystemActor(actor)) return null;
-  const row = sql
-    .exec<SpaceRow>(`SELECT ${SPACE_COLUMNS} FROM spaces WHERE id = ?`, spaceId)
-    .toArray()[0];
-  if (!row) return null;
-  const space = toSpace(row);
-  if (space.visibility !== "private") return null;
-  const allowed = canSeeSpace(roleOf(sql, actor.userId), {
-    visibility: space.visibility,
-    isMember: isSpaceMember(sql, spaceId, actor.userId),
-  });
-  return allowed ? null : privateSpaceError(spaceId);
+  const space = findOne(sql, toSpace, `SELECT ${SPACE_COLUMNS} FROM spaces WHERE id = ?`, spaceId);
+  if (space === null || space.visibility !== "private") return null;
+  const user = { id: actor.userId, role: roleOf(sql, actor.userId) };
+  return userSeesSpace(sql, user, space) ? null : privateSpaceError(spaceId);
 }
 
 /**
@@ -475,22 +393,15 @@ export function addSpaceMember(sql: SqlStorage, spaceId: string, userId: string,
 }
 
 export function userById(sql: SqlStorage, userId: string): User | null {
-  const row = sql.exec<UserRow>(`SELECT ${USER_COLUMNS} FROM users WHERE id = ?`, userId).toArray()[0];
-  return row ? toUser(row) : null;
+  return findOne(sql, toUser, `SELECT ${USER_COLUMNS} FROM users WHERE id = ?`, userId);
 }
 
 export function listUsers(sql: SqlStorage): User[] {
-  return sql.exec<UserRow>(`SELECT ${USER_COLUMNS} FROM users ORDER BY created_at`).toArray().map(toUser);
+  return findAll(sql, toUser, `SELECT ${USER_COLUMNS} FROM users ORDER BY created_at`);
 }
 
 export function listAutomations(sql: SqlStorage): AutomationRule[] {
-  return sql
-    .exec<RuleRow>(
-      `SELECT id, name, enabled, scope, trigger, conditions, actions, created_at, updated_at
-       FROM automation_rules ORDER BY created_at`
-    )
-    .toArray()
-    .map(toRule);
+  return findAll(sql, toRule, `SELECT ${RULE_COLUMNS} FROM automation_rules ORDER BY created_at`);
 }
 
 export function insertTaskRow(sql: SqlStorage, task: Task): void {
@@ -525,27 +436,28 @@ export function insertTaskRow(sql: SqlStorage, task: Task): void {
   );
 }
 
-export function taskRow(sql: SqlStorage, taskId: string): TaskRowSql | null {
-  const rows = sql.exec<TaskRowSql>(`SELECT ${TASK_COLUMNS} FROM tasks WHERE id = ?`, taskId).toArray();
-  return rows[0] ?? null;
+export function findTask(sql: SqlStorage, taskId: string): Task | null {
+  return findOne(sql, toTask, `SELECT ${TASK_COLUMNS} FROM tasks WHERE id = ?`, taskId);
 }
 
-export function requireTaskRow(sql: SqlStorage, taskId: string): TaskRowSql {
-  const row = taskRow(sql, taskId);
-  if (!row) throw new Error(`Task ${taskId} not found.`);
-  return row;
+export function requireTask(sql: SqlStorage, taskId: string): Task {
+  const task = findTask(sql, taskId);
+  if (!task) throw new Error(`Task ${taskId} not found.`);
+  return task;
 }
 
 export function requireSubtask(sql: SqlStorage, subtaskId: string): Subtask {
-  const row = sql
-    .exec<SubtaskRow>(`SELECT ${SUBTASK_COLUMNS} FROM subtasks WHERE id = ?`, subtaskId)
-    .toArray()[0];
-  if (!row) throw new Error(`Subtask ${subtaskId} not found.`);
-  return toSubtask(row);
+  const subtask = findOne(sql, toSubtask, `SELECT ${SUBTASK_COLUMNS} FROM subtasks WHERE id = ?`, subtaskId);
+  if (!subtask) throw new Error(`Subtask ${subtaskId} not found.`);
+  return subtask;
+}
+
+export function listRow(sql: SqlStorage, listId: string): ListRow | undefined {
+  return firstRow<ListRow>(sql, `SELECT ${LIST_COLUMNS} FROM lists WHERE id = ?`, listId);
 }
 
 export function requireListRow(sql: SqlStorage, listId: string): ListRow {
-  const row = sql.exec<ListRow>(`SELECT ${LIST_COLUMNS} FROM lists WHERE id = ?`, listId).toArray()[0];
+  const row = listRow(sql, listId);
   if (!row) {
     // No list names here: this runs before any visibility check, so naming
     // "known lists" handed members the names of lists in private spaces.
@@ -557,18 +469,16 @@ export function requireListRow(sql: SqlStorage, listId: string): ListRow {
 }
 
 export function requireSpace(sql: SqlStorage, spaceId: string): Space {
-  const row = sql.exec<SpaceRow>(`SELECT ${SPACE_COLUMNS} FROM spaces WHERE id = ?`, spaceId).toArray()[0];
-  if (!row) {
-    const known = sql
-      .exec<{ id: string; name: string }>("SELECT id, name FROM spaces ORDER BY name LIMIT 25")
-      .toArray();
-    throw new Error(
-      `Space ${spaceId} not found. Known spaces: ${
-        known.map((s) => `${s.id} ("${s.name}")`).join(", ") || "none yet"
-      }.`
+  const space = findOne(sql, toSpace, `SELECT ${SPACE_COLUMNS} FROM spaces WHERE id = ?`, spaceId);
+  if (space === null) {
+    const known = findAll(
+      sql,
+      (s: { id: string; name: string }) => `${s.id} ("${s.name}")`,
+      "SELECT id, name FROM spaces ORDER BY name LIMIT 25"
     );
+    throw new Error(`Space ${spaceId} not found. Known spaces: ${known.join(", ") || "none yet"}.`);
   }
-  return toSpace(row);
+  return space;
 }
 
 // =========================================================================
@@ -576,10 +486,7 @@ export function requireSpace(sql: SqlStorage, spaceId: string): Space {
 // =========================================================================
 
 export function emailIntakeForList(sql: SqlStorage, listId: string): EmailIntake | null {
-  const row = sql
-    .exec<EmailIntakeRow>(`SELECT ${EMAIL_INTAKE_COLUMNS} FROM email_intakes WHERE list_id = ?`, listId)
-    .toArray()[0];
-  return row ? toEmailIntake(row) : null;
+  return findOne(sql, toEmailIntake, `SELECT ${EMAIL_INTAKE_COLUMNS} FROM email_intakes WHERE list_id = ?`, listId);
 }
 
 /**
@@ -592,18 +499,16 @@ export function emailIntakeForList(sql: SqlStorage, listId: string): EmailIntake
  */
 export function emailReplyTarget(host: WorkspaceHost, task: Task): EmailReplyTarget | null {
   if (!isEmailIntakeReplyEnabled(host.env)) return null;
-  const rows = host.sql
-    .exec<{ message_id: string; alias: string; sender: string; comment_id: string | null }>(
-      `SELECT message_id, alias, sender, comment_id FROM email_messages
-        WHERE task_id = ? ORDER BY received_at, rowid`,
-      task.id
-    )
-    .toArray();
+  const rows = findAll(
+    host.sql,
+    (r: { message_id: string; alias: string; sender: string; comment_id: string | null }) => r,
+    `SELECT message_id, alias, sender, comment_id FROM email_messages
+      WHERE task_id = ? ORDER BY received_at, rowid`,
+    task.id
+  );
   const opener = rows.find((r) => r.comment_id === null);
   if (!opener) return null;
-  const live =
-    host.sql.exec("SELECT 1 AS ok FROM email_intakes WHERE alias = ?", opener.alias).toArray().length > 0;
-  if (!live) return null;
+  if (!firstRow(host.sql, "SELECT 1 FROM email_intakes WHERE alias = ?", opener.alias)) return null;
   const real = rows.map((r) => r.message_id).filter((m) => !m.startsWith(SYNTHETIC_ID_PREFIX));
   // Like the Worker's header cap: the thread's first id and its newest ones.
   const references =
@@ -667,55 +572,45 @@ export function markEmailReply(
   commentId: string,
   status: "sent" | "failed"
 ): { ok: boolean } {
-  const actor: Actor = {
-    userId: systemUserId(host.sql),
-    via: "webhook",
-    apiKeyId: null,
-    automationRuleId: null,
-  };
-  return host.runTurn(actor, (t) => {
-    const row = host.sql
-      .exec<CommentRow>(`SELECT ${COMMENT_COLUMNS} FROM comments WHERE id = ?`, commentId)
-      .toArray()[0];
+  return host.runTurn(systemActor(host.sql, "webhook"), (t) => {
+    const row = commentRow(host.sql, commentId);
     if (!row || row.email_status !== "sending") return { ok: false };
     host.sql.exec("UPDATE comments SET email_status = ? WHERE id = ?", status, commentId);
     const comment = toComment({ ...row, email_status: status });
-    t.emit("update", "comment", comment.id, comment as unknown as Record<string, unknown>, {
-      taskId: comment.taskId,
-    });
+    t.emit("update", "comment", comment.id, comment, { taskId: comment.taskId });
     t.audit("comment.email_status", comment.id, { taskId: comment.taskId, status });
     return { ok: true };
   });
 }
 
-export function listAttachments(sql: SqlStorage, taskId: string): Attachment[] {
-  return sql
-    .exec<AttachmentRow>(
-      `SELECT ${ATTACHMENT_COLUMNS} FROM attachments WHERE task_id = ? ORDER BY created_at`,
-      taskId
-    )
-    .toArray()
-    .map(toAttachment);
+export function commentRow(sql: SqlStorage, commentId: string): CommentRow | undefined {
+  return firstRow<CommentRow>(sql, `SELECT ${COMMENT_COLUMNS} FROM comments WHERE id = ?`, commentId);
 }
 
 /** Single attachment row — the api Worker needs r2Key to stream a download. */
 export function getAttachment(sql: SqlStorage, attachmentId: string): Attachment | null {
-  const row = sql
-    .exec<AttachmentRow>(`SELECT ${ATTACHMENT_COLUMNS} FROM attachments WHERE id = ?`, attachmentId)
-    .toArray()[0];
-  return row ? toAttachment(row) : null;
+  return findOne(sql, toAttachment, `SELECT ${ATTACHMENT_COLUMNS} FROM attachments WHERE id = ?`, attachmentId);
+}
+
+export function requireAttachment(sql: SqlStorage, attachmentId: string): Attachment {
+  const attachment = getAttachment(sql, attachmentId);
+  if (!attachment) throw new Error(`Attachment ${attachmentId} not found.`);
+  return attachment;
+}
+
+export function listAttachments(sql: SqlStorage, taskId: string): Attachment[] {
+  return findAll(
+    sql,
+    toAttachment,
+    `SELECT ${ATTACHMENT_COLUMNS} FROM attachments WHERE task_id = ? ORDER BY created_at`,
+    taskId
+  );
 }
 
 export function listSubtasks(sql: SqlStorage, taskId: string): Subtask[] {
-  return sql
-    .exec<SubtaskRow>(`SELECT ${SUBTASK_COLUMNS} FROM subtasks WHERE task_id = ? ORDER BY position`, taskId)
-    .toArray()
-    .map(toSubtask);
+  return findAll(sql, toSubtask, `SELECT ${SUBTASK_COLUMNS} FROM subtasks WHERE task_id = ? ORDER BY position`, taskId);
 }
 
 export function listComments(sql: SqlStorage, taskId: string): Comment[] {
-  return sql
-    .exec<CommentRow>(`SELECT ${COMMENT_COLUMNS} FROM comments WHERE task_id = ? ORDER BY created_at`, taskId)
-    .toArray()
-    .map(toComment);
+  return findAll(sql, toComment, `SELECT ${COMMENT_COLUMNS} FROM comments WHERE task_id = ? ORDER BY created_at`, taskId);
 }

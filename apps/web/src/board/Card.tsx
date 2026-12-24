@@ -1,13 +1,13 @@
-import { isClosed } from "../shell/data.js";
+import { isClosed, userById } from "../shell/data.js";
 import { cn } from "../shell/format.js";
 import { useEffect, useRef } from "preact/hooks";
 import {
-  dueLabel, isOverdue, isSnoozed, PRIORITY_LABEL, snoozeLabel, visibleTags,
+  dueLabel, firstName, isOverdue, isSnoozed, PRIORITY_LABEL, snoozeLabel, visibleTags,
 } from "../lib/fmt.js";
 import { titleLink } from "../lib/title-link.js";
 import { openTask } from "../shell/nav.js";
 import { Avatar, PILL_SM, PILL_TONE, PriorityFlag, TitleLinkIcon } from "../shell/ui.js";
-import { me, prefetchTaskDetail, subtaskProgress, userById, type StoreTask } from "../store/index.js";
+import { me, prefetchTaskDetail, subtaskProgress, type StoreTask } from "../store/index.js";
 import { consumedByDrag, onCardPointerDown } from "./dnd.js";
 import { focusCard, focusedTaskId, rangeSelect } from "./keyboard.js";
 
@@ -55,37 +55,13 @@ function CardTags({ tags }: { tags: string[] }) {
   );
 }
 
-function CardTurnAndAssignee({
-  ballHolder,
-  myTurn,
-  assignee,
-}: {
-  ballHolder: ReturnType<typeof userById.value.get>;
-  myTurn: boolean;
-  assignee: ReturnType<typeof userById.value.get>;
-}) {
-  return (
-    <span class="ml-auto flex shrink-0 items-center gap-1.5">
-      {ballHolder ? (
-        <span
-          class={cn(PILL_SM, myTurn ? PILL_TONE.accent : PILL_TONE.outline)}
-          title={`${ballHolder.name}'s turn`}
-        >
-          {myTurn ? "Your turn" : `${ballHolder.name.split(" ")[0] ?? ballHolder.name}'s turn`}
-        </span>
-      ) : null}
-      {assignee ? <Avatar user={assignee} size="card" /> : null}
-    </span>
-  );
-}
-
 function CardMetaRow({ task, snoozed }: { task: StoreTask; snoozed: boolean }) {
-  const assignee = task.assigneeId ? userById.value.get(task.assigneeId) : undefined;
+  const assignee = userById(task.assigneeId);
   const closed = isClosed(task);
-  const ballHolder = !closed && task.waitingOn != null ? userById.value.get(task.waitingOn) : undefined;
-  const myTurn = ballHolder !== undefined && task.waitingOn === me.value?.id;
+  const ballHolder = closed ? undefined : userById(task.waitingOn);
+  const myTurn = ballHolder !== undefined && ballHolder.id === me.value?.id;
   const progress = subtaskProgress(task.id);
-  const overdue = task.dueDate !== null && isOverdue(task.dueDate) && !closed;
+  const overdue = isOverdue(task.dueDate) && !closed;
   const tags = visibleTags(task.tags);
   const hasMeta =
     snoozed ||
@@ -130,7 +106,17 @@ function CardMetaRow({ task, snoozed }: { task: StoreTask; snoozed: boolean }) {
       <CardTags tags={tags} />
 
       {/* Whose turn sits with the owner's avatar, always in the same place. */}
-      <CardTurnAndAssignee ballHolder={ballHolder} myTurn={myTurn} assignee={assignee} />
+      <span class="ml-auto flex shrink-0 items-center gap-1.5">
+        {ballHolder ? (
+          <span
+            class={cn(PILL_SM, myTurn ? PILL_TONE.accent : PILL_TONE.outline)}
+            title={`${ballHolder.name}'s turn`}
+          >
+            {myTurn ? "Your turn" : `${firstName(ballHolder)}'s turn`}
+          </span>
+        ) : null}
+        {assignee ? <Avatar user={assignee} size="card" /> : null}
+      </span>
     </div>
   );
 }
@@ -158,11 +144,8 @@ export function Card({ task }: { task: StoreTask }) {
   // detail fetch is the only thing standing between the click and a full panel.
   // The dwell keeps a pointer sweeping across a column from firing a request
   // per card; prefetchTaskDetail dedupes and remembers the rest.
-  const hover = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const cancelHover = () => {
-    if (hover.current !== null) clearTimeout(hover.current);
-    hover.current = null;
-  };
+  const hover = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const cancelHover = () => clearTimeout(hover.current);
   useEffect(() => cancelHover, []);
 
   return (

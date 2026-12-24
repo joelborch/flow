@@ -8,22 +8,18 @@
 // The plaintext token exists for the duration of one create response and is
 // never recoverable, which is why the reveal block is loud about it.
 import { useState } from "preact/hooks";
-import { APP_ORIGIN, settingsApi, type ApiKeySummary, type CreatedApiKey } from "../lib/api.js";
+import { settingsApi, type ApiKeySummary, type CreatedApiKey } from "../lib/api.js";
 import { toast } from "../lib/toast.js";
 import { formatDateTime, relativeTime } from "../shell/format.js";
+import { mcpCommand, SHOWN_ONCE } from "../shell/onboarding.js";
 import { me, users } from "../store/index.js";
 import {
-  Button, Confirm, CopyBlock, Empty, ErrorNote, Loading, Panel, TextInput, Tag,
-  errorMessage, useAsync,
+  AsyncBody, Button, Confirm, CopyBlock, Empty, Panel, TextInput, Tag, useAsync, useSubmit,
 } from "./ui.js";
 
 export function isWorkspaceAdmin(): boolean {
   const role = me.value?.role;
   return role === "owner" || role === "admin";
-}
-
-function mcpSnippet(token: string): string {
-  return `claude mcp add --transport http flow ${APP_ORIGIN}/mcp \\\n  --header "Authorization: Bearer ${token}"`;
 }
 
 /** Shown once, immediately after a create. */
@@ -34,12 +30,8 @@ function RevealedKey({ created, onDone }: { created: CreatedApiKey; onDone: () =
         <span class="font-semibold">{created.apiKey.name}</span> created, acting as{" "}
         {created.impersonates.name} ({created.impersonates.email}).
       </p>
-      <CopyBlock
-        label="Token"
-        value={created.token}
-        warning={created.warning || "This token is shown only once and cannot be recovered."}
-      />
-      <CopyBlock label="Connect Claude to Flow over MCP" value={mcpSnippet(created.token)} />
+      <CopyBlock label="Token" value={created.token} warning={created.warning || SHOWN_ONCE} />
+      <CopyBlock label="Connect Claude to Flow over MCP" value={mcpCommand(created.token)} />
       <Button onClick={onDone}>I've stored it</Button>
     </div>
   );
@@ -57,22 +49,19 @@ function KeyRow({
   onRevoked: () => void;
 }) {
   const [confirming, setConfirming] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busy, submit] = useSubmit();
   const impersonates = users.value.find((u) => u.id === apiKey.userId);
   const revoked = apiKey.revokedAt !== null;
 
-  async function revoke(): Promise<void> {
-    setConfirming(false);
-    setBusy(true);
-    try {
-      await settingsApi.revokeApiKey(apiKey.id);
-      toast(`Revoked "${apiKey.name}".`);
-      onRevoked();
-    } catch (err) {
-      toast(`Could not revoke "${apiKey.name}": ${errorMessage(err)}`, "error");
-    } finally {
-      setBusy(false);
-    }
+  function revoke(): void {
+    void submit(
+      async () => {
+        await settingsApi.revokeApiKey(apiKey.id);
+        toast(`Revoked "${apiKey.name}".`);
+        onRevoked();
+      },
+      (why) => toast(`Could not revoke "${apiKey.name}": ${why}`, "error")
+    );
   }
 
   return (
@@ -112,8 +101,8 @@ function KeyRow({
           message={`Revoke "${apiKey.name}"? Anything using it — MCP clients, scripts — stops working immediately.`}
           confirmLabel="Revoke"
           tone="danger"
-          onConfirm={() => void revoke()}
-          onCancel={() => setConfirming(false)}
+          onConfirm={revoke}
+          onClose={() => setConfirming(false)}
         />
       )}
     </div>
@@ -132,21 +121,19 @@ function CreateKey({
 }) {
   const [name, setName] = useState("");
   const [userId, setUserId] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [busy, submit] = useSubmit();
+  const trimmed = name.trim();
 
-  async function create(): Promise<void> {
-    const trimmed = name.trim();
-    if (trimmed === "" || busy) return;
-    setBusy(true);
-    try {
-      const created = await settingsApi.createApiKey(trimmed, userId || undefined);
-      setName("");
-      onCreated(created);
-    } catch (err) {
-      toast(`Could not create the key: ${errorMessage(err)}`, "error");
-    } finally {
-      setBusy(false);
-    }
+  function create(): void {
+    if (trimmed === "") return;
+    void submit(
+      async () => {
+        const created = await settingsApi.createApiKey(trimmed, userId || undefined);
+        setName("");
+        onCreated(created);
+      },
+      (why) => toast(`Could not create the key: ${why}`, "error")
+    );
   }
 
   return (
@@ -156,7 +143,7 @@ function CreateKey({
         placeholder="Key name, e.g. claude-mcp"
         value={name}
         onInput={setName}
-        onEnter={() => void create()}
+        onEnter={create}
       />
       {admin && (
         <select
@@ -175,7 +162,7 @@ function CreateKey({
             ))}
         </select>
       )}
-      <Button tone="primary" disabled={busy || name.trim() === ""} onClick={() => void create()}>
+      <Button tone="primary" disabled={busy || trimmed === ""} onClick={create}>
         Create key
       </Button>
     </div>
@@ -183,14 +170,13 @@ function CreateKey({
 }
 
 export function ApiKeysTab() {
-  const { status, data, error, reload } = useAsync(() => settingsApi.apiKeys(), []);
+  const result = useAsync(settingsApi.apiKeys, []);
+  const { data, reload } = result;
   const [created, setCreated] = useState<CreatedApiKey | null>(null);
   const [showRevoked, setShowRevoked] = useState(false);
   const admin = isWorkspaceAdmin();
 
-  const activeKeys = data?.filter((k) => k.revokedAt === null) ?? [];
-  const revokedKeys = data?.filter((k) => k.revokedAt !== null) ?? [];
-  const visibleKeys = showRevoked ? (data ?? []) : activeKeys;
+  const revokedCount = data?.filter((k) => k.revokedAt !== null).length ?? 0;
 
   return (
     <div class="space-y-4">
@@ -203,13 +189,13 @@ export function ApiKeysTab() {
         }
         right={
           <div class="flex items-center gap-2">
-            {revokedKeys.length > 0 && (
+            {revokedCount > 0 && (
               <Button
                 size="xs"
                 tone="ghost"
                 onClick={() => setShowRevoked((prev) => !prev)}
               >
-                {showRevoked ? "Hide revoked" : `Show revoked (${revokedKeys.length})`}
+                {showRevoked ? "Hide revoked" : `Show revoked (${revokedCount})`}
               </Button>
             )}
             <Button size="xs" onClick={reload}>
@@ -227,21 +213,25 @@ export function ApiKeysTab() {
         />
         {created && <RevealedKey created={created} onDone={() => setCreated(null)} />}
 
-        {status === "loading" && <Loading />}
-        {status === "error" && error && <ErrorNote message={error} onRetry={reload} />}
-        {status === "ok" && visibleKeys.length === 0 && (
-          <Empty>
-            {activeKeys.length === 0 && revokedKeys.length > 0
-              ? `All ${revokedKeys.length} API keys are revoked.`
-              : admin
-                ? "No API keys yet."
-                : "You have no API keys yet."}
-          </Empty>
-        )}
-        {status === "ok" &&
-          visibleKeys.map((k) => (
-            <KeyRow key={k.id} apiKey={k} showImpersonates={admin} onRevoked={reload} />
-          ))}
+        <AsyncBody result={result}>
+          {(keys) => {
+            const visible = showRevoked ? keys : keys.filter((k) => k.revokedAt === null);
+            if (visible.length > 0) {
+              return visible.map((k) => (
+                <KeyRow key={k.id} apiKey={k} showImpersonates={admin} onRevoked={reload} />
+              ));
+            }
+            return (
+              <Empty>
+                {revokedCount > 0
+                  ? `All ${revokedCount} API keys are revoked.`
+                  : admin
+                    ? "No API keys yet."
+                    : "You have no API keys yet."}
+              </Empty>
+            );
+          }}
+        </AsyncBody>
       </Panel>
 
       <Panel
@@ -249,7 +239,7 @@ export function ApiKeysTab() {
         description="Mint a key above, then point Claude at Flow's MCP endpoint. The key is the whole credential — there is no separate MCP auth."
       >
         <div class="p-3">
-          <CopyBlock label="Terminal" value={mcpSnippet("<token>")} />
+          <CopyBlock label="Terminal" value={mcpCommand("<token>")} />
         </div>
       </Panel>
     </div>

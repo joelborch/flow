@@ -3,6 +3,7 @@ import { SANDBOX_MEMBER_ID } from "@flow/core";
 import sandbox from "./sandbox.js";
 import { SANDBOX_MAX_BODY_BYTES, SANDBOX_MAX_ITEMS, ensureSeeded, oversizedWrite, wipeOldWorkspaces } from "./sandbox-core.js";
 import { SANDBOX_PERIOD_MS, workspaceName, type Env } from "./env.js";
+import { errorOf, executionContext } from "./routes/testkit.js";
 
 // The public sandbox wrapper (src/sandbox.ts and src/sandbox-core.ts). The DO is a stub keyed by
 // workspace name, so these check which workspace each call reaches as well as
@@ -41,8 +42,8 @@ function setup(overrides: Partial<Env> = {}) {
     if (!stubs.has(name)) stubs.set(name, stubWorkspace());
     return stubs.get(name)!;
   };
-  const limit = vi.fn(async () => ({ success: true }));
-  const total = vi.fn(async () => ({ success: true }));
+  const limit = vi.fn().mockResolvedValue({ success: true });
+  const total = vi.fn().mockResolvedValue({ success: true });
   const env = {
     SANDBOX: "true",
     SANDBOX_TOKEN: TOKEN,
@@ -57,9 +58,12 @@ function setup(overrides: Partial<Env> = {}) {
   return { env, stubFor, limit, total };
 }
 
-const ctx = { waitUntil: () => undefined, passThroughOnException: () => undefined } as unknown as ExecutionContext;
+const request = (path: string, init?: RequestInit) => new Request(`https://sandbox.example.com${path}`, init);
 const call = (env: Env, path: string, init?: RequestInit) =>
-  sandbox.fetch(new Request(`https://sandbox.example.com${path}`, init), env, ctx);
+  sandbox.fetch(request(path, init), env, executionContext);
+/** A task-write request with a JSON body, for calling oversizedWrite directly. */
+const write = (path: string, body: unknown) => request(path, { method: "POST", body: JSON.stringify(body) });
+const titles = (length: number) => Array.from({ length }, (_, i) => ({ title: `t${i}` }));
 
 describe("workspaceName", () => {
   it("is always main outside the sandbox and a new name every hour inside it", () => {
@@ -87,63 +91,56 @@ describe("sandbox fetch", () => {
     expect(html).toContain("claude mcp add --transport http flow-sandbox https://sandbox.example.com/mcp");
   });
 
-  it("rate-limits /api and /mcp per IP", async () => {
-    const { env, limit } = setup();
-    limit.mockResolvedValueOnce({ success: false });
-    const res = await call(env, "/mcp", { method: "POST", headers: { "cf-connecting-ip": "203.0.113.9" } });
+  it.each([
+    ["/mcp per IP", "limit" as const, "203.0.113.9", "/mcp"],
+    ["/api in total on top of that", "total" as const, "all", "/api/me"],
+  ])("rate-limits %s", async (_what, limiter, key, path) => {
+    const { env, ...limits } = setup();
+    limits[limiter].mockResolvedValueOnce({ success: false });
+    const res = await call(env, path, { headers: { "cf-connecting-ip": "203.0.113.9" } });
     expect(res.status).toBe(429);
-    expect(limit).toHaveBeenCalledWith({ key: "203.0.113.9" });
+    expect(limits[limiter]).toHaveBeenCalledWith({ key });
   });
 
-  it("has a total limit on top of the per-IP one", async () => {
-    const { env, total } = setup();
-    total.mockResolvedValueOnce({ success: false });
-    const res = await call(env, "/api/me");
-    expect(res.status).toBe(429);
-    expect(total).toHaveBeenCalledWith({ key: "all" });
+  it.each<[string, string, (tasks: unknown[]) => unknown]>([
+    ["REST", "/api/tasks/bulk", (tasks) => ({ tasks })],
+    [
+      "MCP",
+      "/mcp",
+      (tasks) => ({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "flow_bulk_create_tasks", arguments: { tasks } },
+      }),
+    ],
+  ])("refuses a bulk write with more than the item cap, over %s", async (_via, path, bodyOf) => {
+    const tasks = titles(SANDBOX_MAX_ITEMS + 1).map((task) => ({ listId: "ls_sb_content", ...task }));
+    const body = JSON.stringify(bodyOf(tasks));
+    const res = await call(setup().env, path, { method: "POST", body });
+    expect(res.status).toBe(413);
+    expect(await res.text()).toContain("at most 10 items");
   });
 
-  it("refuses a bulk write with more than the item cap, over REST and MCP", async () => {
-    const { env } = setup();
-    const tasks = Array.from({ length: SANDBOX_MAX_ITEMS + 1 }, (_, i) => ({ listId: "ls_sb_content", title: `t${i}` }));
-    const rest = await call(env, "/api/tasks/bulk", { method: "POST", body: JSON.stringify({ tasks }) });
-    expect(rest.status).toBe(413);
-    expect(((await rest.json()) as { error: string }).error).toContain("at most 10 items");
-    const mcp = await call(env, "/mcp", {
-      method: "POST",
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "flow_bulk_create_tasks", arguments: { tasks } } }),
-    });
-    expect(mcp.status).toBe(413);
-  });
-
-  it("refuses arrays nested anywhere, like inline subtasks, and oversized bodies", async () => {
-    const subtasks = Array.from({ length: SANDBOX_MAX_ITEMS + 1 }, (_, i) => ({ title: `s${i}` }));
-    const nested = new Request("https://sandbox.example.com/api/tasks", {
-      method: "POST",
-      body: JSON.stringify({ listId: "ls_sb_content", title: "x", subtasks }),
-    });
-    expect(await oversizedWrite(nested)).toContain("at most 10 items");
-    const big = new Request("https://sandbox.example.com/api/tasks", {
-      method: "POST",
-      body: JSON.stringify({ listId: "ls_sb_content", title: "x", description: "a".repeat(SANDBOX_MAX_BODY_BYTES) }),
-    });
-    expect(await oversizedWrite(big)).toContain("bytes");
+  it.each([
+    ["arrays nested anywhere, like inline subtasks", { subtasks: titles(SANDBOX_MAX_ITEMS + 1) }, "at most 10 items"],
+    ["oversized bodies", { description: "a".repeat(SANDBOX_MAX_BODY_BYTES) }, "bytes"],
+  ])("refuses %s", async (_what, extra, reason) => {
+    const task = { listId: "ls_sb_content", title: "x", ...extra };
+    expect(await oversizedWrite(write("/api/tasks", task))).toContain(reason);
   });
 
   it("lets ordinary writes and reads through", async () => {
-    const ok = new Request("https://sandbox.example.com/api/tasks/bulk", {
-      method: "POST",
-      body: JSON.stringify({ tasks: Array.from({ length: SANDBOX_MAX_ITEMS }, (_, i) => ({ title: `t${i}`, tags: ["a", "b"] })) }),
-    });
-    expect(await oversizedWrite(ok)).toBeNull();
-    expect(await oversizedWrite(new Request("https://sandbox.example.com/api/tasks/search?q=x"))).toBeNull();
+    const tasks = titles(SANDBOX_MAX_ITEMS).map((task) => ({ ...task, tags: ["a", "b"] }));
+    expect(await oversizedWrite(write("/api/tasks/bulk", { tasks }))).toBeNull();
+    expect(await oversizedWrite(request("/api/tasks/search?q=x"))).toBeNull();
   });
 
   it("refuses attachment uploads before they reach the app", async () => {
     const { env, stubFor } = setup();
     const res = await call(env, "/api/tasks/tk_sb_cls/attachments", { method: "POST", body: "x" });
     expect(res.status).toBe(403);
-    expect(((await res.json()) as { error: string }).error).toContain("uploads are off");
+    expect(await errorOf(res)).toContain("uploads are off");
     expect(stubFor(`sandbox-${Math.floor(Date.now() / SANDBOX_PERIOD_MS)}`).seedSandbox).not.toHaveBeenCalled();
   });
 });

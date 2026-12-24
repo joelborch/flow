@@ -1,5 +1,6 @@
 import type { SearchTasksInput, SearchTasksResult } from "@flow/shared";
 import { type TaskRowSql, toTaskRow } from "./rows.js";
+import { Where, findAll, placeholders, scalar } from "./sql.js";
 import { resolveStatusNamesAcrossLists } from "./statuses.js";
 
 // ---------------------------------------------------------------------------
@@ -11,16 +12,16 @@ import { resolveStatusNamesAcrossLists } from "./statuses.js";
 // cursor safe. Relevance ranking would let a row move between pages.
 // ---------------------------------------------------------------------------
 
-const SELECT_COLUMNS = `t.id, t.list_id, t.title, t.description, t.status_id,
-  t.assignee_id, t.waiting_on, t.priority, t.due_date, t.start_date, t.tags, t.position,
-  t.created_by, t.created_at, t.updated_at, t.closed_at, t.clickup_id`;
+/** What `toTaskRow` reads; a result row is a summary, so no description. */
+const SELECT_COLUMNS = `t.id, t.list_id, t.title, t.status_id, t.assignee_id, t.waiting_on, t.priority,
+  t.due_date, t.tags, t.position, t.updated_at`;
 
 /**
  * Turn free text into a safe FTS5 MATCH expression: word tokens only, each
  * quoted (so operators in user input are inert) and prefix-matched, ANDed.
  * Returns null when the text has no usable tokens.
  */
-export function ftsExpression(text: string): string | null {
+function ftsExpression(text: string): string | null {
   const tokens = text.toLowerCase().match(/[\p{L}\p{N}_]+/gu);
   if (!tokens || tokens.length === 0) return null;
   return tokens
@@ -39,82 +40,67 @@ function encodeCursor(c: Cursor): string {
 }
 
 function decodeCursor(raw: string): Cursor {
+  const invalid = `Invalid cursor "${raw}" — pass back the cursor from the previous page verbatim.`;
   let decoded: string;
   try {
     decoded = atob(raw);
   } catch {
-    throw new Error(`Invalid cursor "${raw}" — pass back the cursor from the previous page verbatim.`);
+    throw new Error(invalid);
   }
   const at = decoded.indexOf(":");
   const updatedAt = Number(decoded.slice(0, at));
   const id = decoded.slice(at + 1);
-  if (at < 0 || !Number.isFinite(updatedAt) || id === "") {
-    throw new Error(`Invalid cursor "${raw}" — pass back the cursor from the previous page verbatim.`);
-  }
+  if (at < 0 || !Number.isFinite(updatedAt) || id === "") throw new Error(invalid);
   return { updatedAt, id };
 }
 
 /**
+ * The structured filters, or null when nothing can match and the scan should
+ * be skipped entirely.
+ *
  * `visibleSpaceIds` is the caller's per-space permission filter: null means "no
  * filtering" (an owner/admin, or an internal call), a set means results are
  * restricted to lists in those spaces. It is applied before COUNT, so `total`
  * reflects what the caller may actually see rather than teasing them with rows
  * they cannot open.
  */
-function pushEq(
-  where: string[],
-  params: SqlStorageValue[],
-  clause: string,
-  value: SqlStorageValue | undefined
-): void {
-  if (value === undefined) return;
-  where.push(clause);
-  params.push(value);
-}
-
-function buildSearchFilters(
+function searchFilters(
   sql: SqlStorage,
   input: SearchTasksInput,
   visibleSpaceIds: ReadonlySet<string> | null
-): { empty: true } | { empty: false; where: string[]; params: SqlStorageValue[] } {
-  const where: string[] = [];
-  const params: SqlStorageValue[] = [];
+): Where | null {
+  const where = new Where();
 
   if (visibleSpaceIds !== null) {
     const ids = [...visibleSpaceIds];
-    // A member with access to nothing matches nothing; skip the scan entirely.
-    if (ids.length === 0) return { empty: true };
-    where.push(`t.list_id IN (SELECT id FROM lists WHERE space_id IN (${ids.map(() => "?").join(", ")}))`);
-    params.push(...ids);
+    // A member with access to nothing matches nothing.
+    if (ids.length === 0) return null;
+    where.add(`t.list_id IN (SELECT id FROM lists WHERE space_id IN (${placeholders(ids)}))`, ...ids);
   }
 
   if (input.query !== undefined && input.query.trim() !== "") {
     const expr = ftsExpression(input.query);
-    // Query was punctuation only: nothing can match, so don't run the scan.
-    if (expr === null) return { empty: true };
-    where.push("t.id IN (SELECT task_id FROM tasks_fts WHERE tasks_fts MATCH ?)");
-    params.push(expr);
+    // Query was punctuation only.
+    if (expr === null) return null;
+    where.add("t.id IN (SELECT task_id FROM tasks_fts WHERE tasks_fts MATCH ?)", expr);
   }
 
-  pushEq(where, params, "t.list_id = ?", input.listId);
-  pushEq(where, params, "t.list_id IN (SELECT id FROM lists WHERE space_id = ?)", input.spaceId);
+  where.addIf("t.list_id = ?", input.listId);
+  where.addIf("t.list_id IN (SELECT id FROM lists WHERE space_id = ?)", input.spaceId);
   if (input.status && input.status.length > 0) {
     const statusIds = resolveStatusNamesAcrossLists(sql, input.status);
-    where.push(`t.status_id IN (${statusIds.map(() => "?").join(", ")})`);
-    params.push(...statusIds);
+    where.add(`t.status_id IN (${placeholders(statusIds)})`, ...statusIds);
   }
-  pushEq(where, params, "t.assignee_id = ?", input.assigneeId);
-  pushEq(where, params, "COALESCE(t.waiting_on, t.assignee_id) = ?", input.turnOf);
+  where.addIf("t.assignee_id = ?", input.assigneeId);
+  where.addIf("COALESCE(t.waiting_on, t.assignee_id) = ?", input.turnOf);
   for (const tag of input.tags ?? []) {
-    where.push("t.tags_text LIKE ?");
-    params.push(`%|${tag.trim().toLowerCase()}|%`);
+    where.add("t.tags_text LIKE ?", `%|${tag.trim().toLowerCase()}|%`);
   }
-  if (!input.includeClosed) where.push("t.closed_at IS NULL");
-  pushEq(where, params, "t.due_date IS NOT NULL AND t.due_date <= ?", input.dueBefore);
-  pushEq(where, params, "t.due_date IS NOT NULL AND t.due_date >= ?", input.dueAfter);
-  pushEq(where, params, "t.updated_at >= ?", input.updatedAfter);
-
-  return { empty: false, where, params };
+  if (!input.includeClosed) where.add("t.closed_at IS NULL");
+  where.addIf("t.due_date IS NOT NULL AND t.due_date <= ?", input.dueBefore);
+  where.addIf("t.due_date IS NOT NULL AND t.due_date >= ?", input.dueAfter);
+  where.addIf("t.updated_at >= ?", input.updatedAfter);
+  return where;
 }
 
 export function searchTasks(
@@ -122,41 +108,28 @@ export function searchTasks(
   input: SearchTasksInput,
   visibleSpaceIds: ReadonlySet<string> | null = null
 ): SearchTasksResult {
-  const filters = buildSearchFilters(sql, input, visibleSpaceIds);
-  if (filters.empty) return { tasks: [], cursor: null, total: 0 };
+  const where = searchFilters(sql, input, visibleSpaceIds);
+  if (where === null) return { tasks: [], cursor: null, total: 0 };
 
-  const { where, params } = filters;
-  const filterSql = where.length === 0 ? "" : `WHERE ${where.join(" AND ")}`;
-
-  const { total } = sql
-    .exec<{ total: number }>(
-      `SELECT COUNT(*) AS total FROM tasks t ${filterSql}`,
-      ...params
-    )
-    .one();
-
-  // Keyset predicate is appended after COUNT so `total` is the full result size.
-  const pageWhere = [...where];
-  const pageParams = [...params];
+  // Keyset predicate is added after COUNT so `total` is the full result size.
+  const total = scalar(sql, `SELECT COUNT(*) FROM tasks t ${where}`, ...where.params);
   if (input.cursor !== undefined) {
     const c = decodeCursor(input.cursor);
-    pageWhere.push("(t.updated_at < ? OR (t.updated_at = ? AND t.id < ?))");
-    pageParams.push(c.updatedAt, c.updatedAt, c.id);
+    where.add("(t.updated_at < ? OR (t.updated_at = ? AND t.id < ?))", c.updatedAt, c.updatedAt, c.id);
   }
-  const pageSql = pageWhere.length === 0 ? "" : `WHERE ${pageWhere.join(" AND ")}`;
 
-  const rows = sql
-    .exec<TaskRowSql>(
-      `SELECT ${SELECT_COLUMNS} FROM tasks t ${pageSql}
-       ORDER BY t.updated_at DESC, t.id DESC LIMIT ?`,
-      ...pageParams,
-      input.limit + 1
-    )
-    .toArray();
+  const rows = findAll(
+    sql,
+    (r: TaskRowSql) => r,
+    `SELECT ${SELECT_COLUMNS} FROM tasks t ${where}
+     ORDER BY t.updated_at DESC, t.id DESC LIMIT ?`,
+    ...where.params,
+    input.limit + 1
+  );
 
   const hasMore = rows.length > input.limit;
-  const page = hasMore ? rows.slice(0, input.limit) : rows;
-  const last = page[page.length - 1];
+  const page = rows.slice(0, input.limit);
+  const last = page.at(-1);
 
   return {
     tasks: page.map(toTaskRow),

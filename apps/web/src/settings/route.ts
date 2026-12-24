@@ -7,7 +7,7 @@
 import { signal, type ReadonlySignal, type Signal } from "@preact/signals";
 import { navigate, route } from "../lib/router.js";
 
-export const SETTINGS_PATH = "/settings";
+const SETTINGS_PATH = "/settings";
 
 function isSettingsPath(path: string): boolean {
   return path === SETTINGS_PATH || path.startsWith(`${SETTINGS_PATH}/`);
@@ -65,8 +65,9 @@ export const TAB_LABEL: Record<SettingsTab, string> = {
 
 /** The tab named by /settings/<tab>, or null for a bare /settings. */
 function tabFromPath(path: string): SettingsTab | null {
-  const name = path.startsWith(`${SETTINGS_PATH}/`) ? path.slice(SETTINGS_PATH.length + 1).split("/")[0] : "";
-  return (SETTINGS_TABS as readonly string[]).includes(name ?? "") ? (name as SettingsTab) : null;
+  if (!path.startsWith(`${SETTINGS_PATH}/`)) return null;
+  const name = path.split("/")[2];
+  return SETTINGS_TABS.find((tab) => tab === name) ?? null;
 }
 
 /**

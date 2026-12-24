@@ -12,7 +12,7 @@ import { badRequest, forbidden } from "../errors.js";
  * use WebSocket hibernation and broadcast deltas without a hop. All the Worker
  * contributes is identity, passed as the `X-Flow-User-Id` header, which the DO
  * reads in its fetch handler. The header is safe to trust because the Worker is
- * the only path to the DO and it strips any client-supplied copy first.
+ * the only path to the DO and it overwrites any client-supplied copy.
  */
 export async function handleWebSocketUpgrade(c: Context<AppEnv>): Promise<Response> {
   if (c.req.header("Upgrade")?.toLowerCase() !== "websocket") {
@@ -45,11 +45,8 @@ export async function handleWebSocketUpgrade(c: Context<AppEnv>): Promise<Respon
   }
 
   const headers = new Headers(c.req.raw.headers);
-  // Never let a client inject its own identity.
-  headers.delete(WS_USER_HEADER);
+  // Replaces any copy the client sent, so it can never inject its own identity.
   headers.set(WS_USER_HEADER, auth.user.id);
-  headers.set("X-Flow-Actor-Via", auth.actor.via);
-  if (auth.apiKey) headers.set("X-Flow-Api-Key-Id", auth.apiKey.id);
 
   // `new Request(original, { headers })` keeps the method, the upgrade intent and
   // the webSocket handshake bits intact.

@@ -6,7 +6,7 @@ import { decodeEntities } from "./email-intake/content.js";
  * webhook shape Flow accepts natively. Keep the source metadata beside the
  * mapped task so the inbound route can reconcile the rendered screenshot.
  */
-export type GleapSource = {
+type GleapSource = {
   ticketId: string;
   projectId: string | null;
   legacyExternalIds: string[];
@@ -15,7 +15,7 @@ export type GleapSource = {
   screenshotFailed: boolean;
 };
 
-export type GleapTaskInput = InboundTaskInput & {
+type GleapTaskInput = InboundTaskInput & {
   gleap: GleapSource | null;
 };
 
@@ -24,8 +24,8 @@ export type GleapMapping = GleapTaskInput & {
   native: boolean;
 };
 
-const TITLE_KEYS = ["title", "subject", "name", "summary", "headline"] as const;
-const DESCRIPTION_KEYS = [
+const TITLE_KEYS: readonly string[] = ["title", "subject", "name", "summary", "headline"];
+const DESCRIPTION_KEYS: readonly string[] = [
   "description",
   "message",
   "text",
@@ -33,8 +33,8 @@ const DESCRIPTION_KEYS = [
   "content",
   "comment",
   "details",
-] as const;
-const EXTERNAL_ID_KEYS = [
+];
+const EXTERNAL_ID_KEYS: readonly string[] = [
   "externalId",
   "external_id",
   "ticketId",
@@ -43,21 +43,39 @@ const EXTERNAL_ID_KEYS = [
   "_id",
   "bugId",
   "shareToken",
-] as const;
-const NESTED_KEYS = ["data", "payload", "feedback", "bug", "ticket", "formData"] as const;
-const GLEAP_CONTAINER_KEYS = ["data", "payload", "feedback", "bug", "ticket"] as const;
-const GLEAP_URL_KEYS = [
+];
+const GLEAP_CONTAINER_KEYS: readonly string[] = ["data", "payload", "feedback", "bug", "ticket"];
+const NESTED_KEYS: readonly string[] = [...GLEAP_CONTAINER_KEYS, "formData"];
+const DASHBOARD_URL_KEYS: readonly string[] = [
   "dashboardURL",
   "dashboardUrl",
   "ticketURL",
   "ticketUrl",
   "reportURL",
   "reportUrl",
-  "shareURL",
-  "shareUrl",
-] as const;
+];
+const SHARE_URL_KEYS: readonly string[] = ["shareURL", "shareUrl"];
+const METADATA_KEYS: readonly string[] = [
+  "browserName",
+  "userAgent",
+  "browser",
+  "systemName",
+  "sessionDuration",
+  "devicePixelRatio",
+  "screenWidth",
+  "screenHeight",
+  "innerWidth",
+  "innerHeight",
+  "currentUrl",
+  "language",
+  "mobile",
+  "sdkVersion",
+  "sdkType",
+  "environment",
+];
 const MAX_DESCRIPTION_CHARS = 60_000;
 const MAX_GLEAP_TITLE_CHARS = 120;
+const MAX_GENERIC_TITLE_CHARS = 200;
 
 type Rec = Record<string, unknown>;
 
@@ -65,6 +83,14 @@ function asString(value: unknown): string {
   if (typeof value === "string") return value.trim();
   if (typeof value === "number" && Number.isFinite(value)) return String(value);
   return "";
+}
+
+function asRecord(value: unknown): Rec {
+  return isRecord(value) ? value : {};
+}
+
+function isBlank(value: unknown): boolean {
+  return value === null || value === undefined || (typeof value === "string" && value.trim() === "");
 }
 
 function firstNonEmptyString(
@@ -78,22 +104,12 @@ function firstNonEmptyString(
   return null;
 }
 
-function nestedString(source: Rec, path: readonly string[]): string {
-  let current: unknown = source;
-  for (const key of path) {
-    if (!isRecord(current)) return "";
-    current = current[key];
-  }
-  return asString(current);
-}
-
 function decodeHtmlEntities(value: string): string {
   return decodeEntities(value).replace(/\r\n/g, "\n").trim();
 }
 
-function truncateTitle(value: string): string {
-  if (value.length <= MAX_GLEAP_TITLE_CHARS) return value;
-  return `${value.slice(0, MAX_GLEAP_TITLE_CHARS - 3)}...`;
+function truncateTitle(value: string, max: number): string {
+  return value.length <= max ? value : `${value.slice(0, max - 3)}...`;
 }
 
 function validHttpUrl(value: unknown): string | null {
@@ -152,8 +168,7 @@ function collectTags(source: Rec, consumed?: Set<string>): string[] {
   return [...tags];
 }
 
-function reporterLabel(ticket: Rec): string {
-  const session = isRecord(ticket["session"]) ? ticket["session"] : {};
+function reporterLabel(session: Rec): string {
   const name = asString(session["name"]);
   const email = asString(session["email"]);
   if (name !== "" && email !== "") return `${name} (${email})`;
@@ -171,66 +186,40 @@ function priorityLabel(value: string): string {
 }
 
 function renderGleapDescription(ticket: Rec, reportText: string): string {
-  const info: string[] = [`**Reported by:** ${reporterLabel(ticket)}`];
-  const session = isRecord(ticket["session"]) ? ticket["session"] : {};
-  const location = isRecord(session["location"]) ? session["location"] : {};
-  const country = asString(location["country"]);
+  const session = asRecord(ticket["session"]);
+  const country = asString(asRecord(session["location"])["country"]);
   const priority = asString(ticket["priority"]);
   const internalId = asString(ticket["id"]) || asString(ticket["_id"]);
   const type = asString(ticket["type"]);
-  if (country !== "") info.push(`**Location:** ${country}`);
-  if (priority !== "") info.push(`**Priority:** ${priorityLabel(priority)}`);
-  if (internalId !== "") info.push(`**Internal ID:** ${internalId}`);
-  if (type !== "") info.push(`**Type:** 🚨 ${type.toUpperCase()}`);
+  const shareUrl = firstNamedUrl(ticket, SHARE_URL_KEYS);
+  const dashboardUrl = firstNamedUrl(ticket, DASHBOARD_URL_KEYS);
+  const info = [
+    `**Reported by:** ${reporterLabel(session)}`,
+    country && `**Location:** ${country}`,
+    priority && `**Priority:** ${priorityLabel(priority)}`,
+    internalId && `**Internal ID:** ${internalId}`,
+    type && `**Type:** 🚨 ${type.toUpperCase()}`,
+    shareUrl && `[Open share link](${shareUrl})`,
+    dashboardUrl && `[Open ticket in Gleap](${dashboardUrl})`,
+  ].filter(Boolean);
 
-  const shareUrl = firstNamedUrl(ticket, ["shareURL", "shareUrl"]);
-  const dashboardUrl = firstNamedUrl(ticket, [
-    "dashboardURL",
-    "dashboardUrl",
-    "ticketURL",
-    "ticketUrl",
-    "reportURL",
-    "reportUrl",
-  ]);
-  if (shareUrl !== null) info.push(`[Open share link](${shareUrl})`);
-  if (dashboardUrl !== null) info.push(`[Open ticket in Gleap](${dashboardUrl})`);
-
-  const metadata = isRecord(ticket["metaData"])
-    ? ticket["metaData"]
-    : isRecord(ticket["metadata"])
-      ? ticket["metadata"]
-      : {};
-  const metadataFields: Array<[string, string]> = [
-    ["browserName", asString(metadata["browserName"])],
-    ["userAgent", asString(metadata["userAgent"])],
-    ["browser", asString(metadata["browser"])],
-    ["systemName", asString(metadata["systemName"])],
-    ["sessionDuration", asString(metadata["sessionDuration"])],
-    ["devicePixelRatio", asString(metadata["devicePixelRatio"])],
-    ["screenWidth", asString(metadata["screenWidth"])],
-    ["screenHeight", asString(metadata["screenHeight"])],
-    ["innerWidth", asString(metadata["innerWidth"])],
-    ["innerHeight", asString(metadata["innerHeight"])],
-    ["currentUrl", asString(metadata["currentUrl"])],
-    ["language", asString(metadata["language"])],
-    ["mobile", typeof metadata["mobile"] === "boolean" ? String(metadata["mobile"]) : ""],
-    ["sdkVersion", asString(metadata["sdkVersion"])],
-    ["sdkType", asString(metadata["sdkType"])],
-    ["environment", asString(metadata["environment"])],
-  ];
-  const renderedMetadata = metadataFields
-    .filter(([, value]) => value !== "")
-    .map(([key, value]) => `**${key}:** ${value}`);
+  const source = isRecord(ticket["metaData"]) ? ticket["metaData"] : asRecord(ticket["metadata"]);
+  const metadata = METADATA_KEYS.flatMap((key) => {
+    const raw = source[key];
+    // `mobile` is the one flag; everything else is text or a number.
+    const value = key !== "mobile" ? asString(raw) : typeof raw === "boolean" ? String(raw) : "";
+    return value === "" ? [] : [`**${key}:** ${value}`];
+  });
 
   const sections = ["Description:", reportText || "No description provided.", "", "Info", ...info];
-  if (renderedMetadata.length > 0) sections.push("", "Metadata", ...renderedMetadata);
+  if (metadata.length > 0) sections.push("", "Metadata", ...metadata);
   return sections.join("\n");
 }
 
 function extractTicketReportText(ticket: Rec): string {
   return decodeHtmlEntities(
-    nestedString(ticket, ["form", "description", "value"]) ||
-      nestedString(ticket, ["formData", "description"]) ||
+    asString(asRecord(asRecord(ticket["form"])["description"])["value"]) ||
+      asString(asRecord(ticket["formData"])["description"]) ||
       asString(ticket["plainContent"]) ||
       asString(ticket["description"])
   );
@@ -241,13 +230,16 @@ function mapKnownGleapTicket(ticket: Rec): GleapTaskInput {
   const explicitTitle = decodeHtmlEntities(firstNonEmptyString(ticket, TITLE_KEYS)?.value ?? "");
   const firstLine = (reportText || explicitTitle).split("\n")[0]?.trim() ?? "";
   const bugId = asString(ticket["bugId"]);
-  const title = truncateTitle(`${bugId === "" ? "" : `[${bugId}] `}${firstLine || "Untitled Gleap report"}`);
+  const title = truncateTitle(
+    `${bugId === "" ? "" : `[${bugId}] `}${firstLine || "Untitled Gleap report"}`,
+    MAX_GLEAP_TITLE_CHARS
+  );
 
   const ticketId = firstNonEmptyString(ticket, ["id", "_id", "ticketId", "bugId"])?.value ?? "";
   const shareToken = asString(ticket["shareToken"]);
   const externalId = ticketId || shareToken;
   const projectId = asString(ticket["projectId"]) || asString(ticket["project"]);
-  const externalUrl = firstNamedUrl(ticket, GLEAP_URL_KEYS);
+  const externalUrl = firstNamedUrl(ticket, [...DASHBOARD_URL_KEYS, ...SHARE_URL_KEYS]);
 
   const mapped: GleapTaskInput = {
     title,
@@ -272,16 +264,10 @@ function flatten(raw: Rec): { flat: Rec; leftovers: Rec } {
   const flat: Rec = { ...raw };
   const leftovers: Rec = {};
   for (const [key, value] of Object.entries(raw)) {
-    if (!(NESTED_KEYS as readonly string[]).includes(key) || !isRecord(value)) continue;
+    if (!NESTED_KEYS.includes(key) || !isRecord(value)) continue;
     for (const [nestedKey, nestedValue] of Object.entries(value)) {
-      const isContentKey =
-        (TITLE_KEYS as readonly string[]).includes(nestedKey) ||
-        (DESCRIPTION_KEYS as readonly string[]).includes(nestedKey);
-      const nestedIsEmpty =
-        nestedValue === null ||
-        nestedValue === undefined ||
-        (typeof nestedValue === "string" && nestedValue.trim() === "");
-      if (nestedIsEmpty) continue;
+      if (isBlank(nestedValue)) continue;
+      const isContentKey = TITLE_KEYS.includes(nestedKey) || DESCRIPTION_KEYS.includes(nestedKey);
       if (isContentKey || !(nestedKey in flat)) flat[nestedKey] = nestedValue;
       else leftovers[`${key}.${nestedKey}`] = nestedValue;
     }
@@ -301,8 +287,7 @@ function findExternalUrl(source: Rec): { key: string; value: string } | null {
 function renderLeftovers(leftovers: Rec): string {
   const keys = Object.keys(leftovers).sort();
   if (keys.length === 0) return "";
-  const ordered: Rec = {};
-  for (const key of keys) ordered[key] = leftovers[key];
+  const ordered = Object.fromEntries(keys.map((key) => [key, leftovers[key]]));
   try {
     return `\n\n---\n\n**Reported payload**\n\n\`\`\`json\n${JSON.stringify(ordered, null, 2)}\n\`\`\`\n`;
   } catch {
@@ -313,25 +298,15 @@ function renderLeftovers(leftovers: Rec): string {
 function collectLeftovers(flat: Rec, nestedLeftovers: Rec, consumed: Set<string>): Rec {
   const leftovers: Rec = { ...nestedLeftovers };
   for (const [key, value] of Object.entries(flat)) {
-    if (consumed.has(key) || value === null || value === undefined) continue;
-    if (typeof value === "string" && value.trim() === "") continue;
-    leftovers[key] = value;
+    if (!consumed.has(key) && !isBlank(value)) leftovers[key] = value;
   }
   return leftovers;
-}
-
-function genericTitle(titleHit: { value: string } | null, descriptionHit: { value: string } | null): string {
-  const raw =
-    titleHit?.value ||
-    descriptionHit?.value.split("\n")[0]?.trim() ||
-    "Untitled Gleap report";
-  return raw.length > 200 ? `${raw.slice(0, 197)}...` : raw;
 }
 
 /** Preserve the old best-effort behavior for non-Gleap webhook senders. */
 function mapGenericPayload(raw: Rec): GleapTaskInput {
   const { flat, leftovers: nestedLeftovers } = flatten(raw);
-  const consumed = new Set<string>([...NESTED_KEYS]);
+  const consumed = new Set(NESTED_KEYS);
   const titleHit = firstNonEmptyString(flat, TITLE_KEYS);
   const descriptionHit = firstNonEmptyString(flat, DESCRIPTION_KEYS);
   const urlHit = findExternalUrl(flat);
@@ -342,18 +317,22 @@ function mapGenericPayload(raw: Rec): GleapTaskInput {
   const tags = collectTags(flat, consumed);
   const leftovers = collectLeftovers(flat, nestedLeftovers, consumed);
 
-  const parts = [
-    descriptionHit?.value ?? "",
-    urlHit ? `[View source](${urlHit.value})` : "",
+  let description = [
+    descriptionHit?.value,
+    urlHit && `[View source](${urlHit.value})`,
     renderLeftovers(leftovers),
-  ];
-  let description = parts.filter((part) => part !== "").join("\n\n").trim();
+  ]
+    .filter(Boolean)
+    .join("\n\n")
+    .trim();
   if (description.length > MAX_DESCRIPTION_CHARS) {
     description = `${description.slice(0, MAX_DESCRIPTION_CHARS)}\n\n_(payload truncated)_`;
   }
 
+  const title =
+    titleHit?.value || descriptionHit?.value.split("\n")[0]?.trim() || "Untitled Gleap report";
   const mapped: GleapTaskInput = {
-    title: genericTitle(titleHit, descriptionHit),
+    title: truncateTitle(title, MAX_GENERIC_TITLE_CHARS),
     description,
     tags,
     gleap: null,

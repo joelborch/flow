@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { UpdateTaskInput } from "@flow/shared";
 import { offerUndo, toasts, undoLast } from "../lib/toast.js";
 import { undoInputFor } from "./mutations.js";
 import type { StoreTask } from "./state.js";
@@ -13,36 +14,24 @@ const base = {
   tags: ["ops"],
 } as unknown as StoreTask;
 
-describe("undoInputFor", () => {
-  it("returns the update that puts each changed field back", () => {
-    expect(undoInputFor(base, { taskId: "tk_1", priority: "urgent" }, "To Do")).toEqual({
-      input: { taskId: "tk_1", priority: "normal" },
-      label: "Priority changed",
-    });
-    expect(undoInputFor(base, { taskId: "tk_1", dueDate: null, tags: [] }, "To Do")).toEqual({
-      input: { taskId: "tk_1", dueDate: 100, tags: ["ops"] },
-      label: "Task updated",
-    });
-  });
-
-  it("hands the turn back when undoing a status change or a reassignment, which clear it", () => {
-    expect(undoInputFor(base, { taskId: "tk_1", status: "Done" }, "To Do")?.input).toEqual({
-      taskId: "tk_1",
-      status: "To Do",
-      waitingOn: "us_blake",
-    });
-    expect(undoInputFor(base, { taskId: "tk_1", assigneeId: "us_casey" }, "To Do")?.input).toEqual({
-      taskId: "tk_1",
-      assigneeId: "us_avery",
-      waitingOn: "us_blake",
-    });
-  });
-
-  it("offers nothing for a change that changes nothing, or for typing", () => {
-    expect(undoInputFor(base, { taskId: "tk_1", priority: "normal" }, "To Do")).toBeNull();
-    expect(undoInputFor(base, { taskId: "tk_1", status: "to do" }, "To Do")).toBeNull();
-    expect(undoInputFor(base, { taskId: "tk_1", title: "New title" }, "To Do")).toBeNull();
-  });
+// Undoing a status change or a reassignment also hands back the turn, which
+// both of those clear. A change that changes nothing, or typing, offers nothing.
+it.each<[Partial<UpdateTaskInput>, ReturnType<typeof undoInputFor>]>([
+  [{ priority: "urgent" }, { input: { taskId: "tk_1", priority: "normal" }, label: "Priority changed" }],
+  [{ dueDate: null, tags: [] }, { input: { taskId: "tk_1", dueDate: 100, tags: ["ops"] }, label: "Task updated" }],
+  [
+    { status: "Done" },
+    { input: { taskId: "tk_1", status: "To Do", waitingOn: "us_blake" }, label: "Status changed" },
+  ],
+  [
+    { assigneeId: "us_casey" },
+    { input: { taskId: "tk_1", assigneeId: "us_avery", waitingOn: "us_blake" }, label: "Assignee changed" },
+  ],
+  [{ priority: "normal" }, null],
+  [{ status: "to do" }, null],
+  [{ title: "New title" }, null],
+])("undoInputFor answers a change of %j with the update that puts it back", (change, undo) => {
+  expect(undoInputFor(base, { taskId: "tk_1", ...change }, "To Do")).toEqual(undo);
 });
 
 describe("offerUndo", () => {

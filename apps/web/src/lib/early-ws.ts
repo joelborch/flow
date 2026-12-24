@@ -8,7 +8,7 @@
 //
 // KEEP THIS SHAPE IN STEP WITH THE INLINE SCRIPT IN index.html.
 
-export type EarlyWS = {
+type EarlyWS = {
   socket: WebSocket;
   /** Frames received before a consumer was attached, oldest first. */
   frames: string[];
@@ -18,16 +18,17 @@ export type EarlyWS = {
   onframe: ((data: string) => void) | null;
 };
 
-/** The early socket, if the inline script ran and its socket is still usable. */
-export function earlySocket(): EarlyWS | null {
-  const w = (globalThis as { __flowWS?: EarlyWS }).__flowWS;
-  if (!w || !w.socket) return null;
-  const state = w.socket.readyState;
-  if (state !== WebSocket.OPEN && state !== WebSocket.CONNECTING) return null;
-  return w;
-}
-
-/** Forget the handoff, so a reconnect opens a fresh socket the normal way. */
-export function releaseEarlySocket(): void {
-  delete (globalThis as { __flowWS?: EarlyWS }).__flowWS;
+/**
+ * The early socket, if the inline script ran and its socket is still usable.
+ * One handoff only: a later call — a reconnect, or the visibility handler
+ * firing while this socket is still CONNECTING — finds nothing, so it opens a
+ * socket of its own instead of adopting this one a second time.
+ */
+export function takeEarlySocket(): EarlyWS | undefined {
+  const page = globalThis as { __flowWS?: EarlyWS };
+  const early = page.__flowWS;
+  const state = early?.socket?.readyState;
+  if (state !== WebSocket.OPEN && state !== WebSocket.CONNECTING) return undefined;
+  delete page.__flowWS;
+  return early;
 }

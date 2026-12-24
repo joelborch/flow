@@ -85,15 +85,16 @@ src/
   tokens.ts           Token minting, SHA-256 hashing, bearer parsing
   gleap.ts            Inbound Gleap & generic payload mapper
   gleap-screenshot.ts Delayed ticket lookup & safe R2 screenshot attachment
-  email-intake.ts     Inbound Cloudflare Email handler, MIME parser, threading
+  email-intake/       Inbound Cloudflare Email handler, MIME parser, threading
   email-thread.ts     SMTP threading headers and outbound email helpers
   do.ts               Derived WorkspaceApi type + RPC error-mapping stub proxy
   errors.ts           ApiError, Zod issue formatting, HTTP error mapper
   sandbox.ts          Sandbox Worker wrapper (public demo host)
   sandbox-core.ts     Sandbox seeding & rate/body guards
-  routes/             admin, api-keys, attachments, audit, automations,
-                      email-intake, handoffs, inbound, lists, me, notifications,
-                      query, spaces, tasks, ws, testkit
+  routes/             admin (incl. audit), api-keys, attachments, automations,
+                      email-intake, handoffs, inbound, lists, me (incl.
+                      notifications), query, spaces, tasks, ws, query-params,
+                      testkit
   mcp/                /mcp handler, OAuth/tool registration, schemas, views, work
   side-effects/       Queue consumer: webhook & email delivery, retries, DLQ
 ```

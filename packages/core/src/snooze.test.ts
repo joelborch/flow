@@ -1,43 +1,40 @@
 import { describe, expect, it } from "vitest";
 import { LIMITS, Task, UpdateTaskInput } from "@flow/shared";
 import { MIGRATIONS } from "./schema.js";
-import { type SnoozedRow, isSnoozed, wakeCandidates, wakesOnComment } from "./snooze.js";
+import { isSnoozed, wakeCandidates, wakesOnComment } from "./snooze.js";
 import { type TaskRowSql, toTask } from "./rows.js";
 
 const NOW = 1_700_000_000_000;
 const HOUR = 3_600_000;
 
-const row = (id: string, snoozedUntil: number | null): SnoozedRow => ({
-  id,
-  snoozed_until: snoozedUntil,
-});
+/** The ids the sweep wakes at NOW, given each task's snoozedUntil. */
+const woken = (snoozes: Record<string, number | null>) =>
+  wakeCandidates(
+    Object.entries(snoozes).map(([id, snoozed_until]) => ({ id, snoozed_until })),
+    NOW
+  );
 
 describe("wakeCandidates", () => {
   it("picks exactly the tasks whose snooze has run out", () => {
-    const rows = [
-      row("tk_past", NOW - HOUR),
-      row("tk_future", NOW + HOUR),
-      row("tk_long_past", NOW - 40 * HOUR),
-    ];
-    expect(wakeCandidates(rows, NOW)).toEqual(["tk_past", "tk_long_past"]);
+    const snoozes = { tk_past: NOW - HOUR, tk_future: NOW + HOUR, tk_long_past: NOW - 40 * HOUR };
+    expect(woken(snoozes)).toEqual(["tk_past", "tk_long_past"]);
   });
 
   it("wakes a task whose time is exactly now, so the boundary is never a no-man's-land", () => {
-    expect(wakeCandidates([row("tk_1", NOW)], NOW)).toEqual(["tk_1"]);
+    expect(woken({ tk_1: NOW })).toEqual(["tk_1"]);
     expect(isSnoozed(NOW, NOW)).toBe(false);
   });
 
   it("ignores rows that were never snoozed", () => {
-    expect(wakeCandidates([row("tk_1", null), row("tk_2", NOW - 1)], NOW)).toEqual(["tk_2"]);
+    expect(woken({ tk_1: null, tk_2: NOW - 1 })).toEqual(["tk_2"]);
   });
 
   it("wakes nothing when every snooze is still in the future", () => {
-    expect(wakeCandidates([row("tk_1", NOW + 1), row("tk_2", NOW + HOUR)], NOW)).toEqual([]);
+    expect(woken({ tk_1: NOW + 1, tk_2: NOW + HOUR })).toEqual([]);
   });
 
   it("preserves read order, so the sweep's audit and deltas are deterministic", () => {
-    const rows = [row("tk_a", NOW - 3), row("tk_b", NOW - 2), row("tk_c", NOW - 1)];
-    expect(wakeCandidates(rows, NOW)).toEqual(["tk_a", "tk_b", "tk_c"]);
+    expect(woken({ tk_a: NOW - 3, tk_b: NOW - 2, tk_c: NOW - 1 })).toEqual(["tk_a", "tk_b", "tk_c"]);
   });
 });
 
@@ -50,8 +47,7 @@ describe("isSnoozed", () => {
 
   it("never disagrees with wakeCandidates about the same task", () => {
     for (const at of [NOW - 1, NOW, NOW + 1]) {
-      const woken = wakeCandidates([row("tk_1", at)], NOW).length === 1;
-      expect(isSnoozed(at, NOW)).toBe(!woken);
+      expect(isSnoozed(at, NOW)).toBe(woken({ tk_1: at }).length === 0);
     }
   });
 });
@@ -133,14 +129,11 @@ describe("core-0004-snooze", () => {
 });
 
 describe("UpdateTaskInput", () => {
+  const accepts = (patch: object) => UpdateTaskInput.safeParse({ taskId: "tk_1", ...patch }).success;
+
   it("accepts a snooze, a note, and null for either", () => {
-    expect(
-      UpdateTaskInput.safeParse({ taskId: "tk_1", snoozedUntil: NOW, blockedNote: "the lab" })
-        .success
-    ).toBe(true);
-    expect(
-      UpdateTaskInput.safeParse({ taskId: "tk_1", snoozedUntil: null, blockedNote: null }).success
-    ).toBe(true);
+    expect(accepts({ snoozedUntil: NOW, blockedNote: "the lab" })).toBe(true);
+    expect(accepts({ snoozedUntil: null, blockedNote: null })).toBe(true);
   });
 
   it("leaves both alone when they are omitted", () => {
@@ -150,15 +143,7 @@ describe("UpdateTaskInput", () => {
   });
 
   it("caps the note at the shared limit", () => {
-    const at = UpdateTaskInput.safeParse({
-      taskId: "tk_1",
-      blockedNote: "a".repeat(LIMITS.blockedNoteMax),
-    });
-    expect(at.success).toBe(true);
-    const over = UpdateTaskInput.safeParse({
-      taskId: "tk_1",
-      blockedNote: "a".repeat(LIMITS.blockedNoteMax + 1),
-    });
-    expect(over.success).toBe(false);
+    expect(accepts({ blockedNote: "a".repeat(LIMITS.blockedNoteMax) })).toBe(true);
+    expect(accepts({ blockedNote: "a".repeat(LIMITS.blockedNoteMax + 1) })).toBe(false);
   });
 });
