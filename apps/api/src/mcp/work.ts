@@ -8,18 +8,19 @@
  * per-user local time, would need a timezone the workspace does not store.
  */
 
-/** Bucket order is the order an agent should read them in. */
-export const DUE_BUCKETS = ["overdue", "today", "thisWeek", "later", "noDate"] as const;
-export type DueBucket = (typeof DUE_BUCKETS)[number];
-
-/** Human labels, used in tool descriptions and the tool result's own legend. */
-export const DUE_BUCKET_LABELS: Record<DueBucket, string> = {
+/**
+ * The buckets, in the order an agent should read them, with the human labels
+ * the tool result carries as its legend.
+ */
+export const DUE_BUCKET_LABELS = {
   overdue: "overdue",
   today: "due today",
   thisWeek: "due in the next 7 days",
   later: "due more than 7 days out",
   noDate: "no due date",
 };
+type DueBucket = keyof typeof DUE_BUCKET_LABELS;
+export const DUE_BUCKETS = Object.keys(DUE_BUCKET_LABELS) as DueBucket[];
 
 const DAY_MS = 86_400_000;
 
@@ -37,6 +38,14 @@ export function dueBucket(dueDate: number | null | undefined, now: number): DueB
   return "later";
 }
 
+/** One value per bucket, in reading order. */
+export function eachDueBucket<V>(value: (bucket: DueBucket) => V): Record<DueBucket, V> {
+  return Object.fromEntries(DUE_BUCKETS.map((bucket) => [bucket, value(bucket)])) as Record<
+    DueBucket,
+    V
+  >;
+}
+
 /**
  * Group rows into the five buckets, preserving input order inside each and
  * always returning all five keys — an agent should be able to read
@@ -46,18 +55,7 @@ export function groupByDueBucket<T extends { dueDate?: number | null }>(
   rows: readonly T[],
   now: number
 ): Record<DueBucket, T[]> {
-  const grouped = {
-    overdue: [] as T[],
-    today: [] as T[],
-    thisWeek: [] as T[],
-    later: [] as T[],
-    noDate: [] as T[],
-  };
-  for (const row of rows) grouped[dueBucket(row.dueDate, now)].push(row);
   // Within a bucket, soonest first; undated rows keep their search order.
-  for (const bucket of DUE_BUCKETS) {
-    if (bucket === "noDate") continue;
-    grouped[bucket].sort((a, b) => (a.dueDate ?? 0) - (b.dueDate ?? 0));
-  }
-  return grouped;
+  const sorted = [...rows].sort((a, b) => (a.dueDate ?? 0) - (b.dueDate ?? 0));
+  return eachDueBucket((bucket) => sorted.filter((row) => dueBucket(row.dueDate, now) === bucket));
 }

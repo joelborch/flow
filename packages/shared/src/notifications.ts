@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { Id } from "./entities.js";
+import { isRecord } from "./primitives.js";
 
 // ---------------------------------------------------------------------------
 // User-facing email notifications (system notifications, not automation rules).
@@ -39,12 +40,7 @@ export type NotificationPref = z.infer<typeof NotificationPref>;
 
 /** The canonical default set. A fresh object each call — never share state. */
 export function defaultNotificationPrefs(): NotificationPref {
-  return {
-    assigned_to_me: true,
-    comment_on_my_task: true,
-    status_change_on_my_task: false,
-    mention: true,
-  };
+  return NotificationPref.parse({});
 }
 
 /**
@@ -54,10 +50,10 @@ export function defaultNotificationPrefs(): NotificationPref {
  */
 export function mergeNotificationPrefs(patch: unknown): NotificationPref {
   const base = defaultNotificationPrefs();
-  if (typeof patch !== "object" || patch === null) return base;
-  const p = patch as Record<string, unknown>;
+  if (!isRecord(patch)) return base;
   for (const key of NOTIFICATION_EVENTS) {
-    if (typeof p[key] === "boolean") base[key] = p[key] as boolean;
+    const value = patch[key];
+    if (typeof value === "boolean") base[key] = value;
   }
   return base;
 }

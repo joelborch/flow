@@ -27,11 +27,6 @@
   --color-danger-soft: #fdeceb;
   --color-warn: #946211;
   --color-ok: #2d7d59;
-
-  --text-base: 0.8125rem; /* 13px */
-  --text-sm: 0.75rem;
-  --text-xs: 0.6875rem;
-
 }
 
 /* Dark palette. It has to apply in two situations that must not fight:

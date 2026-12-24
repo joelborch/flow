@@ -2,37 +2,33 @@
 // tabs. Mounted by the shell in place of the board when `settingsOpen` is true.
 import { setTheme, THEME_LABEL, THEME_PREFS, themePref } from "../lib/theme.js";
 import { me, users } from "../store/index.js";
-import { cn } from "../shell/format.js";
+import { cn, plural } from "../shell/format.js";
 import { DrawerButton } from "../shell/palette.js";
 import { Avatar, Moon, Sun } from "../shell/ui.js";
 import { openOnboarding } from "../shell/onboarding.js";
-import { AutomationsTab, } from "./Automations.js";
+import { AutomationsTab } from "./Automations.js";
 import { ApiKeysTab, isWorkspaceAdmin } from "./ApiKeys.js";
 import { InboundTab } from "./Inbound.js";
 import { SpacesTab } from "./Spaces.js";
 import { activeTab, closeSettings, setSettingsTab, SETTINGS_TABS, TAB_LABEL, type SettingsTab } from "./route.js";
 import { Panel, Tag, X } from "./ui.js";
 
-export { settingsOpen, openSettings, closeSettings } from "./route.js";
+const ROLE_RANK = { owner: 0, admin: 1, member: 2 };
 
 /** Members, straight from the store. No API call, so it renders offline. */
 function WorkspaceStrip() {
   // Deactivated accounts keep their history (assignments, comments, audit)
   // but they are not members any more, so the roster doesn't list them.
-  const all = [...users.value];
-  const members = all
+  const members = users.value
     .filter((u) => !u.deactivated)
-    .sort((a, b) => {
-      const rank = { owner: 0, admin: 1, member: 2 } as const;
-      return rank[a.role] - rank[b.role] || a.name.localeCompare(b.name);
-    });
-  const gone = all.length - members.length;
-  const myId = me.value?.id ?? null;
+    .sort((a, b) => ROLE_RANK[a.role] - ROLE_RANK[b.role] || a.name.localeCompare(b.name));
+  const gone = users.value.length - members.length;
+  const myId = me.value?.id;
 
   return (
     <Panel
       title="Workspace"
-      description={`${members.length} member${members.length === 1 ? "" : "s"}.${gone > 0 ? ` ${gone} deactivated account${gone === 1 ? "" : "s"} kept for history.` : ""}`}
+      description={`${plural(members.length, "member")}.${gone > 0 ? ` ${plural(gone, "deactivated account")} kept for history.` : ""}`}
     >
       <ul class="divide-y divide-line">
         {members.map((u) => (
@@ -109,18 +105,7 @@ function AppearanceStrip() {
   );
 }
 
-function Tabs() {
-  // Mirrors the fallback in Settings below, so the highlighted tab is always
-  // the pane actually rendered.
-  const current = visibleSettingsTabs().includes(activeTab.value)
-    ? activeTab.value
-    : (visibleSettingsTabs()[0] ?? "general");
-  // API keys are self-serve now, so the tab is everyone's: a member sees their
-  // own keys and can mint one for their agent. The admin-only extra — every
-  // key in the workspace, with who each one impersonates — lives inside it.
-  // Automations are owner/admin-only end to end (the API 403s the reads and
-  // the snapshot omits the rules), so members don't get the tab at all.
-  const visible: SettingsTab[] = visibleSettingsTabs();
+function Tabs({ visible, current }: { visible: SettingsTab[]; current: SettingsTab }) {
   return (
     <div class="scroll-y flex items-center gap-1 overflow-x-auto border-b border-line">
       {visible.map((tab) => (
@@ -165,6 +150,11 @@ export function SettingsTopBar() {
   );
 }
 
+// API keys are self-serve now, so the tab is everyone's: a member sees their
+// own keys and can mint one for their agent. The admin-only extra — every
+// key in the workspace, with who each one impersonates — lives inside it.
+// Automations are owner/admin-only end to end (the API 403s the reads and
+// the snapshot omits the rules), so members don't get the tab at all.
 function visibleSettingsTabs(): SettingsTab[] {
   return SETTINGS_TABS.filter(
     (t) => (t !== "automations" && t !== "spaces") || isWorkspaceAdmin()
@@ -173,13 +163,13 @@ function visibleSettingsTabs(): SettingsTab[] {
 
 export function Settings() {
   // A member deep-linked (or defaulted) onto a tab they cannot see lands on
-  // the first tab they can, rather than a blank pane.
+  // General, which everyone can, rather than a blank pane.
   const visible = visibleSettingsTabs();
-  const tab = visible.includes(activeTab.value) ? activeTab.value : (visible[0] ?? "general");
+  const tab = visible.includes(activeTab.value) ? activeTab.value : "general";
   return (
     <div class="mx-auto w-full max-w-[900px] px-3 py-4 sm:px-5 sm:py-5">
       <div class="space-y-4">
-        <Tabs />
+        <Tabs visible={visible} current={tab} />
         {/* Workspace and Appearance used to sit above the tabs, pushing every
             section 260px down the page. They are a section of their own. */}
         {tab === "general" && (
@@ -196,5 +186,3 @@ export function Settings() {
     </div>
   );
 }
-
-export default Settings;

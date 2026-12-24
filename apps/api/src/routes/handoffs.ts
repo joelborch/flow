@@ -1,9 +1,10 @@
 import { Hono } from "hono";
-import { Id, ListHandoffsInput, ReplyHandoffInput, RequestHandoffInput } from "@flow/shared";
+import { ListHandoffsInput, ReplyHandoffInput, RequestHandoffInput } from "@flow/shared";
 import { requireAuth } from "../auth.js";
 import { workspace } from "../do.js";
 import type { AppEnv } from "../env.js";
-import { parseOrThrow, readJson } from "../errors.js";
+import { idParam, parseOrThrow, readInput } from "../errors.js";
+import { csvParam, definedOnly, numberParam } from "./query-params.js";
 
 /**
  * Agent handoffs: one person's agent files a request for a teammate's agent.
@@ -17,33 +18,24 @@ import { parseOrThrow, readJson } from "../errors.js";
  */
 export const handoffRoutes = new Hono<AppEnv>();
 
-const csv = (values: string[]): string[] =>
-  values.flatMap((v) => v.split(",")).map((v) => v.trim()).filter((v) => v !== "");
-
 /**
  * `?direction=incoming|outgoing&states=a,b&limit=n` -> `ListHandoffsInput`.
  * `states` may be repeated or comma-separated, and `state` is accepted for it,
  * since an unknown param is silently ignored and would otherwise quietly fall
- * back to the open states. Only supplied keys are set, so Zod defaults apply.
+ * back to the open states.
  */
 export function listHandoffsInputFromQuery(url: URL): unknown {
   const q = url.searchParams;
-  const out: Record<string, unknown> = {};
-  const direction = q.get("direction");
-  if (direction !== null && direction.trim() !== "") out["direction"] = direction.trim();
-  const states = csv([...q.getAll("states"), ...q.getAll("state")]);
-  if (states.length > 0) out["states"] = states;
-  const limit = q.get("limit");
-  if (limit !== null && limit.trim() !== "") {
-    const parsed = Number(limit);
-    out["limit"] = Number.isFinite(parsed) ? parsed : Number.NaN; // NaN -> Zod reports it
-  }
-  return out;
+  return definedOnly({
+    direction: q.get("direction")?.trim() || undefined,
+    states: csvParam(q, "states", "state"),
+    limit: numberParam(q, "limit"),
+  });
 }
 
 handoffRoutes.post("/handoffs", async (c) => {
   const auth = requireAuth(c);
-  const input = parseOrThrow(RequestHandoffInput, await readJson(c));
+  const input = await readInput(c, RequestHandoffInput);
   const task = await workspace(c.env).requestHandoff(input, auth.actor);
   return c.json({ task }, 201);
 });
@@ -60,12 +52,7 @@ handoffRoutes.get("/handoffs", async (c) => {
 
 handoffRoutes.post("/tasks/:taskId/handoff", async (c) => {
   const auth = requireAuth(c);
-  const taskId = parseOrThrow(Id, c.req.param("taskId"), "taskId");
-  const body = await readJson(c);
-  // taskId comes from the path, which always wins over a body copy.
-  const input = parseOrThrow(ReplyHandoffInput, {
-    ...(typeof body === "object" && body !== null ? body : {}),
-    taskId,
-  });
+  const taskId = idParam(c, "taskId");
+  const input = await readInput(c, ReplyHandoffInput, { taskId });
   return c.json(await workspace(c.env).replyHandoff(input, auth.actor));
 });

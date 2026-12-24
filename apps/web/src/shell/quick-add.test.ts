@@ -1,13 +1,12 @@
 import type { List, Space, User } from "@flow/shared";
 import { describe, expect, it } from "vitest";
 import {
-  PERSONAL_SPACE_NAME,
-  WORK_INBOX_LIST_NAME,
   canUseQuickAdd,
   recognizeDueDate,
   resolveQuickAddDestination,
   shouldOpenQuickAdd,
 } from "./quick-add.js";
+import { AVERY, BLAKE, fakeList, fakeSpace } from "./testkit.js";
 
 const reference = new Date(2026, 7, 12, 9, 30);
 
@@ -17,20 +16,20 @@ function localNoon(year: number, month: number, day: number): number {
 
 describe("recognizeDueDate", () => {
   it.each([
-    ["Call the dentist TOM", "Call the dentist", "TOM", 2026, 8, 13],
-    ["Call the dentist tom", "Call the dentist", "tom", 2026, 8, 13],
-    ["Call the dentist tomorrow", "Call the dentist", "tomorrow", 2026, 8, 13],
-    ["Call the dentist in 3 days", "Call the dentist", "in 3 days", 2026, 8, 15],
-    ["Call the dentist in three days", "Call the dentist", "in three days", 2026, 8, 15],
-    ["Call the dentist Monday", "Call the dentist", "Monday", 2026, 8, 17],
-    ["Call the dentist Aug 20", "Call the dentist", "Aug 20", 2026, 8, 20],
-    ["Call the dentist 8/20", "Call the dentist", "8/20", 2026, 8, 20],
-    ["Call the dentist 2026-08-20", "Call the dentist", "2026-08-20", 2026, 8, 20],
-  ])("parses the date-only suffix in %s", (input, title, text, year, month, day) => {
-    expect(recognizeDueDate(input, reference)).toMatchObject({
-      title,
+    ["TOM", 13],
+    ["tom", 13],
+    ["tomorrow", 13],
+    ["in 3 days", 15],
+    ["in three days", 15],
+    ["Monday", 17],
+    ["Aug 20", 20],
+    ["8/20", 20],
+    ["2026-08-20", 20],
+  ])("parses the date-only suffix %s", (text, day) => {
+    expect(recognizeDueDate(`Call the dentist ${text}`, reference)).toEqual({
+      title: "Call the dentist",
       text,
-      dueDate: localNoon(year, month, day),
+      dueDate: localNoon(2026, 8, day),
     });
   });
 
@@ -67,143 +66,72 @@ describe("recognizeDueDate", () => {
   });
 });
 
-const owner: User = {
-  id: "us_alice",
-  email: "alice@example.com",
-  name: "Alice",
-  role: "owner",
-  deactivated: false,
-  createdAt: 0,
-};
-
-const member: User = {
-  id: "us_bob",
-  email: "bob@example.com",
-  name: "Bob",
-  role: "member",
-  deactivated: false,
-  createdAt: 0,
-};
+const admin: User = { ...AVERY, role: "admin" };
 
 describe("canUseQuickAdd", () => {
   it("is true only for the owner role", () => {
-    expect(canUseQuickAdd(owner)).toBe(true);
-    expect(canUseQuickAdd(member)).toBe(false);
-    expect(canUseQuickAdd({ ...member, role: "admin" })).toBe(false);
+    expect(canUseQuickAdd(AVERY)).toBe(true);
+    expect(canUseQuickAdd(BLAKE)).toBe(false);
+    expect(canUseQuickAdd(admin)).toBe(false);
     expect(canUseQuickAdd(null)).toBe(false);
     expect(canUseQuickAdd(undefined)).toBe(false);
   });
 });
 
-function targetFixture(): { list: List; space: Space } {
-  return {
-    list: {
-      id: "ls_inbox",
-      spaceId: "sp_personal",
-      name: WORK_INBOX_LIST_NAME,
-      position: 0,
-      archived: false,
-      inboundToken: null,
-      createdAt: 0,
-      statuses: [
-        { id: "st_todo", name: "To Do", type: "open", color: "#999", position: 0 },
-        { id: "st_done", name: "Done", type: "closed", color: "#090", position: 1 },
-      ],
-    },
-    space: {
-      id: "sp_personal",
-      name: PERSONAL_SPACE_NAME,
-      color: null,
-      position: 0,
-      archived: false,
-      visibility: "private",
-      createdAt: 0,
-    },
-  };
-}
-
 describe("resolveQuickAddDestination", () => {
-  it("returns the owner's private Personal / Inbox target (or Work Inbox)", () => {
-    const { list, space } = targetFixture();
-    expect(resolveQuickAddDestination(owner, [space], [list])).toEqual({
+  const space = fakeSpace({ name: "Personal", visibility: "private" });
+  const list = fakeList();
+
+  it.each(["Inbox", "Work Inbox"])("returns the owner's private Personal / %s target", (name) => {
+    expect(resolveQuickAddDestination(AVERY, [space], [{ ...list, name }])).toEqual({
       listId: list.id,
       status: "To Do",
-      assigneeId: owner.id,
-      label: "Personal / Inbox",
-    });
-    const workInbox = { ...list, name: "Work Inbox" };
-    expect(resolveQuickAddDestination(owner, [space], [workInbox])).toEqual({
-      listId: workInbox.id,
-      status: "To Do",
-      assigneeId: owner.id,
-      label: "Personal / Work Inbox",
+      assigneeId: AVERY.id,
+      label: `Personal / ${name}`,
     });
   });
 
-  it("fails closed for a non-owner, or when the owner id is unset", () => {
-    const { list, space } = targetFixture();
-    expect(resolveQuickAddDestination(member, [space], [list])).toBeNull();
-    expect(resolveQuickAddDestination({ ...owner, role: "admin" }, [space], [list])).toBeNull();
-    expect(resolveQuickAddDestination(null, [space], [list])).toBeNull();
-    expect(resolveQuickAddDestination(undefined, [space], [list])).toBeNull();
-  });
-
-  it("fails closed when no Personal space exists, or the Inbox list is missing, moved, archived, or lacks To Do", () => {
-    const { list, space } = targetFixture();
-    expect(resolveQuickAddDestination(owner, [], [list])).toBeNull();
-    expect(resolveQuickAddDestination(owner, [space], [])).toBeNull();
-    expect(
-      resolveQuickAddDestination(owner, [space], [{ ...list, spaceId: "sp_other" }])
-    ).toBeNull();
-    expect(
-      resolveQuickAddDestination(owner, [space], [{ ...list, archived: true }])
-    ).toBeNull();
-    expect(
-      resolveQuickAddDestination(owner, [space], [{ ...list, statuses: list.statuses.slice(1) }])
-    ).toBeNull();
-  });
-
-  it("fails closed unless the Personal space is active and private", () => {
-    const { list, space } = targetFixture();
-    expect(
-      resolveQuickAddDestination(owner, [{ ...space, archived: true }], [list])
-    ).toBeNull();
-    expect(
-      resolveQuickAddDestination(owner, [{ ...space, visibility: "workspace" }], [list])
-    ).toBeNull();
+  it.each<[string, User | null | undefined, Space[], List[]]>([
+    ["the user is a member", BLAKE, [space], [list]],
+    ["the user is an admin", admin, [space], [list]],
+    ["the user is null", null, [space], [list]],
+    ["the user is undefined", undefined, [space], [list]],
+    ["there is no Personal space", AVERY, [], [list]],
+    ["the Personal space is archived", AVERY, [{ ...space, archived: true }], [list]],
+    ["the Personal space is not private", AVERY, [{ ...space, visibility: "workspace" }], [list]],
+    ["there is no Inbox list", AVERY, [space], []],
+    ["the Inbox moved to another space", AVERY, [space], [{ ...list, spaceId: "sp_other" }]],
+    ["the Inbox is archived", AVERY, [space], [{ ...list, archived: true }]],
+    ["the Inbox lacks To Do", AVERY, [space], [{ ...list, statuses: list.statuses.slice(1) }]],
+  ])("fails closed when %s", (_why, user, spaces, lists) => {
+    expect(resolveQuickAddDestination(user, spaces, lists)).toBeNull();
   });
 });
 
-function key(overrides: Record<string, unknown> = {}) {
-  return {
-    key: "q",
-    metaKey: false,
-    ctrlKey: false,
-    altKey: false,
-    shiftKey: false,
-    repeat: false,
-    target: null,
-    ...overrides,
-  } as unknown as KeyboardEvent;
-}
-
 describe("shouldOpenQuickAdd", () => {
-  it("accepts an unmodified, non-repeated Q outside a field or modal", () => {
-    expect(shouldOpenQuickAdd(key(), null, false)).toBe(true);
-  });
+  const input = { tagName: "INPUT", isContentEditable: false } as HTMLElement;
+  const editor = { tagName: "DIV", isContentEditable: true } as HTMLElement;
 
-  it("rejects modifiers, repeats, other keys, and blocking dialogs", () => {
-    expect(shouldOpenQuickAdd(key({ metaKey: true }), null, false)).toBe(false);
-    expect(shouldOpenQuickAdd(key({ shiftKey: true }), null, false)).toBe(false);
-    expect(shouldOpenQuickAdd(key({ repeat: true }), null, false)).toBe(false);
-    expect(shouldOpenQuickAdd(key({ key: "n" }), null, false)).toBe(false);
-    expect(shouldOpenQuickAdd(key(), null, true)).toBe(false);
-  });
-
-  it("rejects a typing event target or active element", () => {
-    const input = { tagName: "INPUT", isContentEditable: false } as HTMLElement;
-    const editor = { tagName: "DIV", isContentEditable: true } as HTMLElement;
-    expect(shouldOpenQuickAdd(key({ target: input }), null, false)).toBe(false);
-    expect(shouldOpenQuickAdd(key(), editor, false)).toBe(false);
+  it.each([
+    { when: "for an unmodified, non-repeated Q outside a field or modal", opens: true },
+    { when: "with Cmd held", event: { metaKey: true }, opens: false },
+    { when: "with Shift held", event: { shiftKey: true }, opens: false },
+    { when: "on a key repeat", event: { repeat: true }, opens: false },
+    { when: "for another key", event: { key: "n" }, opens: false },
+    { when: "behind a blocking dialog", modalOpen: true, opens: false },
+    { when: "for a keystroke aimed at a field", event: { target: input }, opens: false },
+    { when: "while an editor has focus", focused: editor, opens: false },
+  ])("answers $opens $when", ({ event, focused = null, modalOpen = false, opens }) => {
+    const key = {
+      key: "q",
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      repeat: false,
+      target: null,
+      ...event,
+    };
+    expect(shouldOpenQuickAdd(key, focused, modalOpen)).toBe(opens);
   });
 });

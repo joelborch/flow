@@ -10,6 +10,7 @@ import {
   RequestHandoffInput as RequestHandoffSchema,
   type RequestHandoffInput,
   type Task,
+  type User,
 } from "@flow/shared";
 import {
   TASK_COLUMNS,
@@ -17,21 +18,22 @@ import {
   assertSpaceWritable,
   assertTaskWritable,
   contractInput,
+  findTask,
   listUsers,
   requireListRow,
   requireSpace,
-  requireTaskRow,
+  requireTask,
   spaceIdForTask,
   spaceWriteRefusal,
-  taskRow,
   userById,
 } from "./db-helpers.js";
 import { HANDOFF_TAG, OPEN_HANDOFF_STATES, decideHandoffState, handoffStatusMove } from "./handoffs.js";
-import { type TaskRowSql, toTask } from "./rows.js";
+import { toTask } from "./rows.js";
+import { Where, findAll, placeholders } from "./sql.js";
 import { closedStatus, getStatus, openStatus } from "./statuses.js";
 import { applyCommentCreate, applyTaskCreate, applyTaskUpdate } from "./task-mutations.js";
 import { toActor } from "./turn.js";
-import { canSeeSpace, isPrivilegedRole, isSpaceMember, isSystemActor, roleOf, visibleSpaceIds } from "./visibility.js";
+import { isPrivilegedRole, isSystemActor, roleOf, userSeesSpace, visibleSpaceIds } from "./visibility.js";
 
 // =========================================================================
 // Agent handoffs (see ./handoffs.ts for the state rules)
@@ -58,14 +60,13 @@ export function requestHandoff(
   return host.runTaskTurn(toActor(actor), (t) => {
     const list = requireListRow(host.sql, req.listId);
     assertSpaceWritable(host.sql, t.actor, list.space_id);
-    requireHandoffRecipient(host.sql, t.actor, req.toUserId, list.space_id);
-    const contextTaskIds = requireHandoffContext(host.sql, t.actor, req.toUserId, req.contextTaskIds ?? []);
+    const recipient = requireHandoffRecipient(host.sql, t.actor, req.toUserId, list.space_id);
+    const contextTaskIds = requireHandoffContext(host.sql, t.actor, recipient, req.contextTaskIds ?? []);
 
     const handoff: Handoff = {
       requestedBy: t.actor.userId,
       state: "requested",
-      returnFormat:
-        req.returnFormat === undefined || req.returnFormat.trim() === "" ? null : req.returnFormat,
+      returnFormat: req.returnFormat?.trim() ? req.returnFormat : null,
       contextTaskIds,
       stateChangedAt: t.now,
     };
@@ -100,7 +101,7 @@ export function replyHandoff(
 ): { task: Task; comment: Comment | null } {
   const reply = contractInput(ReplyHandoffSchema.safeParse(input), "handoff reply");
   const out = host.runTurn(toActor(actor), (t) => {
-    const before = toTask(requireTaskRow(host.sql, reply.taskId));
+    const before = requireTask(host.sql, reply.taskId);
     assertTaskWritable(host.sql, t.actor, before.id);
     const handoff = before.handoff;
     if (handoff === null) {
@@ -139,7 +140,7 @@ export function replyHandoff(
     return { taskId: before.id, comment };
   });
   // Re-read after the automation drain, as runTaskTurn does.
-  return { task: toTask(requireTaskRow(host.sql, out.taskId)), comment: out.comment };
+  return { task: requireTask(host.sql, out.taskId), comment: out.comment };
 }
 
 /**
@@ -158,31 +159,28 @@ export function listHandoffs(
   const query = contractInput(ListHandoffsSchema.safeParse(input), "handoff query");
   const userId = toActor(actor).userId;
   const states = [...new Set(query.states ?? OPEN_HANDOFF_STATES)];
-  const column = query.direction === "outgoing" ? "handoff_requested_by" : "assignee_id";
+  const party = query.direction === "outgoing" ? "handoff_requested_by" : "assignee_id";
 
-  const where = [`${column} = ?`, `handoff_state IN (${states.map(() => "?").join(", ")})`];
-  const params: SqlStorageValue[] = [userId, ...states];
-  if (query.states === undefined) where.push("closed_at IS NULL");
+  const where = new Where();
+  where.add("handoff_state IS NOT NULL");
+  where.add(`${party} = ?`, userId);
+  where.add(`handoff_state IN (${placeholders(states)})`, ...states);
+  if (query.states === undefined) where.add("closed_at IS NULL");
   // Same visibility filter as searchTasks: in SQL, before the LIMIT, so a
   // page of hidden rows can never come back short or empty.
   const visible = visibleSpaceIds(sql, userId);
   if (visible !== null) {
     if (visible.size === 0) return [];
-    where.push(
-      `list_id IN (SELECT id FROM lists WHERE space_id IN (${[...visible].map(() => "?").join(", ")}))`
-    );
-    params.push(...visible);
+    where.add(`list_id IN (SELECT id FROM lists WHERE space_id IN (${placeholders([...visible])}))`, ...visible);
   }
-  return sql
-    .exec<TaskRowSql>(
-      `SELECT ${TASK_COLUMNS} FROM tasks
-       WHERE handoff_state IS NOT NULL AND ${where.join(" AND ")}
-       ORDER BY handoff_state_changed_at DESC, id DESC LIMIT ?`,
-      ...params,
-      query.limit
-    )
-    .toArray()
-    .map(toTask);
+  return findAll(
+    sql,
+    toTask,
+    `SELECT ${TASK_COLUMNS} FROM tasks ${where}
+     ORDER BY handoff_state_changed_at DESC, id DESC LIMIT ?`,
+    ...where.params,
+    query.limit
+  );
 }
 
 /**
@@ -190,7 +188,7 @@ export function listHandoffs(
  * the space the handoff lands in — a handoff they cannot open is one nobody
  * will ever answer.
  */
-function requireHandoffRecipient(sql: SqlStorage, actor: Actor, toUserId: string, spaceId: string): void {
+function requireHandoffRecipient(sql: SqlStorage, actor: Actor, toUserId: string, spaceId: string): User {
   const recipient = userById(sql, toUserId);
   if (recipient === null) {
     const teammates = listUsers(sql)
@@ -211,36 +209,30 @@ function requireHandoffRecipient(sql: SqlStorage, actor: Actor, toUserId: string
     );
   }
   const space = requireSpace(sql, spaceId);
-  const canSee = canSeeSpace(recipient.role, {
-    visibility: space.visibility,
-    isMember: isSpaceMember(sql, space.id, recipient.id),
-  });
-  if (!canSee) {
+  if (!userSeesSpace(sql, recipient, space)) {
     throw new Error(
       `${recipient.name} (${recipient.id}) can't see space ${space.id} ("${space.name}"), ` +
         `so they couldn't open this handoff. File it in a list they can see, ` +
         `or ask an owner/admin to add them to the space.`
     );
   }
+  return recipient;
 }
 
 /**
  * Every context task must exist and be visible to both ends: the requester
  * (it's their pointer) and the recipient, whose agent would otherwise be
- * sent to read a task it can't open. De-duplicated, order kept. Called after
- * requireHandoffRecipient, so the recipient is known to exist.
+ * sent to read a task it can't open. De-duplicated, order kept.
  */
 function requireHandoffContext(
   sql: SqlStorage,
   actor: Actor,
-  recipientId: string,
+  recipient: User,
   taskIds: readonly string[]
 ): string[] {
-  const recipient = userById(sql, recipientId);
-  const out: string[] = [];
-  for (const taskId of taskIds) {
-    if (out.includes(taskId)) continue;
-    if (taskRow(sql, taskId) === null) {
+  const unique = [...new Set(taskIds)];
+  for (const taskId of unique) {
+    if (findTask(sql, taskId) === null) {
       throw new Error(`Context task ${taskId} not found; contextTaskIds must name existing tasks.`);
     }
     const spaceId = spaceIdForTask(sql, taskId);
@@ -248,22 +240,15 @@ function requireHandoffContext(
     if (refusal !== null) {
       throw new Error(`Context task ${taskId} isn't visible to you. ${refusal}`);
     }
-    if (recipient !== null && spaceId !== null) {
-      const space = requireSpace(sql, spaceId);
-      const recipientSees = canSeeSpace(recipient.role, {
-        visibility: space.visibility,
-        isMember: isSpaceMember(sql, space.id, recipient.id),
-      });
-      if (!recipientSees) {
-        throw new Error(
-          `Context task ${taskId} is in space ${space.id} ("${space.name}"), which ${recipient.name} ` +
-            `can't see, so their agent couldn't read it. Leave it out, or ask an owner/admin to add them to that space.`
-        );
-      }
+    const space = spaceId === null ? null : requireSpace(sql, spaceId);
+    if (space !== null && !userSeesSpace(sql, recipient, space)) {
+      throw new Error(
+        `Context task ${taskId} is in space ${space.id} ("${space.name}"), which ${recipient.name} ` +
+          `can't see, so their agent couldn't read it. Leave it out, or ask an owner/admin to add them to that space.`
+      );
     }
-    out.push(taskId);
   }
-  return out;
+  return unique;
 }
 
 /** The status name a state change moves the task to, or undefined to leave it. */

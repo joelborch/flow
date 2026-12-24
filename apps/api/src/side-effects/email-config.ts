@@ -3,8 +3,6 @@ import { isEmailDryRun } from "@flow/core/env";
 
 export const DEFAULT_EMAIL_FROM = { email: "flow@mail.example.com", name: "Flow" };
 
-export { isPlaceholderEmail };
-
 export class EmailConfigError extends Error {
   constructor(message: string) {
     super(message);
@@ -59,7 +57,7 @@ export function emailBrandName(env: SideEffectEnv): string {
   return env.EMAIL_BRAND_NAME || env.EMAIL_FROM_NAME || "Flow";
 }
 
-/** Display name for requester-facing mail: EMAIL_REQUESTER_FROM_NAME, else emailBrandName. */
-export function requesterFromName(env: SideEffectEnv): string {
-  return env.EMAIL_REQUESTER_FROM_NAME || emailBrandName(env);
+/** emailFrom for requester-facing mail, named EMAIL_REQUESTER_FROM_NAME, else emailBrandName. */
+export function requesterFrom(env: SideEffectEnv): { email: string; name: string } {
+  return { ...emailFrom(env), name: env.EMAIL_REQUESTER_FROM_NAME || emailBrandName(env) };
 }

@@ -16,48 +16,9 @@ import {
 } from "../gleap-screenshot.js";
 import { workspace } from "../do.js";
 import type { Env } from "../env.js";
-import {
-  assertLiveEmailSender,
-  DEFAULT_EMAIL_FROM,
-  emailBrandName,
-  EmailConfigError,
-  emailFrom,
-  isPlaceholderEmail,
-  requesterFromName,
-  type SideEffectEnv,
-} from "./email-config.js";
+import { EmailConfigError } from "./email-config.js";
 import { deliverEmail, deliverEmailReply } from "./email-delivery.js";
-import { markdownToHtml, renderEmailHtml, type EmailShellOptions } from "./email-html.js";
-import {
-  deliverWebhook,
-  hmacSha256Hex,
-  isRetryableWebhookStatus,
-  SIGNATURE_HEADER,
-  WEBHOOK_TIMEOUT_MS,
-  WebhookDeliveryError,
-} from "./webhook.js";
-
-export {
-  assertLiveEmailSender,
-  DEFAULT_EMAIL_FROM,
-  deliverEmail,
-  deliverEmailReply,
-  deliverWebhook,
-  emailBrandName,
-  EmailConfigError,
-  emailFrom,
-  hmacSha256Hex,
-  isPlaceholderEmail,
-  isRetryableWebhookStatus,
-  markdownToHtml,
-  renderEmailHtml,
-  requesterFromName,
-  SIGNATURE_HEADER,
-  WEBHOOK_TIMEOUT_MS,
-  WebhookDeliveryError,
-  type EmailShellOptions,
-  type SideEffectEnv,
-};
+import { deliverWebhook, WebhookDeliveryError } from "./webhook.js";
 
 type QueuePayload = SideEffectPayload | GleapScreenshotJob;
 
@@ -108,15 +69,8 @@ async function handleFailure(msg: Message, payload: QueuePayload, env: Env, err:
     return;
   }
 
-  if (err instanceof EmailConfigError) {
-    if (payload.kind === "email-reply") await reportEmailReply(env, payload.commentId, "failed");
-    else if (payload.kind === "email") await recordPermanentFailure(env, payload, err);
-    msg.ack();
-    return;
-  }
-
-  if (payload.kind === "webhook" && err instanceof WebhookDeliveryError && !err.retryable) {
-    await recordPermanentFailure(env, payload, err);
+  if (err instanceof EmailConfigError || (err instanceof WebhookDeliveryError && !err.retryable)) {
+    await recordPermanentFailure(env, payload, errorMessage(err));
     msg.ack();
     return;
   }
@@ -148,29 +102,19 @@ export async function handleSideEffectBatch(batch: MessageBatch, env: Env): Prom
 export async function handleDeadLetterBatch(batch: MessageBatch, env: Env): Promise<void> {
   for (const msg of batch.messages) {
     const payload = parsePayload(msg.body);
-    const deliverable =
-      payload !== null && (payload.kind === "webhook" || payload.kind === "email")
-        ? payload
-        : null;
-    const reply = payload !== null && payload.kind === "email-reply" ? payload : null;
     console.error(
       JSON.stringify({
         level: "error",
         msg: "flow.dlq",
         kind: payload?.kind ?? "unknown",
-        ruleId: deliverable?.ruleId,
-        commentId: reply?.commentId,
+        ruleId: payload && "ruleId" in payload ? payload.ruleId : undefined,
+        commentId: payload && "commentId" in payload ? payload.commentId : undefined,
         taskId: payload?.taskId,
         attempts: msg.attempts,
       })
     );
-    if (reply !== null) await reportEmailReply(env, reply.commentId, "failed");
-    if (deliverable !== null) {
-      await recordPermanentFailure(
-        env,
-        deliverable,
-        new Error(`dead-lettered after ${msg.attempts} attempts`)
-      );
+    if (payload !== null && payload.kind !== "gleap-screenshot") {
+      await recordPermanentFailure(env, payload, `dead-lettered after ${msg.attempts} attempts`);
     }
     msg.ack();
   }
@@ -179,16 +123,13 @@ export async function handleDeadLetterBatch(batch: MessageBatch, env: Env): Prom
 /** Guarded write-back so a DO failure never crashes a queue consumer. */
 async function recordPermanentFailure(
   env: Env,
-  payload: Extract<SideEffectPayload, { kind: "webhook" | "email" }>,
-  err: unknown
+  payload: SideEffectPayload,
+  detail: string
 ): Promise<void> {
+  if (payload.kind === "email-reply") return reportEmailReply(env, payload.commentId, "failed");
+  const { ruleId, taskId, kind } = payload;
   try {
-    await workspace(env).recordDeliveryFailure({
-      ruleId: payload.ruleId,
-      taskId: payload.taskId,
-      kind: payload.kind,
-      detail: errorMessage(err),
-    });
+    await workspace(env).recordDeliveryFailure({ ruleId, taskId, kind, detail });
   } catch (writeErr) {
     console.error(
       "side-effects: recordDeliveryFailure failed",
@@ -225,19 +166,18 @@ export function deliveryRetryDelay(attempts: number): number {
 
 // --- payload validation -----------------------------------------------------
 
-const strOrEmpty = z.unknown().optional().transform((v) => (typeof v === "string" ? v : ""));
+// The optional fields are lenient: a missing or mistyped one falls back to
+// empty rather than dropping a message that can still be delivered.
+const strOrEmpty = z.string().catch("");
 const strArray = z
-  .unknown()
-  .optional()
-  .transform((v) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []));
+  .array(z.unknown())
+  .catch([])
+  .transform((v) => v.filter((x) => typeof x === "string"));
 
 const WebhookPayloadSchema = z.object({
   kind: z.literal("webhook"),
   url: z.string().min(1),
-  secret: z
-    .unknown()
-    .optional()
-    .transform((v) => (typeof v === "string" && v.length > 0 ? v : null)),
+  secret: z.string().min(1).nullable().catch(null),
   body: z.custom<WebhookPayload>((v) => typeof v === "object" && v !== null),
   ruleId: strOrEmpty,
   taskId: strOrEmpty,
@@ -249,10 +189,7 @@ const EmailReplyPayloadSchema = z.object({
   alias: z.string().min(1),
   subject: strOrEmpty,
   body: strOrEmpty,
-  inReplyTo: z
-    .unknown()
-    .optional()
-    .transform((v) => (typeof v === "string" ? v : null)),
+  inReplyTo: z.string().nullable().catch(null),
   references: strArray,
   taskId: z.string().min(1),
   commentId: z.string().min(1),

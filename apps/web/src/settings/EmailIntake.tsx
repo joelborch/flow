@@ -10,10 +10,9 @@ import { useId, useState } from "preact/hooks";
 import type { EmailIntake, List, SetEmailIntakeInput, Space } from "@flow/shared";
 import { settingsApi } from "../lib/api.js";
 import { toast } from "../lib/toast.js";
-import { listById, lists, spaceById, spaces } from "../store/index.js";
+import { breadcrumb, listById, listsOfSpace, orderedSpaces, spaceOfList } from "../shell/data.js";
 import {
-  Button, Check, Confirm, Empty, ErrorNote, Loading, Panel, Tag, TextInput,
-  errorMessage, useAsync, useCopy,
+  AsyncBody, Button, Confirm, CopyButton, Empty, Panel, Tag, TextInput, useAsync, useSubmit,
 } from "./ui.js";
 
 type SpaceChoices = { space: Space; lists: List[] };
@@ -26,24 +25,23 @@ export function parseSenders(text: string): string[] {
     .filter((line) => line !== "");
 }
 
-function intakeAddress(alias: string, domain: string | null): string | null {
-  return domain ? `${alias}@${domain}` : null;
+/** Just the alias until the server has an intake domain to put after it. */
+function intakeAddress(alias: string, domain: string | null): string {
+  return domain ? `${alias}@${domain}` : alias;
 }
 
-/** "Space / List" from the store. An intake can outlive the list's presence in
- *  this client, so a miss falls back to the id rather than a blank row. */
+/** An intake can outlive the list's presence in this client, so a miss falls
+ *  back to the id rather than a blank row. */
 function listLabel(listId: string): string {
-  const list = listById.value.get(listId);
-  if (!list) return listId;
-  const space = spaceById.value.get(list.spaceId);
-  return space ? `${space.name} / ${list.name}` : list.name;
+  return breadcrumb(listId) || listId;
 }
 
 /** Board order: space position, then list position; unknown lists sink. */
 function boardRank(listId: string): [number, number] {
-  const list = listById.value.get(listId);
-  if (!list) return [Infinity, Infinity];
-  return [spaceById.value.get(list.spaceId)?.position ?? Infinity, list.position];
+  return [
+    spaceOfList(listId)?.position ?? Infinity,
+    listById(listId)?.position ?? Infinity,
+  ];
 }
 
 function byBoardOrder(a: EmailIntake, b: EmailIntake): number {
@@ -55,14 +53,10 @@ function byBoardOrder(a: EmailIntake, b: EmailIntake): number {
 /** Lists an intake can be added to: live lists in live spaces, minus the ones
  *  that already have an address (the PUT would silently replace theirs). */
 function addChoices(taken: ReadonlySet<string>): SpaceChoices[] {
-  return [...spaces.value]
-    .filter((s) => !s.archived)
-    .sort((a, b) => a.position - b.position)
+  return orderedSpaces(false)
     .map((space) => ({
       space,
-      lists: lists.value
-        .filter((l) => l.spaceId === space.id && !l.archived && !taken.has(l.id))
-        .sort((a, b) => a.position - b.position),
+      lists: listsOfSpace(space.id, false).filter((l) => !taken.has(l.id)),
     }))
     .filter((group) => group.lists.length > 0);
 }
@@ -71,47 +65,39 @@ const FIELD_LABEL = "mb-1 block text-[12px] font-medium text-muted";
 
 /**
  * Alias + senders, shared by add and edit. Add passes `choices` and gets a list
- * picker; edit passes the fixed `listId`. Validation is the server's job — its
+ * picker; edit passes the `intake` it starts from. Validation is the server's job — its
  * 422 sentence is shown here verbatim, next to the fields that caused it.
  */
 function IntakeForm({
-  listId: fixedListId,
+  intake,
   choices,
   domain,
-  initialAlias = "",
-  initialSenders = [],
   onSave,
   onCancel,
 }: {
-  listId?: string;
+  intake?: EmailIntake;
   choices?: SpaceChoices[];
   domain: string | null;
-  initialAlias?: string;
-  initialSenders?: string[];
   onSave: (listId: string, input: SetEmailIntakeInput) => Promise<void>;
   onCancel: () => void;
 }) {
-  const [listId, setListId] = useState(fixedListId ?? "");
-  const [alias, setAlias] = useState(initialAlias);
-  const [senders, setSenders] = useState(initialSenders.join("\n"));
-  const [busy, setBusy] = useState(false);
+  const [listId, setListId] = useState(intake?.listId ?? "");
+  const [alias, setAlias] = useState(intake?.alias ?? "");
+  const [senders, setSenders] = useState(intake?.allowedSenders.join("\n") ?? "");
+  const [busy, submit] = useSubmit();
   const [error, setError] = useState<string | null>(null);
   const hintId = useId();
   const ready = listId !== "" && alias.trim() !== "" && !busy;
   // The server lowercases aliases, so compare the way it will store them.
-  const renaming = initialAlias !== "" && alias.trim().toLowerCase() !== initialAlias;
+  const renamedFrom = intake && alias.trim().toLowerCase() !== intake.alias ? intake.alias : null;
 
-  async function submit(): Promise<void> {
+  function save(): void {
     if (!ready) return;
-    setBusy(true);
     setError(null);
-    try {
-      await onSave(listId, { alias: alias.trim(), allowedSenders: parseSenders(senders) });
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
+    void submit(
+      () => onSave(listId, { alias: alias.trim(), allowedSenders: parseSenders(senders) }),
+      setError
+    );
   }
 
   if (choices && choices.length === 0) {
@@ -130,7 +116,7 @@ function IntakeForm({
       class="space-y-2.5"
       onSubmit={(e) => {
         e.preventDefault();
-        void submit();
+        save();
       }}
     >
       {choices && (
@@ -162,9 +148,9 @@ function IntakeForm({
           {domain && <span class="min-w-0 truncate font-mono text-[12px] text-muted">@{domain}</span>}
         </span>
       </label>
-      {renaming && (
+      {renamedFrom !== null && (
         <p class="text-[12px] text-warn">
-          Mail to the old address, {intakeAddress(initialAlias, domain) ?? initialAlias}, stops
+          Mail to the old address, {intakeAddress(renamedFrom, domain)}, stops
           opening tasks once you save.
         </p>
       )}
@@ -219,11 +205,10 @@ function IntakeRow({
 }) {
   const [editing, setEditing] = useState(false);
   const [confirming, setConfirming] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [copied, copy] = useCopy();
+  const [busy, submit] = useSubmit();
   const label = listLabel(intake.listId);
   const address = intakeAddress(intake.alias, domain);
-  const archived = listById.value.get(intake.listId)?.archived ?? false;
+  const archived = listById(intake.listId)?.archived;
 
   async function save(listId: string, input: SetEmailIntakeInput): Promise<void> {
     const saved = await settingsApi.setEmailIntake(listId, input);
@@ -232,17 +217,15 @@ function IntakeRow({
     toast(`Saved the email intake for ${label}.`);
   }
 
-  async function remove(): Promise<void> {
-    setConfirming(false);
-    setBusy(true);
-    try {
-      await settingsApi.removeEmailIntake(intake.listId);
-      toast(`Removed ${address ?? intake.alias}.`);
-      onRemoved(intake.listId);
-    } catch (err) {
-      toast(`Couldn't remove the email intake for ${label}: ${errorMessage(err)}`, "error");
-      setBusy(false);
-    }
+  function remove(): void {
+    void submit(
+      async () => {
+        await settingsApi.removeEmailIntake(intake.listId);
+        toast(`Removed ${address}.`);
+        onRemoved(intake.listId);
+      },
+      (why) => toast(`Couldn't remove the email intake for ${label}: ${why}`, "error")
+    );
   }
 
   return (
@@ -278,17 +261,9 @@ function IntakeRow({
       </div>
 
       <div class="mt-1 flex min-w-0 items-center gap-2">
-        <span class="min-w-0 truncate font-mono text-[12px] text-muted">{address ?? intake.alias}</span>
-        {address ? (
-          <Button size="xs" ariaLabel={`Copy ${address}`} onClick={() => copy(address)}>
-            {copied ? (
-              <>
-                <Check class="h-3 w-3 text-ok" /> Copied
-              </>
-            ) : (
-              "Copy"
-            )}
-          </Button>
+        <span class="min-w-0 truncate font-mono text-[12px] text-muted">{address}</span>
+        {domain ? (
+          <CopyButton value={address} ariaLabel={`Copy ${address}`} />
         ) : (
           <span class="shrink-0 text-[12px] text-faint">no intake domain set</span>
         )}
@@ -303,21 +278,19 @@ function IntakeRow({
 
       {confirming && (
         <Confirm
-          message={`Remove ${address ?? intake.alias}? Mail sent to it stops opening tasks in ${label}. Tasks it already opened stay.`}
+          message={`Remove ${address}? Mail sent to it stops opening tasks in ${label}. Tasks it already opened stay.`}
           confirmLabel="Remove"
           tone="danger"
-          onConfirm={() => void remove()}
-          onCancel={() => setConfirming(false)}
+          onConfirm={remove}
+          onClose={() => setConfirming(false)}
         />
       )}
 
       {editing && (
         <div class="mt-2 rounded-lg border border-line bg-raised/40 p-3">
           <IntakeForm
-            listId={intake.listId}
+            intake={intake}
             domain={domain}
-            initialAlias={intake.alias}
-            initialSenders={intake.allowedSenders}
             onSave={save}
             onCancel={() => setEditing(false)}
           />
@@ -328,10 +301,10 @@ function IntakeRow({
 }
 
 export function EmailIntakePanel() {
-  const { status, data, error, reload, setData } = useAsync(() => settingsApi.emailIntakes(), []);
+  const result = useAsync(settingsApi.emailIntakes, []);
+  const { status, data, reload, setData } = result;
   const [adding, setAdding] = useState(false);
   const domain = data?.domain ?? null;
-  const intakes = [...(data?.intakes ?? [])].sort(byBoardOrder);
 
   function upsert(intake: EmailIntake): void {
     setData((prev) =>
@@ -350,7 +323,7 @@ export function EmailIntakePanel() {
     const saved = await settingsApi.setEmailIntake(listId, input);
     upsert(saved);
     setAdding(false);
-    toast(`${listLabel(listId)} now takes mail at ${intakeAddress(saved.alias, domain) ?? saved.alias}.`);
+    toast(`${listLabel(listId)} now takes mail at ${intakeAddress(saved.alias, domain)}.`);
   }
 
   return (
@@ -368,37 +341,37 @@ export function EmailIntakePanel() {
         </div>
       }
     >
-      {status === "loading" && <Loading />}
-      {status === "error" && error && <ErrorNote message={error} onRetry={reload} />}
-      {status === "ok" && data && (
-        <>
-          {domain === null && (
-            <p class="border-b border-line bg-warn/[0.07] px-4 py-2 text-[12px] text-warn">
-              The intake domain isn't configured on the server, so these aliases can't receive mail yet.
-            </p>
-          )}
-          {adding && (
-            <div class="border-b border-line bg-raised/40 px-4 py-3">
-              <IntakeForm
-                choices={addChoices(new Set(data.intakes.map((i) => i.listId)))}
+      <AsyncBody result={result}>
+        {({ intakes }) => (
+          <>
+            {domain === null && (
+              <p class="border-b border-line bg-warn/[0.07] px-4 py-2 text-[12px] text-warn">
+                The intake domain isn't configured on the server, so these aliases can't receive mail yet.
+              </p>
+            )}
+            {adding && (
+              <div class="border-b border-line bg-raised/40 px-4 py-3">
+                <IntakeForm
+                  choices={addChoices(new Set(intakes.map((i) => i.listId)))}
+                  domain={domain}
+                  onSave={add}
+                  onCancel={() => setAdding(false)}
+                />
+              </div>
+            )}
+            {intakes.length === 0 && !adding && <Empty>No list has an email address yet.</Empty>}
+            {[...intakes].sort(byBoardOrder).map((intake) => (
+              <IntakeRow
+                key={intake.listId}
+                intake={intake}
                 domain={domain}
-                onSave={add}
-                onCancel={() => setAdding(false)}
+                onSaved={upsert}
+                onRemoved={drop}
               />
-            </div>
-          )}
-          {intakes.length === 0 && !adding && <Empty>No list has an email address yet.</Empty>}
-          {intakes.map((intake) => (
-            <IntakeRow
-              key={intake.listId}
-              intake={intake}
-              domain={domain}
-              onSaved={upsert}
-              onRemoved={drop}
-            />
-          ))}
-        </>
-      )}
+            ))}
+          </>
+        )}
+      </AsyncBody>
     </Panel>
   );
 }

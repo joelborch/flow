@@ -17,9 +17,3 @@ export function signInUnconfigured(): Promise<boolean> {
     .catch(() => false);
   return check;
 }
-
-/** Test hook. */
-export function resetSetupCheck(): void {
-  check = null;
-  setupNeeded.value = false;
-}

@@ -60,7 +60,7 @@ export function QuickAdd({
         class="w-full resize-none bg-transparent text-[16px] leading-[1.35] text-text placeholder:text-faint focus:outline-none sm:text-[13px]"
         onInput={(ev) => {
           setDismissedInput(null);
-          setValue((ev.currentTarget as HTMLTextAreaElement).value);
+          setValue(ev.currentTarget.value);
         }}
         onKeyDown={(ev) => {
           if (ev.key === "Enter" && !ev.shiftKey) {

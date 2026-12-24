@@ -1,13 +1,7 @@
-import { DatabaseSync } from "node:sqlite";
-import { describe, expect, it, vi } from "vitest";
-import {
-  CreateListInput,
-  CreateSpaceInput,
-  CreateTaskInput,
-  type ServerMsg,
-} from "@flow/shared";
+import { describe, expect, it } from "vitest";
+import type { ServerMsg } from "@flow/shared";
 import { resyncFloor } from "./sync-floor.js";
-import { fakeCtx } from "./testkit.js";
+import { type FakeSocket, OWNER, fakeSocket, hello, seedWorkspace } from "./testkit.js";
 
 // ---------------------------------------------------------------------------
 // Mutations that change who can see something must resync, not just patch.
@@ -19,78 +13,34 @@ import { fakeCtx } from "./testkit.js";
 // and a deactivated user's open sockets kept streaming. Each of these must bump
 // the resync floor (offline clients) and resync or close the affected sockets
 // (connected clients) — while same-space moves stay a plain patch.
-//
-// Same real-Workspace-over-node:sqlite harness as visibility-storage.test.ts.
 // ---------------------------------------------------------------------------
 
-interface FakeSocket {
-  ws: WebSocket;
-  frames: ServerMsg[];
-  closes: Array<{ code: number; reason: string }>;
-}
-
-/** A hibernated-socket stand-in: an identity, a transcript, and its closes. */
-function fakeSocket(userId: string): FakeSocket {
-  const frames: ServerMsg[] = [];
-  const closes: FakeSocket["closes"] = [];
-  const state = { closed: false };
-  const ws = Object.assign(state, {
-    deserializeAttachment: () => ({ userId }),
-    serializeAttachment: () => undefined,
-    send: (payload: string) => {
-      frames.push(JSON.parse(payload) as ServerMsg);
-    },
-    close: (code: number, reason: string) => {
-      state.closed = true;
-      closes.push({ code, reason });
-    },
-  }) as unknown as WebSocket;
-  return { ws, frames, closes };
-}
-
-const OWNER = "us_owner";
-const MEMBER_A = "us_member_a";
-const MEMBER_B = "us_member_b";
+const MEMBER_A = "us_a";
+const MEMBER_B = "us_b";
 
 /**
  * Private spaces A (member_a) and B (member_b), workspace-visible spaces C and
  * D, one task in each of A and C, and a second list in A. The owner is in
  * neither private member list, and everyone has a live socket.
  */
-async function seeded() {
-  const { Workspace } = await import("./index.js");
-  const db = new DatabaseSync(":memory:");
-  const ctx = fakeCtx(db);
-  const sendBatch = vi.fn(async () => undefined);
-  const ws = new Workspace(ctx, { SIDE_EFFECTS: { sendBatch } } as never);
+function seeded() {
+  const h = seedWorkspace({ users: { [MEMBER_A]: "member", [MEMBER_B]: "member" } });
+  const { ws, ctx } = h;
+  const task = (listId: string, title: string) => h.task(listId, title, { subtasks: [{ title: `${title} sub` }] });
 
-  ws.upsertUser({ id: OWNER, email: "owner@example.com", name: "Owner", role: "owner" }, OWNER);
-  ws.upsertUser({ id: MEMBER_A, email: "a@example.com", name: "A", role: "member" }, OWNER);
-  ws.upsertUser({ id: MEMBER_B, email: "b@example.com", name: "B", role: "member" }, OWNER);
-
-  const space = (name: string) =>
-    ws.createSpace(CreateSpaceInput.parse({ name, visibility: "workspace" }), OWNER);
-  const list = (spaceId: string, name: string) =>
-    ws.createList(CreateListInput.parse({ spaceId, name }), OWNER);
-  const task = (listId: string, title: string) =>
-    ws.createTask(CreateTaskInput.parse({ listId, title, subtasks: [{ title: `${title} sub` }] }), OWNER);
-
-  const a = space("Alpha");
-  const b = space("Beta");
-  const c = space("Common");
-  const d = space("Delta");
-  const aList = list(a.id, "A list");
-  const aList2 = list(a.id, "A list 2");
-  const bList = list(b.id, "B list");
-  const cList = list(c.id, "C list");
-  const dList = list(d.id, "D list");
+  const a = h.space("Alpha");
+  const b = h.space("Beta");
+  const c = h.space("Common");
+  const d = h.space("Delta");
+  const aList = h.list(a.id, "A list");
+  const aList2 = h.list(a.id, "A list 2");
+  const bList = h.list(b.id, "B list");
+  const cList = h.list(c.id, "C list");
+  const dList = h.list(d.id, "D list");
   const aTask = task(aList.id, "A task");
   const cTask = task(cList.id, "C task");
-
-  ws.setSpaceVisibility({ spaceId: a.id, visibility: "private" }, OWNER);
-  ws.setSpaceMembers({ spaceId: a.id, userIds: [MEMBER_A] }, OWNER);
-  ws.setSpaceVisibility({ spaceId: b.id, visibility: "private" }, OWNER);
-  ws.setSpaceMembers({ spaceId: b.id, userIds: [MEMBER_B] }, OWNER);
+  h.makePrivate(a.id, [MEMBER_A]);
+  h.makePrivate(b.id, [MEMBER_B]);
 
   // A delta past the setup's floor bumps, so "floor unchanged" is observable
   // and a hello from `seq` is a genuine replay candidate.
@@ -100,198 +50,162 @@ async function seeded() {
   const socks = { owner: fakeSocket(OWNER), a: fakeSocket(MEMBER_A), b: fakeSocket(MEMBER_B) };
   for (const s of Object.values(socks)) ctx.acceptWebSocket(s.ws);
 
+  const floor = () => resyncFloor(ctx.storage.sql);
+  const floorBefore = floor();
   return {
-    ws,
-    db,
-    ctx,
-    socks,
-    seq,
-    spaces: { a, b, c, d },
-    lists: { aList, aList2, bList, cList, dList },
-    tasks: { aTask, cTask },
-    floor: () => resyncFloor(ctx.storage.sql),
+    ...h, c, aList, aList2, bList, cList, dList, aTask, cTask, socks,
+    move: (taskId: string, listId: string) => ws.moveTask({ taskId, listId }, OWNER),
+    /** A reconnect by someone who went offline before the change under test. */
+    reconnect: (userId: string) => hello(ws, userId, seq),
+    /** How far the change under test raised the resync floor. */
+    floorRise: () => floor() - floorBefore,
   };
 }
 
 const kinds = (s: FakeSocket) => s.frames.map((f) => f.type);
-const resynced = (s: FakeSocket) => s.frames.some((f) => f.type === "resync");
+const resynced = (socks: Record<"owner" | "a" | "b", FakeSocket>) =>
+  Object.entries(socks).flatMap(([who, s]) => (kinds(s).includes("resync") ? [who] : []));
 
-async function hello(
-  ws: Awaited<ReturnType<typeof seeded>>["ws"],
-  userId: string,
-  sinceSeq: number | null
-): Promise<FakeSocket> {
-  const sock = fakeSocket(userId);
-  await ws.webSocketMessage(sock.ws, JSON.stringify({ type: "hello", sinceSeq }));
-  return sock;
+/** The board of the one snapshot a hello was answered with. */
+function snapshotOf(s: FakeSocket) {
+  expect(kinds(s)).toEqual(["snapshot"]);
+  return (s.frames[0] as Extract<ServerMsg, { type: "snapshot" }>).snapshot;
 }
 
 describe("moveTask across spaces", () => {
-  it("resyncs exactly the members whose view of the task changed, before the half-patch", async () => {
-    const h = await seeded();
-    h.ws.moveTask({ taskId: h.tasks.aTask.id, listId: h.lists.bList.id }, OWNER);
+  it("resyncs exactly the members whose view of the task changed, before the half-patch", () => {
+    const { move, aTask, bList, socks } = seeded();
+    move(aTask.id, bList.id);
 
     // A lost the task, B gained it; the owner sees both ends and just patches.
-    expect(resynced(h.socks.a)).toBe(true);
-    expect(resynced(h.socks.b)).toBe(true);
-    expect(resynced(h.socks.owner)).toBe(false);
-    expect(kinds(h.socks.owner)).toEqual(["deltas"]);
+    expect(resynced(socks)).toEqual(["a", "b"]);
+    expect(kinds(socks.owner)).toEqual(["deltas"]);
     // resync first, so the client drops the partial row that follows.
-    expect(kinds(h.socks.b)).toEqual(["resync", "deltas"]);
+    expect(kinds(socks.b)).toEqual(["resync", "deltas"]);
   });
 
   it("bumps the floor so an offline member reconnecting from before the move gets a snapshot", async () => {
-    const h = await seeded();
-    const before = h.floor();
-    h.ws.moveTask({ taskId: h.tasks.aTask.id, listId: h.lists.bList.id }, OWNER);
-    expect(h.floor()).toBeGreaterThan(before);
+    const { move, aTask, bList, floorRise, reconnect } = seeded();
+    move(aTask.id, bList.id);
+    expect(floorRise()).toBeGreaterThan(0);
 
-    const b = await hello(h.ws, MEMBER_B, h.seq);
-    const snap = b.frames.find((f) => f.type === "snapshot");
-    expect(snap?.type).toBe("snapshot");
-    if (snap?.type !== "snapshot") return;
     // The full task and its subtask, not a partial row.
-    const moved = snap.snapshot.tasks.find((t) => t.id === h.tasks.aTask.id);
-    expect(moved?.title).toBe("A task");
-    expect(snap.snapshot.subtasks.some((s) => s.taskId === h.tasks.aTask.id)).toBe(true);
+    const b = snapshotOf(await reconnect(MEMBER_B));
+    expect(b.tasks.find((t) => t.id === aTask.id)?.title).toBe("A task");
+    expect(b.subtasks.some((s) => s.taskId === aTask.id)).toBe(true);
 
-    const a = await hello(h.ws, MEMBER_A, h.seq);
-    const aSnap = a.frames.find((f) => f.type === "snapshot");
-    expect(aSnap?.type === "snapshot" && aSnap.snapshot.tasks.some((t) => t.id === h.tasks.aTask.id)).toBe(false);
+    const a = snapshotOf(await reconnect(MEMBER_A));
+    expect(a.tasks.some((t) => t.id === aTask.id)).toBe(false);
   });
 
-  it("private -> workspace resyncs only the member who never had the task", async () => {
-    const h = await seeded();
-    h.ws.moveTask({ taskId: h.tasks.aTask.id, listId: h.lists.cList.id }, OWNER);
-    // A sees both A and C: the patch is enough.
-    expect(resynced(h.socks.a)).toBe(false);
-    expect(kinds(h.socks.a)).toEqual(["deltas"]);
-    // B sees C but never saw A.
-    expect(resynced(h.socks.b)).toBe(true);
+  it("private -> workspace resyncs only the member who never had the task", () => {
+    const { move, aTask, cList, socks } = seeded();
+    move(aTask.id, cList.id);
+    // A sees both A and C: the patch is enough. B sees C but never saw A.
+    expect(resynced(socks)).toEqual(["b"]);
+    expect(kinds(socks.a)).toEqual(["deltas"]);
   });
 
   it("a same-space cross-list move stays a plain patch: no resync, no floor bump, replay still works", async () => {
-    const h = await seeded();
-    const before = h.floor();
-    h.ws.moveTask({ taskId: h.tasks.aTask.id, listId: h.lists.aList2.id }, OWNER);
-    expect(h.floor()).toBe(before);
-    expect(resynced(h.socks.a)).toBe(false);
-    expect(kinds(h.socks.a)).toEqual(["deltas"]);
-    expect(h.socks.b.frames).toEqual([]);
-
-    const a = await hello(h.ws, MEMBER_A, h.seq);
-    expect(kinds(a)).toEqual(["deltas"]);
+    const { move, aTask, aList2, socks, floorRise, reconnect } = seeded();
+    move(aTask.id, aList2.id);
+    expect(floorRise()).toBe(0);
+    expect(kinds(socks.a)).toEqual(["deltas"]);
+    expect(socks.b.frames).toEqual([]);
+    expect(kinds(await reconnect(MEMBER_A))).toEqual(["deltas"]);
   });
 
-  it("a move between two workspace-visible spaces bumps nothing", async () => {
-    const h = await seeded();
-    const before = h.floor();
-    h.ws.moveTask({ taskId: h.tasks.cTask.id, listId: h.lists.dList.id }, OWNER);
-    expect(h.floor()).toBe(before);
-    for (const s of Object.values(h.socks)) expect(kinds(s)).toEqual(["deltas"]);
+  it("a move between two workspace-visible spaces bumps nothing", () => {
+    const { move, cTask, dList, socks, floorRise } = seeded();
+    move(cTask.id, dList.id);
+    expect(floorRise()).toBe(0);
+    for (const s of Object.values(socks)) expect(kinds(s)).toEqual(["deltas"]);
   });
 
-  it("an automation move_to_list across spaces resyncs too", async () => {
-    const h = await seeded();
-    h.ws.upsertAutomation(
-      {
-        name: "file done work in B",
-        enabled: true,
-        scope: { kind: "list", listId: h.lists.cList.id },
-        trigger: { kind: "status_changed", to: ["Done"] },
-        conditions: [],
-        actions: [{ kind: "move_to_list", listId: h.lists.bList.id }],
-      },
-      OWNER
-    );
-    for (const s of Object.values(h.socks)) s.frames.length = 0;
-    const before = h.floor();
+  it("an automation move_to_list across spaces resyncs too", () => {
+    const { ws, rule, cList, bList, cTask, socks, floorRise } = seeded();
+    rule({
+      scope: { kind: "list", listId: cList.id },
+      trigger: { kind: "status_changed", to: ["Done"] },
+      actions: [{ kind: "move_to_list", listId: bList.id }],
+    });
+    for (const s of Object.values(socks)) s.frames.length = 0;
+    expect(floorRise()).toBe(0);
 
     // The member's own edit trips the rule; the rule carries it into B.
-    h.ws.updateTask({ taskId: h.tasks.cTask.id, status: "Done" }, MEMBER_A);
-    expect(h.ws.getTaskDetail(h.tasks.cTask.id).task.listId).toBe(h.lists.bList.id);
-    expect(h.floor()).toBeGreaterThan(before);
-    expect(resynced(h.socks.a)).toBe(true);
+    ws.updateTask({ taskId: cTask.id, status: "Done" }, MEMBER_A);
+    expect(ws.getTaskDetail(cTask.id).task.listId).toBe(bList.id);
+    expect(floorRise()).toBeGreaterThan(0);
     // B could already see C, and now sees B: both ends visible, so a patch.
-    expect(resynced(h.socks.b)).toBe(false);
+    expect(resynced(socks)).toEqual(["a"]);
   });
 });
 
 describe("updateList across spaces", () => {
   it("moving a list resyncs members whose view of it (and its tasks) changed, and bumps the floor", async () => {
-    const h = await seeded();
-    const before = h.floor();
-    h.ws.updateList({ listId: h.lists.aList.id, spaceId: h.spaces.c.id }, OWNER);
+    const { ws, aList, aTask, c, socks, floorRise, reconnect } = seeded();
+    ws.updateList({ listId: aList.id, spaceId: c.id }, OWNER);
 
-    expect(h.floor()).toBeGreaterThan(before);
-    expect(resynced(h.socks.a)).toBe(false);
-    expect(resynced(h.socks.b)).toBe(true);
-    expect(resynced(h.socks.owner)).toBe(false);
-
+    expect(floorRise()).toBeGreaterThan(0);
+    expect(resynced(socks)).toEqual(["b"]);
     // B's snapshot now carries the list's task, which it never had before.
-    const b = await hello(h.ws, MEMBER_B, h.seq);
-    const snap = b.frames.find((f) => f.type === "snapshot");
-    expect(snap?.type === "snapshot" && snap.snapshot.tasks.some((t) => t.id === h.tasks.aTask.id)).toBe(true);
+    const b = snapshotOf(await reconnect(MEMBER_B));
+    expect(b.tasks.some((t) => t.id === aTask.id)).toBe(true);
   });
 
-  it("a rename leaves everyone on plain patches", async () => {
-    const h = await seeded();
-    const before = h.floor();
-    h.ws.updateList({ listId: h.lists.cList.id, name: "Renamed" }, OWNER);
-    expect(h.floor()).toBe(before);
-    for (const s of Object.values(h.socks)) expect(resynced(s)).toBe(false);
+  it("a rename leaves everyone on plain patches", () => {
+    const { ws, cList, socks, floorRise } = seeded();
+    ws.updateList({ listId: cList.id, name: "Renamed" }, OWNER);
+    expect(floorRise()).toBe(0);
+    expect(resynced(socks)).toEqual([]);
   });
 });
 
 describe("upsertUser access changes", () => {
-  it("promotion resyncs the promoted user (now privileged) and bumps the floor", async () => {
-    const h = await seeded();
-    const before = h.floor();
-    h.ws.upsertUser({ id: MEMBER_A, email: "a@example.com", role: "admin" }, OWNER);
-    expect(h.floor()).toBeGreaterThan(before);
-    expect(resynced(h.socks.a)).toBe(true);
-    expect(resynced(h.socks.b)).toBe(false);
-    expect(resynced(h.socks.owner)).toBe(false);
+  const A = { id: MEMBER_A, email: "a@example.com" };
+
+  it("promotion resyncs the promoted user (now privileged) and bumps the floor", () => {
+    const { ws, socks, floorRise } = seeded();
+    ws.upsertUser({ ...A, role: "admin" }, OWNER);
+    expect(floorRise()).toBeGreaterThan(0);
+    expect(resynced(socks)).toEqual(["a"]);
   });
 
-  it("demotion resyncs the demoted user", async () => {
-    const h = await seeded();
-    h.ws.upsertUser({ id: MEMBER_A, email: "a@example.com", role: "admin" }, OWNER);
-    h.socks.a.frames.length = 0;
-    h.ws.upsertUser({ id: MEMBER_A, email: "a@example.com", role: "member" }, OWNER);
-    expect(resynced(h.socks.a)).toBe(true);
+  it("demotion resyncs the demoted user", () => {
+    const { ws, socks } = seeded();
+    ws.upsertUser({ ...A, role: "admin" }, OWNER);
+    socks.a.frames.length = 0;
+    ws.upsertUser({ ...A, role: "member" }, OWNER);
+    expect(resynced(socks)).toEqual(["a"]);
   });
 
-  it("a rename or an owner<->admin change resyncs nobody", async () => {
-    const h = await seeded();
-    const before = h.floor();
-    h.ws.upsertUser({ id: MEMBER_A, email: "a@example.com", name: "Renamed" }, OWNER);
-    h.ws.upsertUser({ id: OWNER, email: "owner@example.com", role: "admin" }, OWNER);
-    expect(h.floor()).toBe(before);
-    for (const s of Object.values(h.socks)) expect(resynced(s)).toBe(false);
+  it("a rename or an owner<->admin change resyncs nobody", () => {
+    const { ws, socks, floorRise } = seeded();
+    ws.upsertUser({ ...A, name: "Renamed" }, OWNER);
+    ws.upsertUser({ id: OWNER, email: "owner@example.com", role: "admin" }, OWNER);
+    expect(floorRise()).toBe(0);
+    expect(resynced(socks)).toEqual([]);
   });
 
-  it("deactivation closes that user's open sockets and nobody else's", async () => {
-    const h = await seeded();
-    h.ws.upsertUser({ id: MEMBER_A, email: "a@example.com", deactivated: true }, OWNER);
-    expect(h.socks.a.closes).toHaveLength(1);
-    expect(h.socks.a.closes[0]?.code).toBe(1008);
-    expect(h.socks.b.closes).toEqual([]);
-    expect(h.socks.owner.closes).toEqual([]);
+  it("deactivation closes that user's open sockets and nobody else's", () => {
+    const { ws, socks } = seeded();
+    ws.upsertUser({ ...A, deactivated: true }, OWNER);
+    expect(socks.a.closes.map((c) => c.code)).toEqual([1008]);
+    expect(socks.b.closes).toEqual([]);
+    expect(socks.owner.closes).toEqual([]);
   });
 
   it("a deactivated user's hello gets neither a snapshot nor a replay", async () => {
-    const h = await seeded();
-    h.ws.upsertUser({ id: MEMBER_A, email: "a@example.com", deactivated: true }, OWNER);
+    const { ws, reconnect } = seeded();
+    ws.upsertUser({ ...A, deactivated: true }, OWNER);
 
-    const fresh = await hello(h.ws, MEMBER_A, null);
+    const fresh = await hello(ws, MEMBER_A, null);
     expect(fresh.frames).toEqual([]);
     expect(fresh.closes[0]?.code).toBe(1008);
-    const replay = await hello(h.ws, MEMBER_A, h.seq);
-    expect(replay.frames).toEqual([]);
+    expect((await reconnect(MEMBER_A)).frames).toEqual([]);
 
     // Reactivated, the same hello works again.
-    h.ws.upsertUser({ id: MEMBER_A, email: "a@example.com", deactivated: false }, OWNER);
-    expect(kinds(await hello(h.ws, MEMBER_A, null))).toEqual(["snapshot"]);
+    ws.upsertUser({ ...A, deactivated: false }, OWNER);
+    expect(kinds(await hello(ws, MEMBER_A, null))).toEqual(["snapshot"]);
   });
 });

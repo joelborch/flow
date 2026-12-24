@@ -56,6 +56,10 @@ export function markdownToHtml(markdown: string): string {
       listTag = null;
     }
   };
+  const closeBlocks = () => {
+    closeParagraph();
+    closeList();
+  };
   const closeQuote = () => {
     if (quote.length > 0) {
       out.push(
@@ -67,70 +71,47 @@ export function markdownToHtml(markdown: string): string {
       quote = [];
     }
   };
-  const emitListItem = (tag: "ul" | "ol", text: string) => {
-    closeParagraph();
-    if (listTag !== tag) {
-      closeList();
-      out.push(`<${tag} style="margin:0 0 12px;padding-left:24px">`);
-      listTag = tag;
-    }
-    out.push(`<li>${inline(text)}</li>`);
-  };
 
   for (const rawLine of markdown.replace(/\r\n/g, "\n").split("\n")) {
     const line = rawLine.trim();
 
     const quoted = /^>\s?(.*)$/.exec(line)?.[1];
     if (quoted !== undefined) {
-      closeParagraph();
-      closeList();
+      closeBlocks();
       quote.push(quoted);
       continue;
     }
     closeQuote();
 
-    if (line.length === 0) {
-      closeParagraph();
-      closeList();
-      continue;
-    }
-
-    if (/^(---+|\*\*\*+)$/.test(line)) {
-      closeParagraph();
-      closeList();
-      out.push('<hr style="border:none;border-top:1px solid #e5e7eb;margin:16px 0" />');
-      continue;
-    }
-
     const heading = /^(#{1,6})\s+(.*)$/.exec(line);
-    if (heading?.[1] && heading[2] !== undefined) {
-      closeParagraph();
-      closeList();
-      const level = heading[1].length;
+    const listItem = /^(?:[-*+]|(\d+[.)]))\s+(.*)$/.exec(line);
+    if (line === "") {
+      closeBlocks();
+    } else if (/^(---+|\*\*\*+)$/.test(line)) {
+      closeBlocks();
+      out.push('<hr style="border:none;border-top:1px solid #e5e7eb;margin:16px 0" />');
+    } else if (heading) {
+      closeBlocks();
+      const level = heading[1]!.length;
       out.push(
         `<h${level} style="margin:16px 0 8px;font-size:${HEADING_SIZES[level - 1]};` +
-          `line-height:1.3">${inline(heading[2])}</h${level}>`
+          `line-height:1.3">${inline(heading[2]!)}</h${level}>`
       );
-      continue;
+    } else if (listItem) {
+      closeParagraph();
+      const tag = listItem[1] === undefined ? "ul" : "ol";
+      if (listTag !== tag) {
+        closeList();
+        out.push(`<${tag} style="margin:0 0 12px;padding-left:24px">`);
+        listTag = tag;
+      }
+      out.push(`<li>${inline(listItem[2]!)}</li>`);
+    } else {
+      closeList();
+      paragraph.push(line);
     }
-
-    const bulletText = /^[-*+]\s+(.*)$/.exec(line)?.[1];
-    if (bulletText !== undefined) {
-      emitListItem("ul", bulletText);
-      continue;
-    }
-
-    const numberedText = /^\d+[.)]\s+(.*)$/.exec(line)?.[1];
-    if (numberedText !== undefined) {
-      emitListItem("ol", numberedText);
-      continue;
-    }
-
-    closeList();
-    paragraph.push(line);
   }
-  closeParagraph();
-  closeList();
+  closeBlocks();
   closeQuote();
 
   return out.join("\n");

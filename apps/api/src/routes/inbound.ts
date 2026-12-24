@@ -1,9 +1,15 @@
 import { Hono } from "hono";
-import { Id, type CreateTaskInput, type InboundTaskInput, type Task } from "@flow/shared";
+import {
+  errorMessage,
+  type CreateTaskInput,
+  type InboundTaskInput,
+  type Task,
+  type UpdateTaskInput,
+} from "@flow/shared";
 import { resolveInboundActor } from "../auth.js";
 import { findTaskByExternalIdTag, workspace } from "../do.js";
-import type { AppEnv } from "../env.js";
-import { badRequest, parseOrThrow, readJson, unauthorized } from "../errors.js";
+import type { AppEnv, Env } from "../env.js";
+import { badRequest, idParam, readJson, unauthorized } from "../errors.js";
 import { parseBearer } from "../tokens.js";
 import { mapInboundPayload, type GleapMapping } from "../gleap.js";
 import { gleapProjectToken, type GleapScreenshotJob } from "../gleap-screenshot.js";
@@ -24,7 +30,7 @@ export const inboundRoutes = new Hono<AppEnv>();
  */
 
 /** Tag prefix used as the idempotency marker. */
-export const EXTERNAL_ID_TAG_PREFIX = "ext:";
+const EXTERNAL_ID_TAG_PREFIX = "ext:";
 
 export function externalIdTag(externalId: string): string {
   return `${EXTERNAL_ID_TAG_PREFIX}${externalId}`;
@@ -42,7 +48,7 @@ export function toCreateTaskInput(
   // description where it stays visible and clickable.
   let description = mapped.description ?? "";
   if (mapped.externalUrl && !description.includes(mapped.externalUrl)) {
-    description = description === "" ? `Source: ${mapped.externalUrl}` : `${description}\n\nSource: ${mapped.externalUrl}`;
+    description = [description, `Source: ${mapped.externalUrl}`].filter(Boolean).join("\n\n");
   }
 
   return {
@@ -65,13 +71,8 @@ function generatedPayloadDescription(description: string): boolean {
 export function gleapEnrichmentUpdate(
   existing: Pick<Task, "id" | "title" | "description" | "tags">,
   mapped: GleapMapping
-): { taskId: string; title?: string; description?: string; tags?: string[] } | null {
-  const update: {
-    taskId: string;
-    title?: string;
-    description?: string;
-    tags?: string[];
-  } = { taskId: existing.id };
+): UpdateTaskInput | null {
+  const update: UpdateTaskInput = { taskId: existing.id };
 
   // Repair only Flow's known malformed output. Human-edited task content is
   // never replaced by a later Gleap delivery.
@@ -95,14 +96,12 @@ export function gleapEnrichmentUpdate(
 }
 
 async function findExistingTask(
-  env: AppEnv["Bindings"],
+  env: Env,
   mapped: GleapMapping,
   listId: string
 ): Promise<Task | null> {
-  const ids = [mapped.externalId, ...(mapped.gleap?.legacyExternalIds ?? [])].filter(
-    (value): value is string => typeof value === "string" && value !== ""
-  );
-  for (const externalId of ids) {
+  for (const externalId of [mapped.externalId, ...(mapped.gleap?.legacyExternalIds ?? [])]) {
+    if (!externalId) continue;
     const row = await findTaskByExternalIdTag(env, externalIdTag(externalId)).catch(() => null);
     if (!row || row.listId !== listId) continue;
     const detail = await workspace(env).getTaskDetail(row.id).catch(() => null);
@@ -111,19 +110,8 @@ async function findExistingTask(
   return null;
 }
 
-async function enrichGeneratedTask(
-  env: AppEnv["Bindings"],
-  existing: Task,
-  mapped: GleapMapping,
-  actor: Awaited<ReturnType<typeof resolveInboundActor>>["actor"]
-): Promise<Task> {
-  const update = gleapEnrichmentUpdate(existing, mapped);
-  if (update === null) return existing;
-  return workspace(env).updateTask(update, actor);
-}
-
 async function enqueueGleapScreenshot(
-  env: AppEnv["Bindings"],
+  env: Env,
   taskId: string,
   mapped: GleapMapping
 ): Promise<boolean> {
@@ -160,15 +148,14 @@ async function enqueueGleapScreenshot(
 }
 
 inboundRoutes.post("/inbound/:listId", async (c) => {
-  const listId = parseOrThrow(Id, c.req.param("listId"), "listId");
+  const listId = idParam(c, "listId");
 
   // --- auth: the list's own token -----------------------------------------
   // Bearer header is the documented form. Some webhook senders (Gleap's own
   // config UI among them) only let you paste a URL with no custom headers, so a
   // `?token=` query param is accepted as an equivalent fallback.
-  const presented =
-    parseBearer(c.req.header("Authorization")) ?? c.req.query("token") ?? null;
-  if (presented === null || presented === "") {
+  const presented = parseBearer(c.req.header("Authorization")) ?? c.req.query("token");
+  if (!presented) {
     throw unauthorized(
       "inbound webhook requires the list's inboundToken, either as `Authorization: Bearer <token>` or as `?token=<token>`"
     );
@@ -188,7 +175,7 @@ inboundRoutes.post("/inbound/:listId", async (c) => {
   try {
     mapped = mapInboundPayload(raw);
   } catch (err) {
-    throw badRequest(err instanceof Error ? err.message : "could not map inbound payload");
+    throw badRequest(errorMessage(err));
   }
 
   // --- create/update as the gleap key's user (falling back to the owner) ----
@@ -197,21 +184,18 @@ inboundRoutes.post("/inbound/:listId", async (c) => {
   const { actor } = await resolveInboundActor(c.env);
   const existing = await findExistingTask(c.env, mapped, listId);
   if (existing) {
-    const task = await enrichGeneratedTask(c.env, existing, mapped, actor);
+    const update = gleapEnrichmentUpdate(existing, mapped);
+    const task = update === null ? existing : await workspace(c.env).updateTask(update, actor);
     const screenshotQueued = await enqueueGleapScreenshot(c.env, task.id, mapped);
-    return c.json(
-      {
-        task,
-        created: false,
-        deduplicatedBy: mapped.externalId,
-        screenshotQueued,
-      },
-      200
-    );
+    return c.json({
+      task,
+      created: false,
+      deduplicatedBy: mapped.externalId,
+      screenshotQueued,
+    });
   }
 
-  const input = toCreateTaskInput(mapped, listId);
-  const task = await workspace(c.env).createTask(input, actor);
+  const task = await workspace(c.env).createTask(toCreateTaskInput(mapped, listId), actor);
   const screenshotQueued = await enqueueGleapScreenshot(c.env, task.id, mapped);
 
   console.log(

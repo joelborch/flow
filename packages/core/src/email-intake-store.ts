@@ -1,16 +1,23 @@
-import { SetEmailIntakeInput as SetEmailIntakeSchema, type Actor, type EmailIntake, type SetEmailIntakeInput } from "@flow/shared";
+import {
+  type Actor,
+  type EmailIntake,
+  type SetEmailIntakeInput,
+  SetEmailIntakeInput as SetEmailIntakeSchema,
+  type Task,
+} from "@flow/shared";
 import {
   EMAIL_INTAKE_COLUMNS,
   EMAIL_RATE_WINDOW_MS,
   EMAIL_THREAD_REFERENCE_LIMIT,
   type WorkspaceHost,
   emailIntakeForList,
+  findTask,
+  getAttachment,
   requireListRow,
   requirePrivileged,
   spaceIdForList,
   spaceIdForTask,
   spaceWriteRefusal,
-  taskRow,
 } from "./db-helpers.js";
 import {
   EMAIL_INGEST_PERMANENT_ERROR,
@@ -25,7 +32,8 @@ import {
   normalizeMessageId,
   senderAllowed,
 } from "./email-intake.js";
-import { type EmailIntakeRow, type TaskRowSql, toEmailIntake } from "./rows.js";
+import { type EmailIntakeRow, toEmailIntake } from "./rows.js";
+import { column, findAll, firstRow, scalar } from "./sql.js";
 import { applyAttachmentCreate, applyCommentCreate, applyTaskCreate } from "./task-mutations.js";
 import { type Turn, toActor } from "./turn.js";
 
@@ -44,10 +52,7 @@ const permanentEmailError = (detail: string): Error =>
 
 /** Every list's intake, by alias. Holds sender allowlists: the Worker admin-gates it. */
 export function listEmailIntakes(sql: SqlStorage): EmailIntake[] {
-  return sql
-    .exec<EmailIntakeRow>(`SELECT ${EMAIL_INTAKE_COLUMNS} FROM email_intakes ORDER BY alias`)
-    .toArray()
-    .map(toEmailIntake);
+  return findAll(sql, toEmailIntake, `SELECT ${EMAIL_INTAKE_COLUMNS} FROM email_intakes ORDER BY alias`);
 }
 
 /**
@@ -87,15 +92,14 @@ export function setEmailIntake(
 
     // Checked in code so the caller gets the holder's name, not a constraint
     // code; the UNIQUE on email_intakes.alias is the backstop.
-    const holder = sql
-      .exec<{ list_id: string; name: string | null }>(
-        `SELECT e.list_id AS list_id, l.name AS name
-         FROM email_intakes e LEFT JOIN lists l ON l.id = e.list_id
-         WHERE e.alias = ? AND e.list_id != ?`,
-        alias,
-        list.id
-      )
-      .toArray()[0];
+    const holder = firstRow<{ list_id: string; name: string | null }>(
+      sql,
+      `SELECT e.list_id AS list_id, l.name AS name
+       FROM email_intakes e LEFT JOIN lists l ON l.id = e.list_id
+       WHERE e.alias = ? AND e.list_id != ?`,
+      alias,
+      list.id
+    );
     if (holder) {
       throw new Error(
         `Email alias "${alias}" is already used by list ${holder.list_id}` +
@@ -187,7 +191,7 @@ export function ingestEmail(
       const comment = applyCommentCreate(host, t, { taskId: thread.id, body: input.commentBody });
       for (const a of input.attachments) applyAttachmentCreate(host, t, { ...a, taskId: thread.id });
       recordEmailMessage(sql, t, { ...message, taskId: thread.id, commentId: comment.id });
-      return { status: "commented", taskId: thread.id, commentId: comment.id, listId: thread.list_id };
+      return { status: "commented", taskId: thread.id, commentId: comment.id, listId: thread.listId };
     }
 
     requireEmailWritable(sql, t.actor, "list", listId);
@@ -204,8 +208,8 @@ export function ingestEmail(
   // As in runTaskTurn: an automation in the same turn may have moved the
   // task, and the caller should hear where it actually landed.
   if (result.status === "created" || result.status === "commented") {
-    const row = taskRow(host.sql, result.taskId);
-    if (row !== null) return { ...result, listId: row.list_id };
+    const landed = findTask(host.sql, result.taskId);
+    if (landed !== null) return { ...result, listId: landed.listId };
   }
   return result;
 }
@@ -226,15 +230,14 @@ function runEmailIntakeCheck(
   messageId: string,
   now: number
 ): EmailIntakeCheck {
-  const intake = sql
-    .exec<EmailIntakeRow & { list_archived: number | null }>(
-      `SELECT e.list_id AS list_id, e.alias AS alias, e.allowed_senders AS allowed_senders,
-              e.created_at AS created_at, e.updated_at AS updated_at, l.archived AS list_archived
-       FROM email_intakes e LEFT JOIN lists l ON l.id = e.list_id
-       WHERE e.alias = ?`,
-      alias
-    )
-    .toArray()[0];
+  const intake = firstRow<EmailIntakeRow & { list_archived: number | null }>(
+    sql,
+    `SELECT e.list_id AS list_id, e.alias AS alias, e.allowed_senders AS allowed_senders,
+            e.created_at AS created_at, e.updated_at AS updated_at, l.archived AS list_archived
+     FROM email_intakes e LEFT JOIN lists l ON l.id = e.list_id
+     WHERE e.alias = ?`,
+    alias
+  );
   // `list_archived` is null when the list row is gone. Either way the
   // sender hears the same thing as for an alias that never existed.
   if (!intake || intake.list_archived !== 0) return { status: "unknown_alias" };
@@ -242,24 +245,28 @@ function runEmailIntakeCheck(
     return { status: "sender_not_allowed" };
   }
   const listId = intake.list_id;
-  const prior = sql
-    .exec<{ task_id: string }>(
-      "SELECT task_id FROM email_messages WHERE message_id = ? AND list_id = ?",
-      messageId,
-      listId
-    )
-    .toArray()[0];
-  if (prior) return { status: "duplicate", taskId: prior.task_id };
-  const since = now - EMAIL_RATE_WINDOW_MS;
-  const fromSender = sql
-    .exec<{ n: number }>("SELECT COUNT(*) AS n FROM email_messages WHERE sender = ? AND received_at > ?", sender, since)
-    .one().n;
-  if (fromSender >= EMAIL_INTAKE_HOURLY_LIMIT) return { status: "rate_limited" };
-  const toList = sql
-    .exec<{ n: number }>("SELECT COUNT(*) AS n FROM email_messages WHERE list_id = ? AND received_at > ?", listId, since)
-    .one().n;
-  if (toList >= EMAIL_INTAKE_LIST_HOURLY_LIMIT) return { status: "rate_limited" };
+  const priorTaskId = filedTaskId(sql, messageId, listId);
+  if (priorTaskId !== undefined) return { status: "duplicate", taskId: priorTaskId };
+  const received = (column: "sender" | "list_id", value: string): number =>
+    scalar(
+      sql,
+      `SELECT COUNT(*) FROM email_messages WHERE ${column} = ? AND received_at > ?`,
+      value,
+      now - EMAIL_RATE_WINDOW_MS
+    );
+  if (received("sender", sender) >= EMAIL_INTAKE_HOURLY_LIMIT) return { status: "rate_limited" };
+  if (received("list_id", listId) >= EMAIL_INTAKE_LIST_HOURLY_LIMIT) return { status: "rate_limited" };
   return { status: "ok", listId };
+}
+
+/** The task one list filed a message under, if it has seen that Message-ID. */
+function filedTaskId(sql: SqlStorage, messageId: string, listId: string): string | undefined {
+  return column(
+    sql,
+    "SELECT task_id FROM email_messages WHERE message_id = ? AND list_id = ?",
+    messageId,
+    listId
+  )[0];
 }
 
 /**
@@ -270,23 +277,12 @@ function runEmailIntakeCheck(
  * removed and later given to another list can't carry that list's mail onto
  * the tickets the alias opened before.
  */
-function emailThreadTask(
-  sql: SqlStorage,
-  listId: string,
-  referenceIds: readonly string[]
-): TaskRowSql | null {
+function emailThreadTask(sql: SqlStorage, listId: string, referenceIds: readonly string[]): Task | null {
   for (const raw of referenceIds.slice(0, EMAIL_THREAD_REFERENCE_LIMIT)) {
     const ref = normalizeMessageId(raw);
-    if (ref === null) continue;
-    const prior = sql
-      .exec<{ task_id: string }>(
-        "SELECT task_id FROM email_messages WHERE message_id = ? AND list_id = ?",
-        ref,
-        listId
-      )
-      .toArray()[0];
-    const row = prior ? taskRow(sql, prior.task_id) : null;
-    if (row !== null) return row;
+    const taskId = ref === null ? undefined : filedTaskId(sql, ref, listId);
+    const task = taskId === undefined ? null : findTask(sql, taskId);
+    if (task !== null) return task;
   }
   return null;
 }
@@ -312,10 +308,7 @@ function requireFreshAttachmentIds(
 ): void {
   const seen = new Set<string>();
   for (const a of attachments) {
-    const taken =
-      seen.has(a.id) ||
-      sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM attachments WHERE id = ?", a.id).one().n > 0;
-    if (taken) throw permanentEmailError(`attachment id ${a.id} is already in use.`);
+    if (seen.has(a.id) || getAttachment(sql, a.id) !== null) throw permanentEmailError(`attachment id ${a.id} is already in use.`);
     seen.add(a.id);
   }
 }
@@ -324,7 +317,7 @@ function requireFreshAttachmentIds(
 function recordEmailMessage(
   sql: SqlStorage,
   t: Turn,
-  m: {
+  { taskId, ...message }: {
     messageId: string;
     listId: string;
     alias: string;
@@ -337,23 +330,16 @@ function recordEmailMessage(
   sql.exec(
     `INSERT INTO email_messages (message_id, list_id, alias, task_id, comment_id, sender, received_at, authenticated)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    m.messageId,
-    m.listId,
-    m.alias,
-    m.taskId,
-    m.commentId,
-    m.sender,
+    message.messageId,
+    message.listId,
+    message.alias,
+    taskId,
+    message.commentId,
+    message.sender,
     t.now,
-    m.authenticated ? 1 : 0
+    Number(message.authenticated)
   );
   // The task/comment audit rows name the actor the Worker passed; this one
   // records who actually wrote in, and whether Cloudflare vouched for them.
-  t.audit("email.ingest", m.taskId, {
-    listId: m.listId,
-    alias: m.alias,
-    sender: m.sender,
-    authenticated: m.authenticated,
-    messageId: m.messageId,
-    commentId: m.commentId,
-  });
+  t.audit("email.ingest", taskId, message);
 }

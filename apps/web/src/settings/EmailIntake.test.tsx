@@ -1,31 +1,12 @@
 // @vitest-environment happy-dom
 import { act } from "preact/test-utils";
-import { render } from "preact";
-import type { EmailIntake, List, Space, User } from "@flow/shared";
+import type { EmailIntake, User } from "@flow/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Settings } from "./index.js";
 import { parseSenders } from "./EmailIntake.js";
 import { activeTab } from "./route.js";
-import { lists, me, spaces, users } from "../store/index.js";
-
-const OWNER: User = {
-  id: "us_owner",
-  email: "owner@example.com",
-  name: "Owner",
-  role: "owner",
-  deactivated: false,
-  createdAt: 0,
-};
-
-const MEMBER: User = { ...OWNER, id: "us_member", email: "member@example.com", name: "Member", role: "member" };
-
-function space(id: string, name: string, position: number, archived = false): Space {
-  return { id, name, color: null, position, archived, visibility: "workspace", createdAt: 0 };
-}
-
-function list(id: string, spaceId: string, name: string, position: number, archived = false): List {
-  return { id, spaceId, name, position, archived, statuses: [], inboundToken: null, createdAt: 0 };
-}
+import { lists, me, spaces } from "../store/index.js";
+import { AVERY, BLAKE, fakeList, fakeSpace, mountEach, root, show } from "../shell/testkit.js";
 
 const DOMAIN = "tickets.example.com";
 
@@ -40,15 +21,7 @@ const ACME: EmailIntake = {
 type Handler = (body: unknown) => Response;
 type Call = { method: string; url: string; body: unknown };
 
-let root: HTMLDivElement;
 let calls: Call[];
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
-}
 
 /** Routes by "METHOD /path". Anything unlisted gets sane defaults so the
  *  webhook panel beside the intake section loads quietly. */
@@ -64,11 +37,11 @@ function mockApi(overrides: Record<string, Handler> = {}): void {
       const key = `${method} ${url}`;
       const handler = overrides[key];
       if (handler) return handler(body);
-      if (key === "GET /api/email-intakes") return json({ domain: DOMAIN, intakes: [ACME] });
+      if (key === "GET /api/email-intakes") return Response.json({ domain: DOMAIN, intakes: [ACME] });
       if (method === "GET" && url.startsWith("/api/lists/")) {
-        return json({ list: {}, inboundEnabled: false, tasks: [] });
+        return Response.json({ list: {}, inboundEnabled: false, tasks: [] });
       }
-      return json({ error: `unmocked ${key}` }, 404);
+      return Response.json({ error: `unmocked ${key}` }, { status: 404 });
     })
   );
 }
@@ -77,7 +50,7 @@ function mockApi(overrides: Record<string, Handler> = {}): void {
 function echoPut(listId: string): Handler {
   return (body) => {
     const input = body as { alias: string; allowedSenders: string[] };
-    return json({ intake: { listId, ...input, createdAt: 2, updatedAt: 2 } });
+    return Response.json({ intake: { listId, ...input, createdAt: 2, updatedAt: 2 } });
   };
 }
 
@@ -92,9 +65,7 @@ async function settle(): Promise<void> {
 async function renderInbound(user: User): Promise<void> {
   me.value = user;
   activeTab.value = "inbound";
-  act(() => {
-    render(<Settings />, root);
-  });
+  show(<Settings />);
   await settle();
 }
 
@@ -131,27 +102,39 @@ function putCalls(): Call[] {
   return calls.filter((c) => c.method === "PUT");
 }
 
+/** Opens the add form and fills it in for Front desk, the one list on offer. */
+async function fillAddForm(alias: string, senders: string): Promise<void> {
+  await click(button("Add address"));
+  const select = field<HTMLSelectElement>("form select");
+  // Acme already has an address; Retired is archived; Buried sits in an
+  // archived space. Front desk is the only real choice.
+  const offered = Array.from(select.options, (o) => o.value).filter((v) => v !== "");
+  expect(offered).toEqual(["li_front"]);
+
+  act(() => {
+    select.value = "li_front";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  typeInto(field<HTMLInputElement>('form input[aria-label="Alias"]'), alias);
+  typeInto(field<HTMLTextAreaElement>("form textarea"), senders);
+}
+
+mountEach();
+
 beforeEach(() => {
-  root = document.createElement("div");
-  document.body.append(root);
-  spaces.value = [space("sp_clinic", "Clinical", 0), space("sp_old", "Old stuff", 1, true)];
-  lists.value = [
-    list("li_acme", "sp_clinic", "Acme", 0),
-    list("li_front", "sp_clinic", "Front desk", 1),
-    list("li_retired", "sp_clinic", "Retired", 2, true),
-    list("li_buried", "sp_old", "Buried", 0),
+  spaces.value = [
+    fakeSpace({ id: "sp_clinic", name: "Clinical" }),
+    fakeSpace({ id: "sp_old", name: "Old stuff", position: 1, archived: true }),
   ];
-  users.value = [OWNER, MEMBER];
+  lists.value = [
+    fakeList({ id: "li_acme", spaceId: "sp_clinic", name: "Acme" }),
+    fakeList({ id: "li_front", spaceId: "sp_clinic", name: "Front desk", position: 1 }),
+    fakeList({ id: "li_retired", spaceId: "sp_clinic", name: "Retired", position: 2, archived: true }),
+    fakeList({ id: "li_buried", spaceId: "sp_old", name: "Buried" }),
+  ];
 });
 
 afterEach(() => {
-  act(() => {
-    render(null, root);
-  });
-  document.body.innerHTML = "";
-  me.value = null;
-  lists.value = [];
-  spaces.value = [];
   vi.unstubAllGlobals();
 });
 
@@ -164,7 +147,7 @@ describe("parseSenders", () => {
 describe("Email intake settings", () => {
   it("lists each intake with its list, full address and allowed senders", async () => {
     mockApi();
-    await renderInbound(OWNER);
+    await renderInbound(AVERY);
 
     const text = root.textContent ?? "";
     expect(text).toContain("Email intake");
@@ -176,8 +159,8 @@ describe("Email intake settings", () => {
   });
 
   it("shows the bare alias and a note when no intake domain is configured", async () => {
-    mockApi({ "GET /api/email-intakes": () => json({ domain: null, intakes: [ACME] }) });
-    await renderInbound(OWNER);
+    mockApi({ "GET /api/email-intakes": () => Response.json({ domain: null, intakes: [ACME] }) });
+    await renderInbound(AVERY);
 
     const text = root.textContent ?? "";
     expect(text).toContain("intake domain isn't configured");
@@ -187,8 +170,8 @@ describe("Email intake settings", () => {
   });
 
   it("shows the load error with a retry", async () => {
-    mockApi({ "GET /api/email-intakes": () => json({ error: "Workspace unavailable" }, 500) });
-    await renderInbound(OWNER);
+    mockApi({ "GET /api/email-intakes": () => Response.json({ error: "Workspace unavailable" }, { status: 500 }) });
+    await renderInbound(AVERY);
 
     expect(root.textContent).toContain("Workspace unavailable");
     expect(button("Retry")).toBeTruthy();
@@ -196,23 +179,8 @@ describe("Email intake settings", () => {
 
   it("adds an intake with a trimmed payload, offering only eligible lists", async () => {
     mockApi({ "PUT /api/lists/li_front/email-intake": echoPut("li_front") });
-    await renderInbound(OWNER);
-    await click(button("Add address"));
-
-    // Acme already has an address; Retired is archived; Buried sits in an
-    // archived space. Front desk is the only real choice.
-    const select = field<HTMLSelectElement>("form select");
-    const offered = Array.from(select.querySelectorAll("option"))
-      .map((o) => o.value)
-      .filter((v) => v !== "");
-    expect(offered).toEqual(["li_front"]);
-
-    act(() => {
-      select.value = "li_front";
-      select.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    typeInto(field<HTMLInputElement>('form input[aria-label="Alias"]'), "  front-desk  ");
-    typeInto(field<HTMLTextAreaElement>("form textarea"), "  pat@clinic.example \n\n   @clinic.org\n  ");
+    await renderInbound(AVERY);
+    await fillAddForm("  front-desk  ", "  pat@clinic.example \n\n   @clinic.org\n  ");
     await click(button("Save"));
 
     expect(putCalls()).toEqual([
@@ -229,7 +197,7 @@ describe("Email intake settings", () => {
 
   it("edits an intake with a trimmed payload", async () => {
     mockApi({ "PUT /api/lists/li_acme/email-intake": echoPut("li_acme") });
-    await renderInbound(OWNER);
+    await renderInbound(AVERY);
     await click(button("Edit the email intake for Clinical / Acme"));
 
     expect(field<HTMLInputElement>('form input[aria-label="Alias"]').value).toBe("acme");
@@ -252,17 +220,9 @@ describe("Email intake settings", () => {
 
   it("shows the server's 422 message inline and keeps the form open", async () => {
     const message = "That alias is already used by another list.";
-    mockApi({ "PUT /api/lists/li_front/email-intake": () => json({ error: message }, 422) });
-    await renderInbound(OWNER);
-    await click(button("Add address"));
-
-    const select = field<HTMLSelectElement>("form select");
-    act(() => {
-      select.value = "li_front";
-      select.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    typeInto(field<HTMLInputElement>('form input[aria-label="Alias"]'), "acme");
-    typeInto(field<HTMLTextAreaElement>("form textarea"), "pat@clinic.example");
+    mockApi({ "PUT /api/lists/li_front/email-intake": () => Response.json({ error: message }, { status: 422 }) });
+    await renderInbound(AVERY);
+    await fillAddForm("acme", "pat@clinic.example");
     await click(button("Save"));
 
     expect(putCalls()).toHaveLength(1);
@@ -271,8 +231,8 @@ describe("Email intake settings", () => {
   });
 
   it("removes an intake only after the confirm step", async () => {
-    mockApi({ "DELETE /api/lists/li_acme/email-intake": () => json({ ok: true }) });
-    await renderInbound(OWNER);
+    mockApi({ "DELETE /api/lists/li_acme/email-intake": () => Response.json({ ok: true }) });
+    await renderInbound(AVERY);
 
     await click(button("Remove the email intake for Clinical / Acme"));
     expect(calls.some((c) => c.method === "DELETE")).toBe(false);
@@ -288,7 +248,7 @@ describe("Email intake settings", () => {
 
   it("is neither shown to nor fetched for a member", async () => {
     mockApi();
-    await renderInbound(MEMBER);
+    await renderInbound(BLAKE);
 
     // The webhook panel still renders for them; only the intake section is gone.
     expect(root.textContent).toContain("This is how outside systems file work into Flow");

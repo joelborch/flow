@@ -1,28 +1,23 @@
 // The slide-over task detail. Fields read live from the
-// store (so a delta from anyone else lands here); comments and attachments are
-// panel-local because the store doesn't carry them.
-import { useCallback, useEffect, useRef, useState } from "preact/hooks";
-import type { Attachment, BoardTask, TaskDetail } from "@flow/shared";
-import { addComment, comments as commentStore, deleteTask, fetchTaskDetail, updateTask } from "../store/index.js";
+// store (so a delta from anyone else lands here); attachments are panel-local
+// because the store doesn't carry them.
+import { useEffect, useRef, useState } from "preact/hooks";
+import type { Attachment, TaskDetail } from "@flow/shared";
+import { addComment, comments as commentStore, deleteTask, fetchTaskDetail, type StoreTask } from "../store/index.js";
 import { listById, spaceOfList, taskById } from "../shell/data.js";
 import { formatDateTime } from "../shell/format.js";
 import { panelFocus } from "../shell/nav.js";
+import { uploadAttachment } from "../lib/api.js";
 import { titleLink } from "../lib/title-link.js";
 import { toast } from "../lib/toast.js";
-import { Button, ChevronDown, ChevronRight, Dots, ExternalLink, Menu, MenuItem, X, useDialogFocus } from "../shell/ui.js";
-import {
-  AssigneePicker, BlockedNoteField, DuePicker, PriorityPicker, PropertyRow, SnoozeBanner,
-  SnoozePicker, StatusPicker, TagEditor, WaitingOnPicker,
-} from "./fields.js";
+import { Button, Dots, ExternalLink, Menu, MenuItem, X, useDialogFocus } from "../shell/ui.js";
+import { edit, MenuAction, SnoozeBanner, TaskProperties, useDraft } from "./fields.js";
 import { Description } from "./Description.js";
 import { HandoffStrip } from "./HandoffStrip.js";
 import { Subtasks } from "./Subtasks.js";
 import { Comments, CommentComposer } from "./Comments.js";
 import { Attachments } from "./Attachments.js";
-import { uploadAttachment } from "./api.js";
 import { useAutogrow } from "./autogrow.js";
-
-const MORE_FIELDS_KEY = "flow.panel.moreFields";
 
 /**
  * Actions on the task itself. Delete is permanent on the server (the task, its
@@ -50,35 +45,25 @@ function TaskMenu({ taskId, onDeleted }: { taskId: string; onDeleted: () => void
     >
       {(close) => (
         <div>
-          <MenuItem
-            onClick={() => {
-              close();
-              copy(`${location.origin}/t/${taskId}`, "Link copied");
-            }}
-          >
+          <MenuAction close={close} run={() => copy(`${location.origin}/t/${taskId}`, "Link copied")}>
             Copy link
-          </MenuItem>
-          <MenuItem
-            onClick={() => {
-              close();
-              copy(taskId, "Task ID copied");
-            }}
-          >
+          </MenuAction>
+          <MenuAction close={close} run={() => copy(taskId, "Task ID copied")}>
             Copy task ID
-          </MenuItem>
+          </MenuAction>
           <div class="my-1 h-px bg-line" />
           {confirming ? (
-            <MenuItem
+            <MenuAction
               danger
-              onClick={() => {
-                close();
+              close={close}
+              run={() => {
                 setConfirming(false);
                 onDeleted();
                 void deleteTask(taskId).then(() => toast("Task deleted"));
               }}
             >
               Delete for good — no undo
-            </MenuItem>
+            </MenuAction>
           ) : (
             <MenuItem danger onClick={() => setConfirming(true)}>
               Delete task…
@@ -90,86 +75,44 @@ function TaskMenu({ taskId, onDeleted }: { taskId: string; onDeleted: () => void
   );
 }
 
-function readMoreFieldsPref(): boolean {
-  try {
-    return localStorage.getItem(MORE_FIELDS_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
 function useAttachmentUpload(taskId: string) {
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [uploading, setUploading] = useState<string[]>([]);
   const [uploadError, setUploadError] = useState<string | null>(null);
 
-  const upload = useCallback(
-    async (files: File[]) => {
-      if (files.length === 0) return;
-      setUploadError(null);
-      setUploading((prev) => [...prev, ...files.map((f) => f.name)]);
-      for (const file of files) {
-        try {
-          const created = await uploadAttachment(taskId, file);
-          setAttachments((prev) => (prev.some((a) => a.id === created.id) ? prev : [...prev, created]));
-        } catch (e) {
-          setUploadError(e instanceof Error ? `${file.name}: ${e.message}` : `${file.name} did not upload.`);
-        } finally {
-          setUploading((prev) => {
-            const i = prev.indexOf(file.name);
-            return i === -1 ? prev : [...prev.slice(0, i), ...prev.slice(i + 1)];
-          });
-        }
+  const upload = async (files: File[]) => {
+    if (files.length === 0) return;
+    setUploadError(null);
+    setUploading((prev) => [...prev, ...files.map((f) => f.name)]);
+    for (const file of files) {
+      try {
+        const created = await uploadAttachment(taskId, file);
+        setAttachments((prev) => (prev.some((a) => a.id === created.id) ? prev : [...prev, created]));
+      } catch (e) {
+        setUploadError(`${file.name}: ${(e as Error).message}`);
       }
-    },
-    [taskId]
-  );
+      // One entry only: two files can share a name.
+      setUploading((prev) => prev.filter((_, i) => i !== prev.indexOf(file.name)));
+    }
+  };
 
-  return { attachments, setAttachments, uploading, uploadError, setUploadError, upload };
+  return { attachments, setAttachments, uploading, uploadError, upload };
 }
 
-function TaskTitleEditor({ task }: { task: BoardTask }) {
-  const [titleDraft, setTitleDraft] = useState(task.title);
-  const [titleFocused, setTitleFocused] = useState(false);
-  const titleRef = useRef<HTMLTextAreaElement>(null);
-  useAutogrow(titleRef, titleDraft, { min: 32 });
-
-  useEffect(() => {
-    if (!titleFocused) setTitleDraft(task.title);
-  }, [task.title, titleFocused]);
-
-  const saveTitle = () => {
-    setTitleFocused(false);
-    const next = titleDraft.trim();
-    if (next === "" || next === task.title) {
-      setTitleDraft(task.title);
-      return;
-    }
-    void updateTask({ taskId: task.id, title: next });
-  };
+function TaskTitleEditor({ task }: { task: StoreTask }) {
+  const ref = useRef<HTMLTextAreaElement>(null);
+  const draft = useDraft(task.title, (title) => {
+    if (title !== "") edit(task, { title });
+  });
+  useAutogrow(ref, draft.value, 32);
 
   return (
     <>
       <textarea
-        ref={titleRef}
+        ref={ref}
         rows={1}
-        value={titleDraft}
+        {...draft}
         aria-label="Task title"
-        onFocus={() => setTitleFocused(true)}
-        onInput={(e) => setTitleDraft((e.currentTarget as HTMLTextAreaElement).value)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") {
-            e.preventDefault();
-            (e.currentTarget as HTMLTextAreaElement).blur();
-          } else if (e.key === "Escape") {
-            e.preventDefault();
-            e.stopPropagation();
-            setTitleDraft(task.title);
-            setTitleFocused(false);
-            (e.currentTarget as HTMLTextAreaElement).blur();
-          }
-        }}
-        onBlur={saveTitle}
         class="-mx-2 block w-[calc(100%+1rem)] resize-none overflow-hidden rounded-lg bg-transparent px-2 py-0.5 text-[19px] font-semibold leading-[1.3] tracking-[-0.018em] text-text transition-colors hover:bg-raised focus:bg-surface focus:outline-none focus:ring-2 focus:ring-accent/25 sm:text-[22px] sm:leading-[1.28] sm:tracking-[-0.021em]"
       />
       <TitleLinkRow title={task.title} />
@@ -177,144 +120,51 @@ function TaskTitleEditor({ task }: { task: BoardTask }) {
   );
 }
 
-function TaskProperties({
-  task,
-  moreFields,
-  onToggleMore,
-}: {
-  task: BoardTask;
-  moreFields: boolean;
-  onToggleMore: () => void;
-}) {
-  const anySecondaryEmpty =
-    task.priority === null || task.tags.length === 0 || task.snoozedUntil === null || task.blockedNote === null;
+function TaskPanelEmptyBody({ loading, onRetry }: { loading: boolean; onRetry: () => void }) {
   return (
-    <div class="mt-4 space-y-0.5">
-      <PropertyRow label="Status">
-        <StatusPicker task={task} />
-      </PropertyRow>
-      <PropertyRow label="Assignee">
-        <AssigneePicker task={task} />
-      </PropertyRow>
-      <PropertyRow label="Turn">
-        <WaitingOnPicker task={task} />
-      </PropertyRow>
-      <PropertyRow label="Due">
-        <DuePicker task={task} />
-      </PropertyRow>
-      {/* The four above are what people set every day. These four
-          show when they hold a value, and the rest wait behind
-          "More fields" so the panel opens on the task, not a form. */}
-      {(moreFields || task.priority !== null) && (
-        <PropertyRow label="Priority">
-          <PriorityPicker task={task} />
-        </PropertyRow>
-      )}
-      {(moreFields || task.tags.length > 0) && (
-        <PropertyRow label="Tags">
-          <TagEditor task={task} />
-        </PropertyRow>
-      )}
-      {(moreFields || task.snoozedUntil !== null) && (
-        <PropertyRow label="Snooze">
-          <SnoozePicker task={task} />
-        </PropertyRow>
-      )}
-      {(moreFields || task.blockedNote !== null) && (
-        <PropertyRow label="Blocked on">
-          <BlockedNoteField task={task} />
-        </PropertyRow>
-      )}
-      {(moreFields || anySecondaryEmpty) && (
-        <button
-          type="button"
-          onClick={onToggleMore}
-          aria-expanded={moreFields}
-          class="mt-1 inline-flex items-center gap-1 rounded-md px-1 py-1 text-[12px] font-medium text-muted transition-colors hover:bg-bg hover:text-text"
-        >
-          {moreFields ? <ChevronDown class="h-3 w-3" /> : <ChevronRight class="h-3 w-3" />}
-          {moreFields ? "Fewer fields" : "More fields"}
-        </button>
-      )}
-    </div>
-  );
-}
-
-function TaskPanelEmptyBody({
-  loading,
-  loadError,
-  onRetry,
-}: {
-  loading: boolean;
-  loadError: string | null;
-  onRetry: () => void;
-}) {
-  if (loading) {
-    return (
-      <div class="px-4 py-8 sm:px-6">
+    <div class="px-4 py-8 sm:px-6">
+      {loading ? (
         <div class="space-y-3">
           <div class="h-6 w-2/3 animate-pulse rounded bg-bg" />
           <div class="h-3 w-1/3 animate-pulse rounded bg-bg" />
           <div class="h-24 w-full animate-pulse rounded bg-bg" />
         </div>
-      </div>
-    );
-  }
-  return (
-    <div class="px-4 py-8 sm:px-6">
-      <p class="text-[14px] text-text">{loadError ?? "That task could not be loaded."}</p>
-      <div class="mt-3">
-        <Button onClick={onRetry}>Try again</Button>
-      </div>
+      ) : (
+        <>
+          <p class="text-[14px] text-text">That task could not be loaded.</p>
+          <div class="mt-3">
+            <Button onClick={onRetry}>Try again</Button>
+          </div>
+        </>
+      )}
     </div>
   );
 }
 
+/** Mounted fresh for each task (the shell keys it by id), so nothing here resets on a change of `taskId`. */
 export function TaskPanel({ taskId, onClose }: { taskId: string; onClose: () => void }) {
-  // Remembered per browser: someone who always wants every field sees them.
-  const [moreFields, setMoreFields] = useState(readMoreFieldsPref);
-  const toggleMoreFields = () =>
-    setMoreFields((open) => {
-      try {
-        localStorage.setItem(MORE_FIELDS_KEY, open ? "0" : "1");
-      } catch {
-        // Private windows can refuse storage; the toggle still works for this visit.
-      }
-      return !open;
-    });
   const [detail, setDetail] = useState<TaskDetail | null>(null);
   const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const { attachments, setAttachments, uploading, uploadError, setUploadError, upload } = useAttachmentUpload(taskId);
+  const { attachments, setAttachments, uploading, uploadError, upload } = useAttachmentUpload(taskId);
   const [dragging, setDragging] = useState(false);
   const dragDepth = useRef(0);
   const panelRef = useRef<HTMLDivElement>(null);
   useDialogFocus(panelRef);
 
   // --- load ---------------------------------------------------------------
-  const load = useCallback(async () => {
+  const load = async () => {
     setLoading(true);
-    setLoadError(null);
-    try {
-      // fetchTaskDetail merges subtasks and comments into the store, so those
-      // two stay live from here on; attachments are ours to hold.
-      const d = await fetchTaskDetail(taskId);
-      setDetail(d);
-      setAttachments(d?.attachments ?? []);
-      if (!d && !taskById(taskId)) setLoadError("That task could not be loaded.");
-    } catch (e) {
-      setLoadError(e instanceof Error ? e.message : "That task could not be loaded.");
-    } finally {
-      setLoading(false);
-    }
-  }, [taskId, setAttachments]);
+    // fetchTaskDetail merges subtasks and comments into the store, so those
+    // two stay live from here on; attachments are ours to hold.
+    const loaded = await fetchTaskDetail(taskId);
+    setDetail(loaded);
+    setAttachments(loaded?.attachments ?? []);
+    setLoading(false);
+  };
 
   useEffect(() => {
-    setDetail(null);
-    setAttachments([]);
-    setUploadError(null);
     void load();
-  }, [load, setAttachments, setUploadError]);
+  }, []);
 
   // Escape closes. Menus and inline editors stop the key in the capture phase
   // first, so this only fires when nothing smaller is open.
@@ -346,9 +196,7 @@ export function TaskPanel({ taskId, onClose }: { taskId: string; onClose: () => 
   const thread = commentStore.value.get(taskId) ?? detail?.comments ?? [];
   const focusRequest = panelFocus.value;
   const composerFocusNonce =
-    focusRequest && focusRequest.taskId === taskId && focusRequest.target === "comment"
-      ? focusRequest.nonce
-      : undefined;
+    focusRequest?.taskId === taskId && focusRequest.target === "comment" ? focusRequest.nonce : undefined;
 
   return (
     <div class="fixed inset-0 z-50 h-[100dvh]">
@@ -404,24 +252,24 @@ export function TaskPanel({ taskId, onClose }: { taskId: string; onClose: () => 
         {/* body */}
         <div class="scroll-y min-h-0 flex-1 overflow-y-auto">
           {!task ? (
-            <TaskPanelEmptyBody loading={loading} loadError={loadError} onRetry={() => void load()} />
+            <TaskPanelEmptyBody loading={loading} onRetry={() => void load()} />
           ) : (
             <>
               <div class="px-4 pb-5 pt-4 sm:px-6 sm:pt-5">
                 <TaskTitleEditor task={task} />
                 <HandoffStrip task={task} />
                 <SnoozeBanner task={task} />
-                <TaskProperties task={task} moreFields={moreFields} onToggleMore={toggleMoreFields} />
+                <TaskProperties task={task} />
               </div>
 
               <div class="space-y-6 border-t border-line px-4 py-5 sm:space-y-7 sm:px-6 sm:py-6">
-                <Description key={task.id} task={task} />
+                <Description task={task} />
                 <Subtasks taskId={taskId} fallback={detail?.subtasks ?? []} />
                 <Attachments
                   attachments={attachments}
                   uploading={uploading}
                   error={uploadError}
-                  onPick={(files) => void upload(files)}
+                  onPick={upload}
                 />
               </div>
 
@@ -448,8 +296,6 @@ export function TaskPanel({ taskId, onClose }: { taskId: string; onClose: () => 
     </div>
   );
 }
-
-export default TaskPanel;
 
 /** A title that is (or contains) a link gets a real, focusable way to open it. */
 function TitleLinkRow({ title }: { title: string }) {

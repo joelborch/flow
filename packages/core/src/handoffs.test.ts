@@ -12,10 +12,12 @@ import {
 import { type TaskRowSql, toComment, toHandoff } from "./rows.js";
 
 const ALL = HandoffState.options;
-const recipient: HandoffRoles = { recipient: true, requester: false, privileged: false };
-const requester: HandoffRoles = { recipient: false, requester: true, privileged: false };
-const admin: HandoffRoles = { recipient: false, requester: false, privileged: true };
+const TERMINAL = ["done", "declined"] as const;
+
 const outsider: HandoffRoles = { recipient: false, requester: false, privileged: false };
+const recipient = { ...outsider, recipient: true };
+const requester = { ...outsider, requester: true };
+const admin = { ...outsider, privileged: true };
 
 describe("decideHandoffState", () => {
   it("lets the recipient and owners/admins set any state from any state", () => {
@@ -36,14 +38,21 @@ describe("decideHandoffState", () => {
     }
   });
 
+  it("lets the requester withdraw an open handoff but not a finished one", () => {
+    for (const state of OPEN_HANDOFF_STATES) {
+      expect(decideHandoffState(state, "declined", false, requester)).toEqual({ ok: true, next: "declined" });
+    }
+    for (const state of TERMINAL) {
+      expect(decideHandoffState(state, "declined", false, requester)).toEqual({ ok: false, reason: "requester_state" });
+    }
+  });
+
   it("moves needs_input to working on a requester's message, and only then", () => {
     expect(decideHandoffState("needs_input", undefined, true, requester)).toEqual({ ok: true, next: "working" });
-    expect(decideHandoffState("needs_input", undefined, true, recipient)).toEqual({ ok: true, next: "needs_input" });
-    expect(decideHandoffState("needs_input", undefined, true, admin)).toEqual({ ok: true, next: "needs_input" });
     // Someone who is both (a reassigned handoff) is answering their own question.
-    expect(
-      decideHandoffState("needs_input", undefined, true, { recipient: true, requester: true, privileged: false })
-    ).toEqual({ ok: true, next: "needs_input" });
+    for (const roles of [recipient, admin, { ...recipient, requester: true }]) {
+      expect(decideHandoffState("needs_input", undefined, true, roles)).toEqual({ ok: true, next: "needs_input" });
+    }
     for (const current of ALL.filter((s) => s !== "needs_input")) {
       expect(decideHandoffState(current, undefined, true, requester)).toEqual({ ok: true, next: current });
     }
@@ -55,7 +64,7 @@ describe("decideHandoffState", () => {
   });
 
   it("treats a privileged requester as able to set any state", () => {
-    const both: HandoffRoles = { recipient: false, requester: true, privileged: true };
+    const both = { ...requester, privileged: true };
     expect(decideHandoffState("requested", "done", false, both)).toEqual({ ok: true, next: "done" });
   });
 });
@@ -72,7 +81,7 @@ describe("handoffStatusMove", () => {
   });
 
   it("agrees with isTerminalHandoffState", () => {
-    expect(ALL.filter(isTerminalHandoffState)).toEqual(["done", "declined"]);
+    expect(ALL.filter(isTerminalHandoffState)).toEqual([...TERMINAL]);
     expect(ALL.filter((s) => !isTerminalHandoffState(s))).toEqual([...OPEN_HANDOFF_STATES]);
   });
 });
@@ -95,7 +104,7 @@ describe("handoffStateForStatusMove", () => {
       expect(handoffStateForStatusMove(state, false, true), state).toBe("done");
       expect(handoffStateForStatusMove(state, true, false), state).toBeNull();
     }
-    for (const state of ["done", "declined"] as const) {
+    for (const state of TERMINAL) {
       expect(handoffStateForStatusMove(state, true, false), state).toBe("working");
       expect(handoffStateForStatusMove(state, false, true), state).toBeNull();
     }
@@ -105,21 +114,6 @@ describe("handoffStateForStatusMove", () => {
     for (const state of ALL) {
       expect(handoffStateForStatusMove(state, false, false)).toBeNull();
       expect(handoffStateForStatusMove(state, true, true)).toBeNull();
-    }
-  });
-});
-
-describe("decideHandoffState: requester withdrawal", () => {
-  const requester: HandoffRoles = { recipient: false, requester: true, privileged: false };
-  it("allows declining an open handoff and refuses a finished one", () => {
-    for (const state of OPEN_HANDOFF_STATES) {
-      expect(decideHandoffState(state, "declined", false, requester)).toEqual({ ok: true, next: "declined" });
-    }
-    for (const state of ["done", "declined"] as const) {
-      expect(decideHandoffState(state, "declined", false, requester)).toEqual({
-        ok: false,
-        reason: "requester_state",
-      });
     }
   });
 });

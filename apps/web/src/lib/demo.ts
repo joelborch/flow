@@ -66,11 +66,6 @@ function hash(text: string): number {
   return h >>> 0;
 }
 
-/** Strip the " (12)" suffix the generator adds when it reuses a title. */
-function baseTitle(title: string): string {
-  return title.replace(/ \(\d+\)$/, "");
-}
-
 function comment(task: BoardTask, n: number, authorId: string, body: string, via: Comment["via"], at: number): Comment {
   return { id: `cm_demo_${task.id}_${n}`, taskId: task.id, authorId, body, createdAt: at, via, emailTo: null, emailStatus: null };
 }
@@ -98,7 +93,8 @@ function demoComments(task: BoardTask, users: User[]): Comment[] {
 
 /** A full TaskDetail for a sample task, so the task panel has something to show. */
 export function demoTaskDetail(task: BoardTask, subtasks: Subtask[], users: User[]): TaskDetail {
-  const description = DESCRIPTIONS[baseTitle(task.title)] ?? GENERIC_DESCRIPTION;
+  // The generator adds a " (12)" suffix when it reuses a title.
+  const description = DESCRIPTIONS[task.title.replace(/ \(\d+\)$/, "")] ?? GENERIC_DESCRIPTION;
   return {
     task: {
       ...task,
@@ -128,20 +124,13 @@ export function demoRequest(
   path: string,
   source: DemoSource
 ): { answered: true; value: unknown } | { answered: false } {
-  const url = new URL(path, "https://demo.invalid");
-  if (method === "GET") {
-    if (url.pathname === "/api/me") {
-      const user = source.users()[0];
-      if (user) return { answered: true, value: user };
-    }
-    const detail = /^\/api\/tasks\/([^/]+)$/.exec(url.pathname);
-    const commentsOf = /^\/api\/tasks\/([^/]+)\/comments$/.exec(url.pathname);
-    const taskId = detail?.[1] ?? commentsOf?.[1];
-    const task = taskId ? source.task(decodeURIComponent(taskId)) : undefined;
-    if (task) {
-      const full = demoTaskDetail(task, source.subtasks(task.id), source.users());
-      return { answered: true, value: commentsOf ? { comments: full.comments } : full };
-    }
-  }
-  return { answered: false };
+  if (method !== "GET") return { answered: false };
+  const { pathname } = new URL(path, "https://demo.invalid");
+  const users = source.users();
+  if (pathname === "/api/me" && users[0]) return { answered: true, value: users[0] };
+  const [, taskId, commentsOnly] = /^\/api\/tasks\/([^/]+)(\/comments)?$/.exec(pathname) ?? [];
+  const task = taskId && source.task(decodeURIComponent(taskId));
+  if (!task) return { answered: false };
+  const detail = demoTaskDetail(task, source.subtasks(task.id), users);
+  return { answered: true, value: commentsOnly ? { comments: detail.comments } : detail };
 }

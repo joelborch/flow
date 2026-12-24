@@ -1,13 +1,14 @@
-import { mergeNotificationPrefs, type Actor, type NotificationPref, type Task } from "@flow/shared";
+import { errorMessage, mergeNotificationPrefs, type Actor, type NotificationPref, type Task } from "@flow/shared";
 import { drainAutomations, loadTaskFacts } from "./automation-apply.js";
+import { taskUrl } from "./automation/template.js";
 import type { AutomationDelta, SideEffectPayload, TaskFacts } from "./automation/types.js";
 import {
   type WorkspaceHost,
+  findTask,
   hasRealEmail,
   markEmailReply,
   recordDeliveryFailure,
   spaceIdForDelta,
-  taskRow,
   userById,
 } from "./db-helpers.js";
 import {
@@ -17,30 +18,25 @@ import {
   readNotificationPrefs,
   recipientsFor,
   renderNotification,
-  taskUrl,
   writeNotificationPrefs,
 } from "./notifications.js";
 import { appHostname, isSandbox } from "./env.js";
-import { toTask } from "./rows.js";
+import { toSpaceVisibility } from "./rows.js";
 import { SIDE_EFFECTS_MESSAGE_BYTES, chunkSideEffects } from "./side-effect-size.js";
+import { column, scalar } from "./sql.js";
 import { getStatus } from "./statuses.js";
 import { Turn } from "./turn.js";
-import { canSeeSpace, isPrivilegedRole, isSpaceMember } from "./visibility.js";
+import { userSeesSpace } from "./visibility.js";
 import { broadcastDeltas, resyncForSpaceMoves } from "./ws.js";
 
 // =========================================================================
 // Mutation turns
 // =========================================================================
 
-export function executeTurn<T>(
-  host: WorkspaceHost,
-  actor: Actor,
-  fn: (t: Turn) => T,
-  silent = false
-): T {
+export function executeTurn<T>(host: WorkspaceHost, actor: Actor, fn: (t: Turn) => T): T {
   // Before anything is written, so a refused turn changes nothing.
   if (isSandbox(host.env)) host.sandboxWrites.take();
-  const t = new Turn(host.sql, actor, Date.now(), silent, (entity, entityId, taskId) =>
+  const t = new Turn(host.sql, actor, Date.now(), (entity, entityId, taskId) =>
     spaceIdForDelta(host.sql, entity, entityId, taskId)
   );
   const result = fn(t);
@@ -67,17 +63,12 @@ export function executeTurn<T>(
  */
 export function executeTaskTurn(host: WorkspaceHost, actor: Actor, fn: (t: Turn) => Task): Task {
   const before = host.runTurn(actor, fn);
-  const row = taskRow(host.sql, before.id);
-  return row === null ? before : toTask(row);
+  return findTask(host.sql, before.id) ?? before;
 }
 
 // =========================================================================
 // Notification preferences (per user, self-service via the REST layer)
 // =========================================================================
-
-export function getNotificationPrefs(sql: SqlStorage, userId: string): NotificationPref {
-  return readNotificationPrefs(sql, userId);
-}
 
 /** Merge the patch onto the user's current prefs and persist the full set. */
 export function setNotificationPrefs(
@@ -85,8 +76,7 @@ export function setNotificationPrefs(
   userId: string,
   patch: Partial<NotificationPref>
 ): NotificationPref {
-  const current = readNotificationPrefs(sql, userId);
-  const next = mergeNotificationPrefs({ ...current, ...patch });
+  const next = mergeNotificationPrefs({ ...readNotificationPrefs(sql, userId), ...patch });
   writeNotificationPrefs(sql, userId, next, Date.now());
   return next;
 }
@@ -96,89 +86,25 @@ export function setNotificationPrefs(
 //
 // Independent of automation rules: always-on per each recipient's prefs. Runs
 // after the automation drain so a rule-driven reassign/move/status change also
-// notifies. Silent (import) turns emit no deltas, so — like automations — this
-// never fires on import. A recipient is never emailed about their own action.
+// notifies. A recipient is never emailed about their own action.
 // =========================================================================
 
+/** One thing that happened to a task, as its email describes it. */
+interface Change {
+  kind: NotifyKind;
+  /** Who an assignment or a passed turn landed on. */
+  landedOn?: string | null;
+  statusName?: string;
+  commentBody?: string;
+}
+
 function drainNotifications(host: WorkspaceHost, t: Turn): void {
-  if (t.silent) return;
-  // Snapshot: notification enqueues never append deltas, but iterate a copy so
-  // the loop bound is fixed regardless.
-  for (const entry of [...t.entries]) {
+  for (const { delta } of t.entries) {
     try {
-      notifyForDelta(host, t, entry.delta);
+      notifyForDelta(host, t, delta);
     } catch (err) {
-      console.error("notification failed", entry.delta.entity, entry.delta.id, err);
+      console.error("notification failed", delta.entity, delta.id, err);
     }
-  }
-}
-
-function notifyTaskCreate(host: WorkspaceHost, t: Turn, delta: AutomationDelta): void {
-  const data = delta.data ?? {};
-  // Only handoffs: an ordinary task created with an assignee has never emailed
-  // anyone (assignment notifications ride the update path).
-  if (data["handoff"] == null) return;
-  const facts = loadTaskFacts(host.sql, delta.id);
-  if (facts === null) return;
-  const newAssigneeId = (data["assigneeId"] as string | null) ?? null;
-  for (const rid of recipientsFor("assigned", { assigneeId: null, creatorId: facts.task.createdBy, newAssigneeId }, delta.actorUserId)) {
-    sendNotification(host, t, "assigned", facts, rid, delta.actorUserId, {});
-  }
-}
-
-function notifyTaskUpdate(host: WorkspaceHost, t: Turn, delta: AutomationDelta): void {
-  const data = delta.data ?? {};
-  const facts = loadTaskFacts(host.sql, delta.id);
-  if (facts === null) return;
-  const actorId = delta.actorUserId;
-
-  if ("assigneeId" in data) {
-    const newAssigneeId = (data["assigneeId"] as string | null) ?? null;
-    for (const rid of recipientsFor("assigned", { assigneeId: null, creatorId: facts.task.createdBy, newAssigneeId }, actorId)) {
-      sendNotification(host, t, "assigned", facts, rid, actorId, {});
-    }
-  }
-  // The ball landing on someone tells them, unless the same change also
-  // assigned them (one email, not two) or the task is closed.
-  if ("waitingOn" in data && facts.task.closedAt === null) {
-    const newWaitingOn = (data["waitingOn"] as string | null) ?? null;
-    const alreadyTold = "assigneeId" in data && data["assigneeId"] === newWaitingOn;
-    if (!alreadyTold) {
-      const commentBody = turnCommentBody(t, delta.id, actorId);
-      for (const rid of recipientsFor("turn", { assigneeId: null, creatorId: facts.task.createdBy, newWaitingOn }, actorId)) {
-        sendNotification(host, t, "turn", facts, rid, actorId, commentBody === null ? {} : { commentBody });
-      }
-    }
-  }
-  if ("statusId" in data) {
-    const statusName = getStatus(host.sql, String(data["statusId"]))?.name ?? facts.statusName;
-    // Status ids are per-list: a cross-list move from "Done" to "Done" swaps
-    // the id but is not a status change anyone should be emailed about.
-    const prevStatusId = delta.prev?.["statusId"];
-    const prevName =
-      typeof prevStatusId === "string" ? getStatus(host.sql, prevStatusId)?.name : undefined;
-    if (prevName?.toLowerCase() !== statusName.toLowerCase()) {
-      for (const rid of recipientsFor("status", { assigneeId: facts.task.assigneeId, creatorId: facts.task.createdBy }, actorId)) {
-        sendNotification(host, t, "status", facts, rid, actorId, { statusName });
-      }
-    }
-  }
-}
-
-function notifyCommentCreate(host: WorkspaceHost, t: Turn, delta: AutomationDelta): void {
-  const data = delta.data ?? {};
-  const taskId = delta.taskId ?? (data["taskId"] as string | undefined);
-  if (taskId === undefined) return;
-  const facts = loadTaskFacts(host.sql, taskId);
-  if (facts === null) return;
-  const actorId = delta.actorUserId;
-  const commentBody = String(data["body"] ?? "");
-  // Whoever this same change passed the turn to reads the comment in their
-  // "Your turn" email, so they aren't sent it twice.
-  const toldByTurn = turnEmailRecipient(host.sql, t, taskId, actorId, facts);
-  for (const rid of recipientsFor("comment", { assigneeId: facts.task.assigneeId, creatorId: facts.task.createdBy }, actorId)) {
-    if (rid === toldByTurn) continue;
-    sendNotification(host, t, "comment", facts, rid, actorId, { commentBody });
   }
 }
 
@@ -192,42 +118,112 @@ function notifyForDelta(host: WorkspaceHost, t: Turn, delta: AutomationDelta): v
   }
 }
 
+function notifyTaskCreate(host: WorkspaceHost, t: Turn, delta: AutomationDelta): void {
+  // Only handoffs: an ordinary task created with an assignee has never emailed
+  // anyone (assignment notifications ride the update path).
+  if (delta.data?.["handoff"] == null) return;
+  const facts = loadTaskFacts(host.sql, delta.id);
+  if (facts !== null) notify(host, t, facts, delta.actorUserId, { kind: "assigned", landedOn: assignedTo(delta) });
+}
+
+function notifyTaskUpdate(host: WorkspaceHost, t: Turn, delta: AutomationDelta): void {
+  const data = delta.data ?? {};
+  const facts = loadTaskFacts(host.sql, delta.id);
+  if (facts === null) return;
+  const actorId = delta.actorUserId;
+
+  if ("assigneeId" in data) {
+    notify(host, t, facts, actorId, { kind: "assigned", landedOn: assignedTo(delta) });
+  }
+  const passedTo = turnPassedTo(delta);
+  if (passedTo !== undefined && facts.task.closedAt === null) {
+    const commentBody = turnCommentBody(t, delta.id, actorId);
+    notify(host, t, facts, actorId, { kind: "turn", landedOn: passedTo, commentBody });
+  }
+  if ("statusId" in data) {
+    const statusName = getStatus(host.sql, String(data["statusId"]))?.name ?? facts.statusName;
+    // Status ids are per-list: a cross-list move from "Done" to "Done" swaps
+    // the id but is not a status change anyone should be emailed about.
+    const prevStatusId = delta.prev?.["statusId"];
+    const prevName =
+      typeof prevStatusId === "string" ? getStatus(host.sql, prevStatusId)?.name : undefined;
+    if (prevName?.toLowerCase() !== statusName.toLowerCase()) {
+      notify(host, t, facts, actorId, { kind: "status", statusName });
+    }
+  }
+}
+
+function notifyCommentCreate(host: WorkspaceHost, t: Turn, delta: AutomationDelta): void {
+  const taskId = commentedTaskId(delta);
+  const facts = taskId === undefined ? null : loadTaskFacts(host.sql, taskId);
+  if (facts === null) return;
+  // Whoever this same change passed the turn to reads the comment in their
+  // "Your turn" email, so they aren't sent it twice.
+  const toldByTurn = turnEmailRecipient(host.sql, t, delta.actorUserId, facts);
+  const commentBody = String(delta.data?.["body"] ?? "");
+  notify(host, t, facts, delta.actorUserId, { kind: "comment", commentBody }, toldByTurn);
+}
+
+function assignedTo(delta: AutomationDelta): string | null {
+  return (delta.data?.["assigneeId"] as string | null | undefined) ?? null;
+}
+
+/**
+ * Who a task update passes the turn to (null when it clears it). Undefined when
+ * it leaves the turn alone, or when the same change also assigned that person:
+ * they get one email, not two.
+ */
+function turnPassedTo(delta: AutomationDelta): string | null | undefined {
+  const data = delta.data ?? {};
+  if (!("waitingOn" in data)) return undefined;
+  const next = (data["waitingOn"] as string | null) ?? null;
+  return "assigneeId" in data && data["assigneeId"] === next ? undefined : next;
+}
+
+function commentedTaskId(delta: AutomationDelta): string | undefined {
+  return delta.taskId ?? (delta.data?.["taskId"] as string | undefined);
+}
+
 /** The actor's latest comment on the task in this turn: the note that came with a pass. */
-function turnCommentBody(t: Turn, taskId: string, actorId: string): string | null {
-  let body: string | null = null;
+function turnCommentBody(t: Turn, taskId: string, actorId: string): string | undefined {
+  let body: string | undefined;
   for (const { delta } of t.entries) {
     if (delta.entity !== "comment" || delta.op !== "create" || delta.actorUserId !== actorId) continue;
-    const owner = (delta as AutomationDelta).taskId ?? (delta.data?.["taskId"] as string | undefined);
-    if (owner === taskId) body = String(delta.data?.["body"] ?? "");
+    if (commentedTaskId(delta) === taskId) body = String(delta.data?.["body"] ?? "");
   }
   return body;
 }
 
 /**
  * Who this turn's changes send a "Your turn" email to for the task, or null.
- * Mirrors the turn branch of notifyForDelta, including the preference gate,
+ * Mirrors the turn branch of notifyTaskUpdate, including the preference gate,
  * so a comment is only held back from someone who really gets that email.
  */
-function turnEmailRecipient(
-  sql: SqlStorage,
-  t: Turn,
-  taskId: string,
-  actorId: string,
-  facts: TaskFacts
-): string | null {
-  if (facts.task.closedAt !== null) return null;
+function turnEmailRecipient(sql: SqlStorage, t: Turn, actorId: string, { task }: TaskFacts): string | null {
+  if (task.closedAt !== null) return null;
   let recipient: string | null = null;
   for (const { delta } of t.entries) {
-    if (delta.entity !== "task" || delta.op !== "update" || delta.id !== taskId) continue;
-    if (delta.actorUserId !== actorId) continue;
-    const data = delta.data ?? {};
-    if (!("waitingOn" in data)) continue;
-    const newWaitingOn = (data["waitingOn"] as string | null) ?? null;
-    if ("assigneeId" in data && data["assigneeId"] === newWaitingOn) continue;
-    recipient = newWaitingOn === actorId ? null : newWaitingOn;
+    if (delta.entity !== "task" || delta.op !== "update" || delta.id !== task.id) continue;
+    const passedTo = turnPassedTo(delta);
+    if (delta.actorUserId !== actorId || passedTo === undefined) continue;
+    recipient = passedTo === actorId ? null : passedTo;
   }
   if (recipient === null) return null;
   return readNotificationPrefs(sql, recipient)[PREF_KEY.turn] ? recipient : null;
+}
+
+/** Email one change to everyone it concerns, except `alreadyTold`. */
+function notify(
+  host: WorkspaceHost,
+  t: Turn,
+  facts: TaskFacts,
+  actorId: string,
+  change: Change,
+  alreadyTold: string | null = null
+): void {
+  for (const recipientId of recipientsFor(change.kind, facts.task, actorId, change.landedOn)) {
+    if (recipientId !== alreadyTold) sendNotification(host, t, facts, recipientId, actorId, change);
+  }
 }
 
 /**
@@ -238,11 +234,10 @@ function turnEmailRecipient(
 function sendNotification(
   host: WorkspaceHost,
   t: Turn,
-  kind: NotifyKind,
-  facts: TaskFacts,
+  { task, space }: TaskFacts,
   recipientId: string,
   actorId: string,
-  extra: { statusName?: string; commentBody?: string }
+  { kind, statusName, commentBody }: Change
 ): void {
   const { sql, env } = host;
   const recipient = userById(sql, recipientId);
@@ -251,46 +246,33 @@ function sendNotification(
 
   // Space gate: a stakeholder (task creator / assignee) who can no longer
   // see the task's space — removed from a private space's membership — must
-  // not be emailed its titles, statuses or comment bodies. Owners/admins
-  // pass unconditionally via canSeeSpace's privileged short-circuit. A
-  // space row that has gone missing is treated as private (fail closed).
-  if (!isPrivilegedRole(recipient.role)) {
-    const visibility =
-      sql
-        .exec<{ visibility: string }>("SELECT visibility FROM spaces WHERE id = ?", facts.space.id)
-        .toArray()[0]?.visibility ?? "private";
-    const access = {
-      visibility: visibility === "private" ? ("private" as const) : ("workspace" as const),
-      isMember: isSpaceMember(sql, facts.space.id, recipientId),
-    };
-    if (!canSeeSpace(recipient.role, access)) return;
-  }
+  // not be emailed its titles, statuses or comment bodies. A space row that
+  // has gone missing is treated as private (fail closed).
+  const stored = column(sql, "SELECT visibility FROM spaces WHERE id = ?", space.id)[0];
+  const visibility = toSpaceVisibility(stored ?? "private");
+  if (!userSeesSpace(sql, recipient, { id: space.id, visibility })) return;
 
-  const prefs = readNotificationPrefs(sql, recipientId);
-  if (!prefs[PREF_KEY[kind]]) return;
+  if (!readNotificationPrefs(sql, recipientId)[PREF_KEY[kind]]) return;
 
-  const actor = userById(sql, actorId);
-  const rendered = renderNotification(kind, {
-    taskTitle: facts.task.title,
+  const { subject, body } = renderNotification(kind, {
+    taskTitle: task.title,
     // APP_HOSTNAME is required deployment config; "localhost" keeps links
     // well-formed (never a real domain) if a deployment forgets to set it.
-    taskUrl: taskUrl(appHostname(env), facts.task.id),
-    actorName: actor?.name ?? "Someone",
-    ...(extra.statusName !== undefined ? { statusName: extra.statusName } : {}),
-    ...(extra.commentBody !== undefined ? { commentBody: extra.commentBody } : {}),
+    taskUrl: taskUrl(appHostname(env), task.id),
+    actorName: userById(sql, actorId)?.name ?? "Someone",
+    statusName,
+    commentBody,
   });
-
-  const payload: SideEffectPayload = {
+  t.enqueue({
     kind: "email",
     to: [recipient.email],
     cc: [],
     bcc: [],
-    subject: rendered.subject,
-    body: rendered.body,
+    subject,
+    body,
     ruleId: notificationTag(kind),
-    taskId: facts.task.id,
-  };
-  t.enqueue(payload);
+    taskId: task.id,
+  });
 }
 
 function flushTurn(host: WorkspaceHost, t: Turn): void {
@@ -319,16 +301,14 @@ function flushTurn(host: WorkspaceHost, t: Turn): void {
         recordEnqueueFailures(
           host,
           chunk,
-          `not sent: queue rejected the batch (${err instanceof Error ? err.message : String(err)})`
+          `not sent: queue rejected the batch (${errorMessage(err)})`
         );
       })
     );
   }
 
   // Cheap indexed MIN; only re-arms when an automation queued a new job.
-  const { next } = host.sql
-    .exec<{ next: number | null }>("SELECT MIN(run_at) AS next FROM scheduled_jobs")
-    .one();
+  const next = scalar<number | null>(host.sql, "SELECT MIN(run_at) AS next FROM scheduled_jobs");
   if (next !== null && next !== host.armedAlarm) host.ctx.waitUntil(host.armAlarm());
 }
 
@@ -340,23 +320,15 @@ function flushTurn(host: WorkspaceHost, t: Turn): void {
  * reached the queue is marked failed on its card, in a turn of its own
  * because this can run while the turn that wrote it is still flushing.
  */
-function recordEnqueueFailures(host: WorkspaceHost, payloads: readonly unknown[], detail: string): void {
+function recordEnqueueFailures(host: WorkspaceHost, payloads: readonly SideEffectPayload[], detail: string): void {
   for (const payload of payloads) {
-    const p = payload as { kind?: unknown; ruleId?: unknown; taskId?: unknown; url?: unknown; commentId?: unknown };
-    if (p.kind === "email-reply" && typeof p.commentId === "string") {
-      const commentId = p.commentId;
-      host.ctx.waitUntil(Promise.resolve().then(() => markEmailReply(host, commentId, "failed")));
+    if (payload.kind === "email-reply") {
+      host.ctx.waitUntil(Promise.resolve().then(() => markEmailReply(host, payload.commentId, "failed")));
       continue;
     }
-    if (p.kind !== "webhook" && p.kind !== "email") continue;
-    if (typeof p.ruleId !== "string" || typeof p.taskId !== "string") continue;
-    if (p.ruleId.startsWith("notify:")) continue;
-    const target = p.kind === "webhook" ? `webhook ${String(p.url)}` : "email";
-    recordDeliveryFailure(host.sql, {
-      ruleId: p.ruleId,
-      taskId: p.taskId,
-      kind: p.kind,
-      detail: `${target} ${detail}`,
-    });
+    const { ruleId, taskId, kind } = payload;
+    if (ruleId.startsWith("notify:")) continue;
+    const target = kind === "webhook" ? `webhook ${payload.url}` : "email";
+    recordDeliveryFailure(host.sql, { ruleId, taskId, kind, detail: `${target} ${detail}` });
   }
 }

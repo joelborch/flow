@@ -1,7 +1,9 @@
 import type { SideEffectPayload } from "@flow/core/automation";
+import { errorMessage } from "@flow/shared";
+import { toHex } from "../tokens.js";
 
-export const WEBHOOK_TIMEOUT_MS = 7_000;
-export const SIGNATURE_HEADER = "X-Flow-Signature";
+const WEBHOOK_TIMEOUT_MS = 7_000;
+const SIGNATURE_HEADER = "X-Flow-Signature";
 
 /**
  * Thrown by deliverWebhook so the caller knows whether the failure is worth
@@ -11,13 +13,13 @@ export const SIGNATURE_HEADER = "X-Flow-Signature";
  * 5 attempts before dead-lettering for no benefit.
  */
 export class WebhookDeliveryError extends Error {
-  readonly retryable: boolean;
-  readonly status?: number;
-  constructor(message: string, retryable: boolean, status?: number) {
+  constructor(
+    message: string,
+    readonly retryable: boolean,
+    readonly status?: number
+  ) {
     super(message);
     this.name = "WebhookDeliveryError";
-    this.retryable = retryable;
-    if (status !== undefined) this.status = status;
   }
 }
 
@@ -27,7 +29,7 @@ export function isRetryableWebhookStatus(status: number): boolean {
 }
 
 /** Lowercase hex HMAC-SHA256 of `body` under `secret`. */
-export async function hmacSha256Hex(secret: string, body: string): Promise<string> {
+async function hmacSha256Hex(secret: string, body: string): Promise<string> {
   const enc = new TextEncoder();
   const key = await crypto.subtle.importKey(
     "raw",
@@ -36,8 +38,7 @@ export async function hmacSha256Hex(secret: string, body: string): Promise<strin
     false,
     ["sign"]
   );
-  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(body));
-  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return toHex(await crypto.subtle.sign("HMAC", key, enc.encode(body)));
 }
 
 export async function deliverWebhook(
@@ -63,10 +64,7 @@ export async function deliverWebhook(
   } catch (err) {
     // DNS failure, connection refused, timeout abort, etc. — no response at
     // all, so there is nothing to classify against; always retryable.
-    throw new WebhookDeliveryError(
-      `webhook ${payload.url} request failed: ${err instanceof Error ? err.message : String(err)}`,
-      true
-    );
+    throw new WebhookDeliveryError(`webhook ${payload.url} request failed: ${errorMessage(err)}`, true);
   }
 
   if (!res.ok) {

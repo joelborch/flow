@@ -1,22 +1,18 @@
 import { describe, expect, it, vi } from "vitest";
 import { taskRoutes, TASK_DETAILS_MAX } from "./tasks.js";
-import { authedApp, workspaceEnv } from "./testkit.js";
+import { apiClient } from "./testkit.js";
 
 // POST /api/tasks/details is the bulk form of GET /api/tasks/:taskId. The
 // per-task visibility rules are tested on the DO in visibility-storage.test.ts;
 // here the DO is a stub.
 
 function setup() {
-  const getTaskDetails = vi.fn(async (ids: string[]) => ({ details: [], errors: ids.map((taskId) => ({ taskId, error: "nope" })) }));
-  const env = workspaceEnv({ getTaskDetails });
-  const app = authedApp("member", taskRoutes);
-  const post = (body: unknown) =>
-    app.request(
-      "/api/tasks/details",
-      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) },
-      env
-    );
-  return { post, getTaskDetails };
+  const getTaskDetails = vi.fn(async (ids: string[]) => ({
+    details: [],
+    errors: ids.map((taskId) => ({ taskId, error: "nope" })),
+  }));
+  const send = apiClient("member", taskRoutes, { getTaskDetails });
+  return { post: (body: unknown) => send("POST", "/api/tasks/details", body), getTaskDetails };
 }
 
 describe("POST /api/tasks/details", () => {
@@ -35,11 +31,13 @@ describe("POST /api/tasks/details", () => {
     });
   });
 
-  it("422s an empty or oversized batch without reaching the DO", async () => {
+  it.each([
+    ["an empty", 0],
+    ["an oversized", TASK_DETAILS_MAX + 1],
+  ])("422s %s batch without reaching the DO", async (_what, length) => {
     const { post, getTaskDetails } = setup();
-    expect((await post({ taskIds: [] })).status).toBe(422);
-    const tooMany = Array.from({ length: TASK_DETAILS_MAX + 1 }, (_, i) => `tk_${i}`);
-    expect((await post({ taskIds: tooMany })).status).toBe(422);
+    const taskIds = Array.from({ length }, (_, i) => `tk_${i}`);
+    expect((await post({ taskIds })).status).toBe(422);
     expect(getTaskDetails).not.toHaveBeenCalled();
   });
 });

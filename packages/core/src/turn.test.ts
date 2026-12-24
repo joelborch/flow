@@ -1,54 +1,28 @@
 import { describe, expect, it } from "vitest";
-import type { Actor } from "@flow/shared";
+import { actorOf } from "./testkit.js";
 import { auditActor, diffOf, toActor } from "./turn.js";
 
-const human: Actor = {
-  userId: "us_alice",
-  via: "api",
-  apiKeyId: "ak_claude",
-  automationRuleId: null,
-};
-
 describe("auditActor", () => {
+  const human = actorOf("us_alice", "api", { apiKeyId: "ak_claude" });
+
   it("passes the actor through untouched outside an automation", () => {
     expect(auditActor(human, null)).toBe(human);
   });
 
-  it("attributes an automation-applied change to the firing rule", () => {
-    expect(auditActor(human, "ar_review")).toEqual({
-      userId: "us_alice",
+  // The user stays, so the trail still says who set the chain off; the api key
+  // goes, because it did not make this particular change.
+  it.each([
+    ["someone using an api key", human],
+    ["a UI actor with no key", toActor("us_amy", "ui")],
+    ["an already-automation actor", actorOf("us_owner", "automation")],
+    ["another rule's actor", actorOf("us_owner", "automation", { automationRuleId: "ar_first" })],
+  ])("attributes what %s set off to the rule running now", (_case, actor) => {
+    expect(auditActor(actor, "ar_review")).toEqual({
+      userId: actor.userId,
       via: "automation",
       apiKeyId: null,
       automationRuleId: "ar_review",
     });
-  });
-
-  it("keeps the original user so the trail still says who set the chain off", () => {
-    expect(auditActor(human, "ar_review").userId).toBe("us_alice");
-  });
-
-  it("clears the api key, which did not make this particular change", () => {
-    expect(auditActor(human, "ar_review").apiKeyId).toBeNull();
-  });
-
-  it("works the same for a UI actor with no key", () => {
-    const ui = toActor("us_amy", "ui");
-    expect(auditActor(ui, "ar_x")).toEqual({
-      userId: "us_amy",
-      via: "automation",
-      apiKeyId: null,
-      automationRuleId: "ar_x",
-    });
-  });
-
-  it("re-attributes an already-automation actor to the rule that is running now", () => {
-    const sweep: Actor = {
-      userId: "us_owner",
-      via: "automation",
-      apiKeyId: null,
-      automationRuleId: null,
-    };
-    expect(auditActor(sweep, "ar_due").automationRuleId).toBe("ar_due");
   });
 });
 

@@ -1,7 +1,8 @@
 import { z } from "zod";
 import {
-  Attachment, blockedNote, Comment, HandoffState, Id, LIMITS, List, Priority, Space,
-  SpaceVisibility, Status, Subtask, subtaskNote, Task, Ts, taskDescription, taskTags, taskTitle,
+  blockedNote, cappedText, commentBody, HandoffState, Id, LIMITS, Priority, returnFormat,
+  SpaceVisibility, Status, subtaskNote, subtaskTitle, Task, Ts, taskDescription, taskTags,
+  taskTitle,
 } from "./entities.js";
 import { AutomationRule } from "./automations.js";
 
@@ -27,13 +28,7 @@ export const CreateTaskInput = z.object({
   subtasks: z
     .array(
       z.object({
-        title: z
-          .string()
-          .min(1)
-          .max(
-            LIMITS.subtaskTitleMax,
-            `Subtask title must be ${LIMITS.subtaskTitleMax} characters or fewer.`
-          ),
+        title: subtaskTitle(),
         assigneeId: Id.nullable().optional(),
       })
     )
@@ -51,11 +46,7 @@ export const UpdateTaskInput = z.object({
   // What you need from the person the turn is passed to. Only valid with a
   // waitingOn that moves the turn to someone; posted as a comment and quoted
   // in their "Your turn" email.
-  turnNote: z
-    .string()
-    .min(1)
-    .max(LIMITS.commentBodyMax, `Turn note must be ${LIMITS.commentBodyMax} characters or fewer.`)
-    .optional(),
+  turnNote: cappedText("Turn note", LIMITS.commentBodyMax).min(1).optional(),
   priority: Priority.nullable().optional(),
   dueDate: Ts.nullable().optional(),
   startDate: Ts.nullable().optional(),
@@ -128,13 +119,7 @@ export type BulkResult = z.infer<typeof BulkResult>;
 
 export const CreateSubtaskInput = z.object({
   taskId: Id,
-  title: z
-    .string()
-    .min(1)
-    .max(
-      LIMITS.subtaskTitleMax,
-      `Subtask title must be ${LIMITS.subtaskTitleMax} characters or fewer.`
-    ),
+  title: subtaskTitle(),
   assigneeId: Id.nullable().optional(),
   dueDate: Ts.nullable().optional(),
   note: subtaskNote().nullable().optional(),
@@ -153,13 +138,7 @@ export type UpdateSubtaskInput = z.infer<typeof UpdateSubtaskInput>;
 export type ToggleSubtaskInput = z.infer<typeof ToggleSubtaskInput>;
 export const CreateCommentInput = z.object({
   taskId: Id,
-  body: z
-    .string()
-    .min(1)
-    .max(
-      LIMITS.commentBodyMax,
-      `Comment body must be ${LIMITS.commentBodyMax} characters or fewer.`
-    ),
+  body: commentBody(),
   /**
    * Also email this comment to the person whose email opened the ticket, in
    * their thread (TaskDetail.emailReplyTo says who that is). Sent by a person
@@ -185,10 +164,7 @@ export const RequestHandoffInput = z.object({
   /** The ask, in markdown. Becomes the task's description. */
   ask: taskDescription().min(1, "Describe what you need."),
   /** What to send back, e.g. "a table of page, sessions and change date". */
-  returnFormat: z
-    .string()
-    .max(LIMITS.handoffReturnMax, `Return format must be ${LIMITS.handoffReturnMax} characters or fewer.`)
-    .optional(),
+  returnFormat: returnFormat().optional(),
   /** Tasks the recipient's agent should read for context. */
   contextTaskIds: z.array(Id).max(LIMITS.handoffContextMax).optional(),
   /** When the answer is needed, epoch ms. Becomes the task's due date. */
@@ -205,11 +181,7 @@ export type RequestHandoffInput = z.infer<typeof RequestHandoffInput>;
 export const ReplyHandoffInput = z
   .object({
     taskId: Id,
-    message: z
-      .string()
-      .min(1)
-      .max(LIMITS.commentBodyMax, `Message must be ${LIMITS.commentBodyMax} characters or fewer.`)
-      .optional(),
+    message: cappedText("Message", LIMITS.commentBodyMax).min(1).optional(),
     state: HandoffState.optional(),
   })
   .refine((input) => input.message !== undefined || input.state !== undefined, {

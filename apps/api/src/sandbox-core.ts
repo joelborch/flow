@@ -26,8 +26,7 @@
 import { SANDBOX_KEY_NAME, SANDBOX_MEMBER_ID } from "@flow/core";
 import type { WorkspaceApi } from "./do.js";
 import { SANDBOX_PERIOD_MS, workspaceName, type Env } from "./env.js";
-import { hashToken } from "./tokens.js";
-
+import { sha256Hex } from "./tokens.js";
 
 const REPO_URL = "https://github.com/joelborch/flow";
 const DEMO_URL = "https://flow-demo.joel-a67.workers.dev";
@@ -67,7 +66,7 @@ async function seed(env: Env, name: string, now: number): Promise<void> {
   const token = env.SANDBOX_TOKEN;
   if (!token) throw new Error("SANDBOX_TOKEN is not set");
   const ws = workspaceNamed(env, name);
-  const tokenHash = await hashToken(token);
+  const tokenHash = await sha256Hex(token);
   if (await ws.resolveApiKey(tokenHash)) return;
   const owner = (await ws.listUsers()).find((u) => u.role === "owner");
   if (!owner) throw new Error("sandbox workspace has no owner to seed as");
@@ -87,8 +86,7 @@ export async function wipeOldWorkspaces(env: Env, now: number = Date.now()): Pro
   }
 }
 
-export const json = (status: number, error: string): Response =>
-  new Response(JSON.stringify({ error }), { status, headers: { "content-type": "application/json" } });
+export const json = (status: number, error: string): Response => Response.json({ error }, { status });
 
 export function landingPage(origin: string, token: string): Response {
   const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -148,11 +146,12 @@ function hasLongArray(value: unknown, depth = 0): boolean {
  * too. A body that isn't JSON passes through for the app to reject.
  */
 export async function oversizedWrite(request: Request): Promise<string | null> {
-  if (request.method === "GET" || request.method === "HEAD" || request.method === "OPTIONS") return null;
+  if (["GET", "HEAD", "OPTIONS"].includes(request.method)) return null;
+  const tooBig = `the sandbox takes request bodies up to ${SANDBOX_MAX_BODY_BYTES} bytes`;
   const declared = Number(request.headers.get("content-length") ?? "0");
-  if (declared > SANDBOX_MAX_BODY_BYTES) return `the sandbox takes request bodies up to ${SANDBOX_MAX_BODY_BYTES} bytes`;
+  if (declared > SANDBOX_MAX_BODY_BYTES) return tooBig;
   const text = await request.clone().text();
-  if (text.length > SANDBOX_MAX_BODY_BYTES) return `the sandbox takes request bodies up to ${SANDBOX_MAX_BODY_BYTES} bytes`;
+  if (text.length > SANDBOX_MAX_BODY_BYTES) return tooBig;
   let body: unknown;
   try {
     body = JSON.parse(text);

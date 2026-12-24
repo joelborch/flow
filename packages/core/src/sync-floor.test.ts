@@ -1,8 +1,7 @@
-import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { runMigrations } from "./schema.js";
 import { REPLAY_GAP_LIMIT, bumpResyncFloor, needsSnapshot, resyncFloor } from "./sync-floor.js";
-import { sqliteStorage } from "./testkit.js";
+import { migratedDb, sqliteStorage } from "./testkit.js";
 
 // ---------------------------------------------------------------------------
 // The resync floor exists because delta-less mutations — seedSandbox,
@@ -16,28 +15,19 @@ import { sqliteStorage } from "./testkit.js";
 // and the upsert are exercised for real.
 // ---------------------------------------------------------------------------
 
-// No failure paths here, so a plain invoke stands in for transactionSync.
-const txn = (fn: () => void): void => fn();
-
-function freshDb(): SqlStorage {
-  const sql = sqliteStorage(new DatabaseSync(":memory:"));
-  runMigrations(sql, txn);
-  return sql;
-}
-
 describe("resyncFloor / bumpResyncFloor", () => {
   it("reads 0 on a fresh workspace that never had a delta-less mutation", () => {
-    expect(resyncFloor(freshDb())).toBe(0);
+    expect(resyncFloor(migratedDb().sql)).toBe(0);
   });
 
   it("stores the bumped seq and reads it back", () => {
-    const sql = freshDb();
+    const { sql } = migratedDb();
     bumpResyncFloor(sql, 42);
     expect(resyncFloor(sql)).toBe(42);
   });
 
   it("only ever raises the floor — a lower bump cannot reopen replay", () => {
-    const sql = freshDb();
+    const { sql } = migratedDb();
     bumpResyncFloor(sql, 42);
     bumpResyncFloor(sql, 7);
     expect(resyncFloor(sql)).toBe(42);
@@ -48,16 +38,13 @@ describe("resyncFloor / bumpResyncFloor", () => {
   it("persists in SQLite, not memory — a rehydrated DO sees the same floor", () => {
     // Two independent SqlStorage wrappers over one database stand in for the
     // DO being evicted and re-instantiated over the same storage.
-    const db = new DatabaseSync(":memory:");
-    runMigrations(sqliteStorage(db), txn);
-    bumpResyncFloor(sqliteStorage(db), 42);
+    const { db, sql } = migratedDb();
+    bumpResyncFloor(sql, 42);
     expect(resyncFloor(sqliteStorage(db))).toBe(42);
   });
 
   it("survives the migration runner re-running (redeploy over live storage)", () => {
-    const db = new DatabaseSync(":memory:");
-    const sql = sqliteStorage(db);
-    runMigrations(sql, txn);
+    const { sql, txn } = migratedDb();
     bumpResyncFloor(sql, 42);
     runMigrations(sql, txn); // idempotent: CREATE IF NOT EXISTS + applied-id set
     expect(resyncFloor(sql)).toBe(42);
@@ -65,38 +52,37 @@ describe("resyncFloor / bumpResyncFloor", () => {
 });
 
 describe("needsSnapshot", () => {
-  const base = { maxSeq: 100, minSeq: 1, floor: 0, gapLimit: REPLAY_GAP_LIMIT };
+  const snapshots = (args: Partial<Parameters<typeof needsSnapshot>[0]>) =>
+    needsSnapshot({ sinceSeq: 100, maxSeq: 100, minSeq: 1, floor: 0, gapLimit: REPLAY_GAP_LIMIT, ...args });
 
   it("replays a normal reconnect with no floor in play", () => {
-    expect(needsSnapshot({ ...base, sinceSeq: 90 })).toBe(false);
-    expect(needsSnapshot({ ...base, sinceSeq: 100 })).toBe(false);
+    expect(snapshots({ sinceSeq: 90 })).toBe(false);
+    expect(snapshots({ sinceSeq: 100 })).toBe(false);
   });
 
   it("snapshots when sinceSeq predates the floor — the delta-less resync case", () => {
     // A floor at maxSeq 100 writes zero deltas: a client holding any pre-floor
     // seq must get the snapshot, because a replay would deliver nothing and
     // silently skip the updated state.
-    expect(needsSnapshot({ ...base, sinceSeq: 90, floor: 100 })).toBe(true);
+    expect(snapshots({ sinceSeq: 90, floor: 100 })).toBe(true);
   });
 
   it("snapshots even at sinceSeq == floor — seq did not advance, so an offline client is indistinguishable from a caught-up one", () => {
-    expect(needsSnapshot({ ...base, sinceSeq: 100, floor: 100 })).toBe(true);
+    expect(snapshots({ sinceSeq: 100, floor: 100 })).toBe(true);
   });
 
   it("replays again once real deltas land past the floor", () => {
-    expect(needsSnapshot({ ...base, maxSeq: 105, sinceSeq: 101, floor: 100 })).toBe(false);
+    expect(snapshots({ maxSeq: 105, sinceSeq: 101, floor: 100 })).toBe(false);
   });
 
   it("keeps the pre-existing snapshot triggers: ahead of log, gap limit, pruned tail", () => {
-    expect(needsSnapshot({ ...base, sinceSeq: 101 })).toBe(true); // ahead
-    expect(
-      needsSnapshot({ ...base, maxSeq: REPLAY_GAP_LIMIT + 10, sinceSeq: 1 })
-    ).toBe(true); // gap
-    expect(needsSnapshot({ ...base, minSeq: 50, sinceSeq: 40 })).toBe(true); // pruned
-    expect(needsSnapshot({ ...base, minSeq: 50, sinceSeq: 49 })).toBe(false); // tail intact
+    expect(snapshots({ sinceSeq: 101 })).toBe(true); // ahead
+    expect(snapshots({ maxSeq: REPLAY_GAP_LIMIT + 10, sinceSeq: 1 })).toBe(true); // gap
+    expect(snapshots({ minSeq: 50, sinceSeq: 40 })).toBe(true); // pruned
+    expect(snapshots({ minSeq: 50, sinceSeq: 49 })).toBe(false); // tail intact
   });
 
   it("treats a fresh floor of 0 as inert for any real sinceSeq", () => {
-    expect(needsSnapshot({ ...base, sinceSeq: 1, minSeq: null })).toBe(false);
+    expect(snapshots({ sinceSeq: 1, minSeq: null })).toBe(false);
   });
 });

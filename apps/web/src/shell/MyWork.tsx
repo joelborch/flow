@@ -1,100 +1,99 @@
 // Everything assigned to me across every list, grouped
 // by when it's due — the view that answers "what am I doing today".
 import { useEffect, useState } from "preact/hooks";
-import { isSnoozed, snoozeUntilLabel } from "../lib/fmt.js";
+import type { User } from "@flow/shared";
+import { daysUntil, firstName, isSnoozed, snoozeLabel, snoozeUntilLabel } from "../lib/fmt.js";
 import { titleLink } from "../lib/title-link.js";
 import type { StoreTask } from "../store/index.js";
 import { me, toggleSubtask } from "../store/index.js";
 import {
+  asSubtaskItem,
+  asTaskItem,
   assignedOutBy,
+  breadcrumb,
+  byUrgency,
   listById,
   myOpenSubtasks,
   myOpenTasks,
-  spaceOfList,
   statusOfTask,
   userById,
   waitingOnOthersTasks,
-  type AssignedOutItem,
-  type MyOpenSubtask,
+  workOf,
+  type OpenSubtask,
+  type WorkItem,
 } from "./data.js";
-import { cn, formatDue, startOfDay, today } from "./format.js";
+import { cn, formatDue, isOverdue, plural } from "./format.js";
 import { openTask } from "./nav.js";
-import { canUseQuickAdd, openQuickAdd } from "./quick-add.js";
-import {
-  Avatar, ChevronDown, ChevronRight, NoteLines, PriorityFlag, StatusDot, TitleLinkIcon, PILL_SM, PILL_TONE,
-} from "./ui.js";
+import { canUseQuickAdd, isTypingElement, openQuickAdd } from "./quick-add.js";
+import { Avatar, Chevron, NoteLines, PriorityFlag, StatusDot, TitleLinkIcon, PILL_SM, PILL_TONE } from "./ui.js";
 
-const DAY = 86_400_000;
+/** Due-date groups in reading order. An item lands in the first one whose
+ *  `upTo` (days from today) reaches its due date; undated counts as Infinity. */
+const BUCKETS = [
+  { label: "Overdue", tone: "text-danger", upTo: -1 },
+  { label: "Today", tone: "text-accent", upTo: 0 },
+  { label: "Tomorrow", tone: "text-faint", upTo: 1 },
+  { label: "This week", tone: "text-faint", upTo: 7 },
+  { label: "Later", tone: "text-faint", upTo: Number.MAX_VALUE },
+  { label: "No due date", tone: "text-faint", upTo: Infinity },
+];
 
-/** One row in the view: a task of mine, or a subtask of mine on someone's
- *  (possibly not mine) task. Both bucket by their own due date. */
-type WorkItem =
-  | { kind: "task"; task: StoreTask }
-  | { kind: "subtask"; subtask: MyOpenSubtask["subtask"]; parent: StoreTask };
-
-function dueOf(item: WorkItem): number | null {
-  return item.kind === "task" ? item.task.dueDate : item.subtask.dueDate;
+function bucketOf(item: WorkItem) {
+  const { dueDate } = workOf(item);
+  const days = dueDate === null ? Infinity : daysUntil(dueDate);
+  return BUCKETS.find((bucket) => days <= bucket.upTo);
 }
 
-function titleOf(item: WorkItem): string {
-  return item.kind === "task" ? item.task.title : item.subtask.title;
+function bucketize(items: WorkItem[]) {
+  const placed = items.map(bucketOf);
+  return BUCKETS.map((bucket) => ({
+    ...bucket,
+    items: items.filter((_, i) => placed[i] === bucket),
+  })).filter((bucket) => bucket.items.length > 0);
 }
 
-const PRIORITY_RANK: Record<string, number> = { urgent: 0, high: 1, normal: 2, low: 3 };
-
-/** Due date, then priority (subtasks have none, so they sort after prioritized
- *  tasks on the same day), then title — same ordering myOpenTasks uses. */
-function compareItems(a: WorkItem, b: WorkItem): number {
-  const ad = dueOf(a) ?? Number.MAX_SAFE_INTEGER;
-  const bd = dueOf(b) ?? Number.MAX_SAFE_INTEGER;
-  if (ad !== bd) return ad - bd;
-  const ap = a.kind === "task" && a.task.priority ? (PRIORITY_RANK[a.task.priority] ?? 9) : 9;
-  const bp = b.kind === "task" && b.task.priority ? (PRIORITY_RANK[b.task.priority] ?? 9) : 9;
-  if (ap !== bp) return ap - bp;
-  return titleOf(a).localeCompare(titleOf(b));
+/** The task a row opens: the item itself, or the parent of a subtask. */
+function taskOf(item: WorkItem): StoreTask {
+  return item.kind === "task" ? item.task : item.parent;
 }
 
-type Bucket = { key: string; label: string; tone: "overdue" | "now" | "normal"; items: WorkItem[] };
-
-function bucketize(items: WorkItem[]): Bucket[] {
-  const t0 = today();
-  const buckets: Bucket[] = [
-    { key: "overdue", label: "Overdue", tone: "overdue", items: [] },
-    { key: "today", label: "Today", tone: "now", items: [] },
-    { key: "tomorrow", label: "Tomorrow", tone: "normal", items: [] },
-    { key: "week", label: "This week", tone: "normal", items: [] },
-    { key: "later", label: "Later", tone: "normal", items: [] },
-    { key: "none", label: "No due date", tone: "normal", items: [] },
-  ];
-  const put = (key: string, item: WorkItem) => {
-    const b = buckets.find((x) => x.key === key);
-    if (b) b.items.push(item);
-  };
-
-  for (const item of items) {
-    const due = dueOf(item);
-    if (due === null) {
-      put("none", item);
-      continue;
-    }
-    const d = startOfDay(due);
-    const days = Math.round((d - t0) / DAY);
-    if (days < 0) put("overdue", item);
-    else if (days === 0) put("today", item);
-    else if (days === 1) put("tomorrow", item);
-    else if (days <= 7) put("week", item);
-    else put("later", item);
-  }
-
-  return buckets.filter((b) => b.items.length > 0);
+/** A subtask follows its parent's snooze: the parent was deferred as a whole,
+ *  steps included. */
+function isParked(item: WorkItem): boolean {
+  return isSnoozed(taskOf(item).snoozedUntil);
 }
+
+/** When a row is due. A parked task reports its wake date instead: the due
+ *  date is not the next thing that happens to it. */
+function DueLabel({
+  due,
+  snoozedUntil,
+  title,
+  class: cls,
+}: {
+  due: number | null;
+  snoozedUntil: number | null;
+  title?: string;
+  class: string;
+}) {
+  const wakes = isSnoozed(snoozedUntil) ? snoozedUntil : null;
+  const tone =
+    wakes !== null || due === null
+      ? "text-faint"
+      : isOverdue(due)
+        ? "font-medium text-danger"
+        : "text-muted";
+  return (
+    <span class={cn(cls, tone)} title={title}>
+      {wakes !== null ? snoozeLabel(wakes) : due === null ? "—" : formatDue(due)}
+    </span>
+  );
+}
+
+const ROW_DUE = "w-[62px] shrink-0 text-right text-[12px] tabular-nums sm:w-[74px]";
 
 function TaskRow({ task, meId }: { task: StoreTask; meId?: string }) {
   const status = statusOfTask(task);
-  const list = listById(task.listId);
-  const space = spaceOfList(task.listId);
-  const snoozed = isSnoozed(task.snoozedUntil);
-  const overdue = !snoozed && task.dueDate !== null && startOfDay(task.dueDate) < today();
   const link = titleLink(task.title);
   const fromOther = meId !== undefined && task.assigneeId !== meId;
   const owner = fromOther ? userById(task.assigneeId) : undefined;
@@ -128,41 +127,28 @@ function TaskRow({ task, meId }: { task: StoreTask; meId?: string }) {
             {/* The words carry it on a phone; the avatar joins from sm up. */}
             {owner ? <span class="hidden sm:inline-flex"><Avatar user={owner} size="xs" /></span> : null}
             <span class="max-w-[88px] truncate">
-              {owner ? `for ${owner.name.split(" ")[0] ?? owner.name}` : "Your turn"}
+              {owner ? `for ${firstName(owner)}` : "Your turn"}
             </span>
           </span>
         ) : null}
 
         <span
           class="hidden min-w-0 max-w-[280px] flex-[0_1_auto] truncate text-right text-[12px] text-faint md:block"
-          title={`${space ? `${space.name} / ` : ""}${list?.name ?? "—"}`}
+          title={breadcrumb(task.listId) || "—"}
         >
-          {list?.name ?? "—"}
+          {listById(task.listId)?.name ?? "—"}
         </span>
 
-        {/* A parked task reports its wake date instead of its due date: the due
-            date is not the next thing that happens to it. */}
-        <span
-          class={cn(
-            "w-[62px] shrink-0 text-right text-[12px] tabular-nums sm:w-[74px]",
-            snoozed || task.dueDate === null
-              ? "text-faint"
-              : overdue
-                ? "font-medium text-danger"
-                : "text-muted"
-          )}
+        <DueLabel
+          due={task.dueDate}
+          snoozedUntil={task.snoozedUntil}
+          class={ROW_DUE}
           title={
-            snoozed && task.snoozedUntil !== null
+            task.snoozedUntil !== null && isSnoozed(task.snoozedUntil)
               ? `${snoozeUntilLabel(task.snoozedUntil)}${task.blockedNote ? ` — blocked on ${task.blockedNote}` : ""}`
               : undefined
           }
-        >
-          {snoozed && task.snoozedUntil !== null
-            ? `zZ ${formatDue(task.snoozedUntil)}`
-            : task.dueDate === null
-              ? "—"
-              : formatDue(task.dueDate)}
-        </span>
+        />
       </button>
     </li>
   );
@@ -170,11 +156,7 @@ function TaskRow({ task, meId }: { task: StoreTask; meId?: string }) {
 
 /** A subtask of mine: a real checkbox that completes it in place, then the
  *  rest of the row opens the parent task where the full checklist lives. */
-function SubtaskRow({ subtask, parent }: { subtask: MyOpenSubtask["subtask"]; parent: StoreTask }) {
-  const list = listById(parent.listId);
-  const space = spaceOfList(parent.listId);
-  const overdue = subtask.dueDate !== null && startOfDay(subtask.dueDate) < today();
-
+function SubtaskRow({ subtask, parent }: OpenSubtask) {
   return (
     <li class="group flex items-center gap-2.5 border-b border-line px-2 transition-colors last:border-b-0 hover:bg-raised sm:gap-3">
       <button
@@ -208,19 +190,12 @@ function SubtaskRow({ subtask, parent }: { subtask: MyOpenSubtask["subtask"]; pa
             Space / List path still lives in the tooltip. */}
         <span
           class="hidden min-w-0 max-w-[280px] flex-[0_1_auto] truncate text-right text-[12px] text-faint md:block"
-          title={`${space ? `${space.name} / ` : ""}${list?.name ?? "—"} / ${parent.title}`}
+          title={`${breadcrumb(parent.listId) || "—"} / ${parent.title}`}
         >
           {parent.title}
         </span>
 
-        <span
-          class={cn(
-            "w-[62px] shrink-0 text-right text-[12px] tabular-nums sm:w-[74px]",
-            subtask.dueDate === null ? "text-faint" : overdue ? "font-medium text-danger" : "text-muted"
-          )}
-        >
-          {subtask.dueDate === null ? "—" : formatDue(subtask.dueDate)}
-        </span>
+        <DueLabel due={subtask.dueDate} snoozedUntil={null} class={ROW_DUE} />
       </button>
     </li>
   );
@@ -228,120 +203,93 @@ function SubtaskRow({ subtask, parent }: { subtask: MyOpenSubtask["subtask"]; pa
 
 const ASSIGNED_OUT_PREVIEW = 5;
 
-function assignedTask(item: AssignedOutItem): StoreTask {
-  return item.kind === "task" ? item.task : item.parent;
+/** What the row says under the title: who has it, then where it lives. */
+function delegatedMeta(item: WorkItem, assignee: User | undefined, ballHolder: User | undefined): string {
+  const name = assignee?.name ?? "Unassigned";
+  if (item.kind === "subtask") return name;
+  const { waitingOn, assigneeId } = item.task;
+  return waitingOn && waitingOn !== assigneeId && ballHolder ? `${name} → ${firstName(ballHolder)}` : name;
 }
 
-function assignedDue(item: AssignedOutItem): number | null {
-  return item.kind === "task" ? item.task.dueDate : item.subtask.dueDate;
-}
-
-function assignedAssigneeId(item: AssignedOutItem): string | null {
-  return item.kind === "task" ? item.task.assigneeId : item.subtask.assigneeId;
-}
-
-function assignedTitle(item: AssignedOutItem): string {
-  return item.kind === "task" ? item.task.title : item.subtask.title;
-}
-
-function assignedIsSnoozed(item: AssignedOutItem): boolean {
-  return isSnoozed(assignedTask(item).snoozedUntil);
-}
-
-function AssignedOutRow({
-  item,
-  mode,
-}: {
-  item: AssignedOutItem;
-  mode: "delegated" | "waiting";
-}) {
-  const task = assignedTask(item);
-  const list = listById(task.listId);
-  const assignee = userById(assignedAssigneeId(item));
+function AssignedOutRow({ item, theirTurn }: { item: WorkItem; theirTurn: boolean }) {
+  const { title, assigneeId, dueDate } = workOf(item);
+  const task = taskOf(item);
+  const assignee = userById(assigneeId);
   const ballHolder =
     item.kind === "task" && task.waitingOn ? userById(task.waitingOn) : assignee;
-  const due = assignedDue(item);
-  const snoozed = assignedIsSnoozed(item);
-  const overdue = !snoozed && due !== null && startOfDay(due) < today();
-
-  const meta =
-    mode === "waiting"
-      ? `${ballHolder?.name ?? "Someone"}${list ? ` · ${list.name}` : ""}`
-      : `${assignee?.name ?? "Unassigned"}${
-          item.kind === "task" &&
-          task.waitingOn &&
-          task.waitingOn !== task.assigneeId &&
-          ballHolder
-            ? ` → ${ballHolder.name.split(" ")[0] ?? ballHolder.name}`
-            : ""
-        }${list ? ` · ${list.name}` : ""}${item.kind === "subtask" ? ` · ${task.title}` : ""}`;
+  const meta = [
+    theirTurn ? (ballHolder?.name ?? "Someone") : delegatedMeta(item, assignee, ballHolder),
+    listById(task.listId)?.name,
+    item.kind === "subtask" && task.title,
+  ];
 
   return (
     <li>
       <button
         type="button"
         onClick={() => openTask(task.id)}
-        title={mode === "waiting" && ballHolder ? `Your task — ${ballHolder.name}'s turn` : undefined}
+        title={theirTurn && ballHolder ? `Your task — ${ballHolder.name}'s turn` : undefined}
         class="group flex w-full items-start gap-2.5 border-b border-line px-3 py-3 text-left transition-colors last:border-b-0 hover:bg-raised"
       >
         <Avatar user={ballHolder} size="sm" />
         <span class="min-w-0 flex-1">
-          <span class="line-clamp-2 text-[13px] leading-[1.35] text-text">
-            {assignedTitle(item)}
-          </span>
-          <span class="mt-1 block truncate text-[11px] text-faint">{meta}</span>
+          <span class="line-clamp-2 text-[13px] leading-[1.35] text-text">{title}</span>
+          <span class="mt-1 block truncate text-[11px] text-faint">{meta.filter(Boolean).join(" · ")}</span>
         </span>
-        <span
-          class={cn(
-            "mt-0.5 max-w-[64px] shrink-0 text-right text-[11px] tabular-nums",
-            snoozed || due === null ? "text-faint" : overdue ? "font-medium text-danger" : "text-muted"
-          )}
-        >
-          {snoozed && task.snoozedUntil !== null
-            ? `zZ ${formatDue(task.snoozedUntil)}`
-            : due === null
-              ? "—"
-              : formatDue(due)}
-        </span>
+        <DueLabel
+          due={dueDate}
+          snoozedUntil={task.snoozedUntil}
+          class="mt-0.5 max-w-[64px] shrink-0 text-right text-[11px] tabular-nums"
+        />
       </button>
     </li>
   );
 }
 
-function AssignedOutCard({
-  delegated,
-  waitingOn,
+function AssignedOutGroup({
+  label,
+  count,
+  items,
+  theirTurn = false,
+  class: cls,
 }: {
-  delegated: AssignedOutItem[];
-  waitingOn: StoreTask[];
+  label: string;
+  count: number;
+  items: WorkItem[];
+  theirTurn?: boolean;
+  class?: string;
 }) {
+  if (items.length === 0) return null;
+  return (
+    <div class={cls}>
+      <div class="flex items-baseline gap-1.5 px-3 pt-3 pb-1">
+        <h4 class="text-[11px] font-semibold uppercase tracking-[0.07em] text-faint">{label}</h4>
+        <span class="text-[11px] tabular-nums text-faint">{count}</span>
+      </div>
+      <ul>
+        {items.map((item) => (
+          <AssignedOutRow key={workOf(item).id} item={item} theirTurn={theirTurn} />
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function AssignedOutCard({ delegated, waitingOn }: { delegated: WorkItem[]; waitingOn: StoreTask[] }) {
   const [open, setOpen] = useState(false);
   const [showAll, setShowAll] = useState(false);
-  const sortSnoozedLast = (a: AssignedOutItem, b: AssignedOutItem) =>
-    Number(assignedIsSnoozed(a)) - Number(assignedIsSnoozed(b));
-  const orderedDelegated = [...delegated].sort(sortSnoozedLast);
-  const orderedWaiting: AssignedOutItem[] = [...waitingOn]
-    .map((task): AssignedOutItem => ({ kind: "task", task }))
-    .sort(sortSnoozedLast);
-  const allItems = [...orderedDelegated, ...orderedWaiting];
+  const snoozedLast = (items: WorkItem[]) =>
+    [...items].sort((a, b) => Number(isParked(a)) - Number(isParked(b)));
+  const allItems = [...snoozedLast(delegated), ...snoozedLast(waitingOn.map(asTaskItem))];
   const total = allItems.length;
-  const visibleDelegated = showAll
-    ? orderedDelegated
-    : orderedDelegated.slice(0, ASSIGNED_OUT_PREVIEW);
-  const remainingPreview = Math.max(0, ASSIGNED_OUT_PREVIEW - visibleDelegated.length);
-  const visibleWaiting = showAll
-    ? orderedWaiting
-    : orderedWaiting.slice(0, remainingPreview);
+  const visible = showAll ? allItems : allItems.slice(0, ASSIGNED_OUT_PREVIEW);
 
-  const t0 = today();
-  const overdue = allItems.filter((item) => {
-    const due = assignedDue(item);
-    return !assignedIsSnoozed(item) && due !== null && startOfDay(due) < t0;
-  }).length;
-  const dueToday = allItems.filter((item) => {
-    const due = assignedDue(item);
-    return !assignedIsSnoozed(item) && due !== null && startOfDay(due) === t0;
-  }).length;
+  const deadlines = allItems.flatMap((item) => {
+    const { dueDate } = workOf(item);
+    return dueDate === null || isParked(item) ? [] : [daysUntil(dueDate)];
+  });
+  const overdue = deadlines.filter((days) => days < 0).length;
+  const dueToday = deadlines.filter((days) => days === 0).length;
   const summary = total === 0
     ? "Nothing waiting on anyone else"
     : [overdue > 0 ? `${overdue} overdue` : null, dueToday > 0 ? `${dueToday} today` : null]
@@ -366,62 +314,37 @@ function AssignedOutCard({
         <span class="rounded-full bg-accent-soft px-2.5 py-1 text-[11px] font-semibold tabular-nums text-accent">
           {total}
         </span>
-        {open ? <ChevronDown class="h-3.5 w-3.5 text-faint" /> : <ChevronRight class="h-3.5 w-3.5 text-faint" />}
+        <Chevron open={open} class="h-3.5 w-3.5 text-faint" />
       </button>
 
-      {open ? (
-        total === 0 ? (
-          <p class="px-4 py-5 text-center text-[12px] text-faint">
-            Nothing is waiting on anyone else.
-          </p>
-        ) : (
-          <>
-            {visibleDelegated.length > 0 ? (
-              <div>
-                <div class="flex items-baseline gap-1.5 px-3 pt-3 pb-1">
-                  <h4 class="text-[11px] font-semibold uppercase tracking-[0.07em] text-faint">
-                    Delegated
-                  </h4>
-                  <span class="text-[11px] tabular-nums text-faint">{delegated.length}</span>
-                </div>
-                <ul>{visibleDelegated.map((item) => (
-                  <AssignedOutRow
-                    key={item.kind === "task" ? item.task.id : item.subtask.id}
-                    item={item}
-                    mode="delegated"
-                  />
-                ))}</ul>
-              </div>
-            ) : null}
-            {visibleWaiting.length > 0 ? (
-              <div class={visibleDelegated.length > 0 ? "border-t border-line" : undefined}>
-                <div class="flex items-baseline gap-1.5 px-3 pt-3 pb-1">
-                  <h4 class="text-[11px] font-semibold uppercase tracking-[0.07em] text-faint">
-                    Their turn
-                  </h4>
-                  <span class="text-[11px] tabular-nums text-faint">{waitingOn.length}</span>
-                </div>
-                <ul>{visibleWaiting.map((item) => (
-                  <AssignedOutRow
-                    key={item.kind === "task" ? item.task.id : item.subtask.id}
-                    item={item}
-                    mode="waiting"
-                  />
-                ))}</ul>
-              </div>
-            ) : null}
-            {total > ASSIGNED_OUT_PREVIEW ? (
-              <button
-                type="button"
-                onClick={() => setShowAll((value) => !value)}
-                class="w-full border-t border-line px-4 py-2.5 text-center text-[12px] font-medium text-accent transition-colors hover:bg-raised"
-              >
-                {showAll ? "Show less" : `View all ${total}`}
-              </button>
-            ) : null}
-          </>
-        )
-      ) : null}
+      {open && total === 0 && (
+        <p class="px-4 py-5 text-center text-[12px] text-faint">Nothing is waiting on anyone else.</p>
+      )}
+      {open && (
+        <>
+          <AssignedOutGroup
+            label="Delegated"
+            count={delegated.length}
+            items={visible.slice(0, delegated.length)}
+          />
+          <AssignedOutGroup
+            label="Their turn"
+            count={waitingOn.length}
+            items={visible.slice(delegated.length)}
+            theirTurn
+            class={delegated.length > 0 ? "border-t border-line" : undefined}
+          />
+        </>
+      )}
+      {open && total > ASSIGNED_OUT_PREVIEW && (
+        <button
+          type="button"
+          onClick={() => setShowAll((value) => !value)}
+          class="w-full border-t border-line px-4 py-2.5 text-center text-[12px] font-medium text-accent transition-colors hover:bg-raised"
+        >
+          {showAll ? "Show less" : `View all ${total}`}
+        </button>
+      )}
     </section>
   );
 }
@@ -439,11 +362,7 @@ function SnoozedBucket({ tasks, meId }: { tasks: StoreTask[]; meId?: string }) {
         aria-expanded={open}
         class="mb-1 flex w-full items-center gap-1.5 px-2 text-left"
       >
-        {open ? (
-          <ChevronDown class="h-3 w-3 text-faint" />
-        ) : (
-          <ChevronRight class="h-3 w-3 text-faint" />
-        )}
+        <Chevron open={open} class="h-3 w-3 text-faint" />
         <h3 class="text-[11px] font-semibold uppercase tracking-[0.07em] text-faint">Snoozed</h3>
         <span class="text-[11px] tabular-nums text-faint">{tasks.length}</span>
       </button>
@@ -461,12 +380,6 @@ function myWorkRows(): HTMLElement[] {
   return Array.from(document.querySelectorAll<HTMLElement>("[data-mw-row]"));
 }
 
-function isTyping(target: EventTarget | null): boolean {
-  const el = target as HTMLElement | null;
-  if (!el || typeof el.tagName !== "string") return false;
-  return el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable === true;
-}
-
 /**
  * My Work's keyboard: J/K (or the arrows) move through the rows, Enter opens
  * the focused one (rows are buttons, so that part is native), and N starts a
@@ -482,11 +395,24 @@ export function myWorkKey(ev: KeyboardEvent, rows: HTMLElement[], active: Elemen
   return null;
 }
 
+/** The line under the greeting. Counts everything assigned, snoozed included, so
+ *  it never contradicts the sidebar's badge; the snoozed share is called out
+ *  separately because it is not work for today. */
+function openWorkSummary(tasks: StoreTask[], subtasks: OpenSubtask[], snoozed: number): string {
+  if (tasks.length + subtasks.length === 0) return "Nothing is assigned to you right now.";
+  const listIds = new Set([...tasks, ...subtasks.map((s) => s.parent)].map((t) => t.listId));
+  const counts = [
+    tasks.length > 0 && plural(tasks.length, "open task"),
+    subtasks.length > 0 && plural(subtasks.length, "subtask"),
+  ];
+  return `${counts.filter(Boolean).join(" and ")} across ${plural(listIds.size, "list")}${snoozed > 0 ? `, ${snoozed} snoozed` : ""}.`;
+}
+
 export function MyWork() {
   const user = me.value;
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
-      if (isTyping(ev.target) || document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      if (isTypingElement(ev.target) || document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       const rows = myWorkRows();
       const action = myWorkKey(ev, rows, document.activeElement);
       if (action === null) return;
@@ -508,18 +434,15 @@ export function MyWork() {
   }, []);
   const all = myOpenTasks(user?.id);
   const allSubtasks = myOpenSubtasks(user?.id);
+  const snoozedTasks = all.filter((t) => isSnoozed(t.snoozedUntil));
   // A snoozed task is not what you are doing today, so it leaves its due-date
   // bucket entirely rather than sitting in Overdue accusing you of something
-  // you already decided to defer. A subtask follows its parent's snooze: the
-  // parent was deferred as a whole, steps included.
-  const snoozedTasks = all.filter((t) => isSnoozed(t.snoozedUntil));
-  const tasks = all.filter((t) => !isSnoozed(t.snoozedUntil));
-  const activeSubtasks = allSubtasks.filter((s) => !isSnoozed(s.parent.snoozedUntil));
-  const items: WorkItem[] = [
-    ...tasks.map((task): WorkItem => ({ kind: "task", task })),
-    ...activeSubtasks.map((s): WorkItem => ({ kind: "subtask", subtask: s.subtask, parent: s.parent })),
-  ].sort(compareItems);
-  const buckets = bucketize(items);
+  // you already decided to defer.
+  const buckets = bucketize(
+    [...all.map(asTaskItem), ...allSubtasks.map(asSubtaskItem)]
+      .filter((item) => !isParked(item))
+      .sort((a, b) => byUrgency(workOf(a), workOf(b)))
+  );
   const delegated = assignedOutBy(user?.id);
   const waitingOn = waitingOnOthersTasks(user?.id);
 
@@ -528,25 +451,10 @@ export function MyWork() {
       <div class="grid items-start gap-y-6 xl:grid-cols-[minmax(0,860px)_320px] xl:gap-x-7">
         <header class="min-w-0 xl:col-start-1 xl:row-start-1">
           <h2 class="text-[20px] font-semibold tracking-[-0.02em] text-text">
-            {user ? `Hi ${user.name.split(" ")[0] ?? user.name}` : "My Work"}
+            {user ? `Hi ${firstName(user)}` : "My Work"}
           </h2>
-          {/* Counts everything assigned, snoozed included, so this never
-              contradicts the sidebar's badge; the snoozed share is called out
-              separately because it is not work for today. */}
           <p class="mt-1 text-[13px] text-muted">
-            {all.length === 0 && allSubtasks.length === 0
-              ? "Nothing is assigned to you right now."
-              : (() => {
-                  const listCount = new Set([
-                    ...all.map((t) => t.listId),
-                    ...allSubtasks.map((s) => s.parent.listId),
-                  ]).size;
-                  const parts = [];
-                  if (all.length > 0) parts.push(`${all.length} open ${all.length === 1 ? "task" : "tasks"}`);
-                  if (allSubtasks.length > 0)
-                    parts.push(`${allSubtasks.length} ${allSubtasks.length === 1 ? "subtask" : "subtasks"}`);
-                  return `${parts.join(" and ")} across ${listCount} ${listCount === 1 ? "list" : "lists"}${snoozedTasks.length > 0 ? `, ${snoozedTasks.length} snoozed` : ""}.`;
-                })()}
+            {openWorkSummary(all, allSubtasks, snoozedTasks.length)}
           </p>
         </header>
 
@@ -558,14 +466,9 @@ export function MyWork() {
           ) : (
             <div class="space-y-7">
               {buckets.map((b) => (
-                <section key={b.key}>
+                <section key={b.label}>
                   <div class="mb-1 flex items-baseline gap-2 px-2">
-                    <h3
-                      class={cn(
-                        "text-[11px] font-semibold uppercase tracking-[0.07em]",
-                        b.tone === "overdue" ? "text-danger" : b.tone === "now" ? "text-accent" : "text-faint"
-                      )}
-                    >
+                    <h3 class={cn("text-[11px] font-semibold uppercase tracking-[0.07em]", b.tone)}>
                       {b.label}
                     </h3>
                     <span class="text-[11px] tabular-nums text-faint">{b.items.length}</span>

@@ -11,46 +11,46 @@ import { useState } from "preact/hooks";
 import type { Space } from "@flow/shared";
 import { settingsApi } from "../lib/api.js";
 import { toast } from "../lib/toast.js";
+import { orderedSpaces } from "../shell/data.js";
 import { spaces, users } from "../store/index.js";
-import { ChevronDown, ChevronRight } from "../shell/ui.js";
 import {
-  Button, Confirm, Empty, ErrorNote, Loading, Panel, Switch, Tag, errorMessage, useAsync,
+  AsyncBody, Button, Confirm, Empty, ExpandButton, Panel, Switch, Tag, saveOptimistically, useAsync, useSubmit,
 } from "./ui.js";
 
 /** Full-replace membership editor for one private space. Loads the current
  *  member list on first expand, then edits locally until Save — no per-click
  *  network round trip, matching the server's full-replace PUT semantics. */
 function MembersEditor({ space }: { space: Space }) {
-  const { status, data, error, reload } = useAsync(
-    () => settingsApi.spaceMembers(space.id),
-    [space.id]
-  );
+  const result = useAsync(() => settingsApi.spaceMembers(space.id), [space.id]);
   const [selected, setSelected] = useState<Set<string> | null>(null);
-  const [saving, setSaving] = useState(false);
+  const [saving, submit] = useSubmit();
 
   // Seed local selection from the server the first time it lands; after that,
   // the checkboxes are the source of truth until Save (or a fresh load).
-  const current = selected ?? (data ? new Set(data.userIds) : null);
+  const loaded = new Set(result.data?.userIds);
+  const current = selected ?? loaded;
+  const dirty = current.size !== loaded.size || [...current].some((id) => !loaded.has(id));
 
   const candidates = users.value
-    .filter((u) => !u.deactivated)
-    .filter((u) => u.role === "member" || (current?.has(u.id) ?? false))
+    .filter((u) => !u.deactivated && (u.role === "member" || current.has(u.id)))
     .sort((a, b) => a.name.localeCompare(b.name));
 
-  const dirty = current !== null && data !== null && !setsEqual(current, new Set(data.userIds));
+  function toggle(userId: string, checked: boolean): void {
+    const next = new Set(current);
+    if (checked) next.add(userId);
+    else next.delete(userId);
+    setSelected(next);
+  }
 
-  async function save(): Promise<void> {
-    if (!current) return;
-    setSaving(true);
-    try {
-      const result = await settingsApi.setSpaceMembers(space.id, [...current]);
-      setSelected(new Set(result.userIds));
-      toast(`Saved members for ${space.name}.`, "info");
-    } catch (err) {
-      toast(`Couldn't save members for ${space.name} — ${errorMessage(err)}`, "error");
-    } finally {
-      setSaving(false);
-    }
+  function save(): void {
+    void submit(
+      async () => {
+        const saved = await settingsApi.setSpaceMembers(space.id, [...current]);
+        setSelected(new Set(saved.userIds));
+        toast(`Saved members for ${space.name}.`, "info");
+      },
+      (why) => toast(`Couldn't save members for ${space.name} — ${why}`, "error")
+    );
   }
 
   return (
@@ -59,93 +59,65 @@ function MembersEditor({ space }: { space: Space }) {
         Owners and admins always have access and are not listed below. Everyone
         else needs to be checked here to see this space.
       </p>
-      {status === "loading" && <Loading />}
-      {status === "error" && error && <ErrorNote message={error} onRetry={reload} />}
-      {status === "ok" && current && (
-        <>
-          {candidates.length === 0 ? (
-            <p class="text-[13px] text-faint">No eligible members to add.</p>
-          ) : (
-            <ul class="space-y-1">
-              {candidates.map((u) => (
-                <li key={u.id}>
-                  <label class="flex cursor-pointer items-center gap-2 rounded-md px-1.5 py-1 text-[13px] text-text hover:bg-bg">
-                    <input
-                      type="checkbox"
-                      checked={current.has(u.id)}
-                      onChange={(e) => {
-                        const checked = (e.currentTarget as HTMLInputElement).checked;
-                        const next = new Set(current);
-                        if (checked) next.add(u.id);
-                        else next.delete(u.id);
-                        setSelected(next);
-                      }}
-                    />
-                    <span class="min-w-0 flex-1 truncate">{u.name}</span>
-                    {u.role !== "member" && <Tag tone="accent">{u.role}</Tag>}
-                  </label>
-                </li>
-              ))}
-            </ul>
-          )}
-          <div class="mt-3 flex items-center gap-2">
-            <Button tone="primary" size="xs" disabled={!dirty || saving} onClick={() => void save()}>
-              {saving ? "Saving…" : "Save"}
-            </Button>
-            {dirty && (
-              <span class="text-[12px] text-faint">Unsaved changes.</span>
+      <AsyncBody result={result}>
+        {() => (
+          <>
+            {candidates.length === 0 ? (
+              <p class="text-[13px] text-faint">No eligible members to add.</p>
+            ) : (
+              <ul class="space-y-1">
+                {candidates.map((u) => (
+                  <li key={u.id}>
+                    <label class="flex cursor-pointer items-center gap-2 rounded-md px-1.5 py-1 text-[13px] text-text hover:bg-bg">
+                      <input
+                        type="checkbox"
+                        checked={current.has(u.id)}
+                        onChange={(e) => toggle(u.id, (e.currentTarget as HTMLInputElement).checked)}
+                      />
+                      <span class="min-w-0 flex-1 truncate">{u.name}</span>
+                      {u.role !== "member" && <Tag tone="accent">{u.role}</Tag>}
+                    </label>
+                  </li>
+                ))}
+              </ul>
             )}
-          </div>
-        </>
-      )}
+            <div class="mt-3 flex items-center gap-2">
+              <Button tone="primary" size="xs" disabled={!dirty || saving} onClick={save}>
+                {saving ? "Saving…" : "Save"}
+              </Button>
+              {dirty && <span class="text-[12px] text-faint">Unsaved changes.</span>}
+            </div>
+          </>
+        )}
+      </AsyncBody>
     </div>
   );
-}
-
-function setsEqual(a: Set<string>, b: Set<string>): boolean {
-  if (a.size !== b.size) return false;
-  for (const v of a) if (!b.has(v)) return false;
-  return true;
 }
 
 function SpaceRow({ space }: { space: Space }) {
   const [expanded, setExpanded] = useState(false);
   const [confirming, setConfirming] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busy, submit] = useSubmit();
   const isPrivate = space.visibility === "private";
 
-  async function flip(next: "workspace" | "private"): Promise<void> {
-    setConfirming(false);
-    setBusy(true);
-    const before = spaces.value;
-    spaces.value = before.map((s) => (s.id === space.id ? { ...s, visibility: next } : s));
-    try {
-      const saved = await settingsApi.setSpaceVisibility(space.id, next);
-      spaces.value = spaces.value.map((s) => (s.id === saved.id ? saved : s));
-      if (next === "private") setExpanded(true);
-    } catch (err) {
-      spaces.value = before;
-      toast(`Couldn't change ${space.name}'s visibility — ${errorMessage(err)}`, "error");
-    } finally {
-      setBusy(false);
-    }
+  function flip(): void {
+    const visibility = isPrivate ? "workspace" : "private";
+    void submit(
+      async () => {
+        await saveOptimistically(spaces, space.id, { visibility }, () =>
+          settingsApi.setSpaceVisibility(space.id, visibility)
+        );
+        if (visibility === "private") setExpanded(true);
+      },
+      (why) => toast(`Couldn't change ${space.name}'s visibility — ${why}`, "error")
+    );
   }
-
-  const Chevron = expanded ? ChevronDown : ChevronRight;
 
   return (
     <div class="border-b border-line last:border-b-0">
       <div class="flex items-center gap-3 px-4 py-2.5">
         {isPrivate ? (
-          <button
-            type="button"
-            onClick={() => setExpanded((v) => !v)}
-            aria-expanded={expanded}
-            aria-label={expanded ? `Collapse ${space.name}` : `Expand ${space.name}`}
-            class="shrink-0 rounded p-0.5 text-faint hover:bg-bg hover:text-text"
-          >
-            <Chevron class="h-3.5 w-3.5" />
-          </button>
+          <ExpandButton name={space.name} expanded={expanded} onToggle={() => setExpanded((v) => !v)} />
         ) : (
           <span class="w-[18px] shrink-0" />
         )}
@@ -180,8 +152,8 @@ function SpaceRow({ space }: { space: Space }) {
             }
             confirmLabel={isPrivate ? "Make workspace-visible" : "Make private"}
             tone={isPrivate ? "primary" : "danger"}
-            onConfirm={() => void flip(isPrivate ? "workspace" : "private")}
-            onCancel={() => setConfirming(false)}
+            onConfirm={flip}
+            onClose={() => setConfirming(false)}
           />
         </div>
       )}
@@ -192,7 +164,7 @@ function SpaceRow({ space }: { space: Space }) {
 }
 
 export function SpacesTab() {
-  const rows = [...spaces.value].sort((a, b) => a.position - b.position);
+  const rows = orderedSpaces(true);
 
   return (
     <Panel

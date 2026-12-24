@@ -1,28 +1,19 @@
-import { describe, expect, it } from "vitest";
+import { expect, it } from "vitest";
 import { titleLink } from "./title-link.js";
 
-describe("titleLink", () => {
-  it("returns a bare URL title as-is", () => {
-    expect(titleLink("https://x.com/example/status/1234567890")).toBe(
-      "https://x.com/example/status/1234567890"
-    );
-  });
-
-  it("finds a URL inside a sentence and drops trailing punctuation", () => {
-    expect(titleLink("Read this: https://example.com/post.")).toBe("https://example.com/post");
-    expect(titleLink("(see https://example.com/a)")).toBe("https://example.com/a");
-  });
-
-  it("keeps a paren the URL itself opened", () => {
-    expect(titleLink("https://en.wikipedia.org/wiki/Flow_(psychology)")).toBe(
-      "https://en.wikipedia.org/wiki/Flow_(psychology)"
-    );
-  });
-
-  it("ignores titles with no http(s) link", () => {
-    expect(titleLink("Call the printer")).toBeNull();
-    expect(titleLink("javascript:alert(1)")).toBeNull();
-    expect(titleLink("x.com/someone/status/1")).toBeNull();
-    expect(titleLink("https://")).toBeNull();
-  });
+it.each([
+  // A bare URL comes back as it is.
+  ["https://x.com/example/status/1234567890", "https://x.com/example/status/1234567890"],
+  // Inside a sentence, trailing punctuation is dropped.
+  ["Read this: https://example.com/post.", "https://example.com/post"],
+  ["(see https://example.com/a)", "https://example.com/a"],
+  // A paren the URL itself opened stays.
+  ["https://en.wikipedia.org/wiki/Flow_(psychology)", "https://en.wikipedia.org/wiki/Flow_(psychology)"],
+  // No http(s) link at all.
+  ["Call the printer", null],
+  ["javascript:alert(1)", null],
+  ["x.com/someone/status/1", null],
+  ["https://", null],
+])("titleLink(%j) is %j", (title, link) => {
+  expect(titleLink(title)).toBe(link);
 });

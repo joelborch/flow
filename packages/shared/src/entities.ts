@@ -12,32 +12,38 @@ export const Id = z.string().min(4);
 // Epoch milliseconds everywhere. No Date objects across boundaries.
 export const Ts = z.number().int().nonnegative();
 
+/** Text capped at one of the LIMITS, refused with a message that names the field. */
+export const cappedText = (label: string, max: number): z.ZodString =>
+  z.string().max(max, `${label} must be ${max} characters or fewer.`);
+
 /** Task/subtask title: non-empty, capped. Fresh instance per call so callers
  *  can chain `.optional()` without sharing schema state. */
-export const taskTitle = (): z.ZodString =>
-  z.string().min(1).max(LIMITS.titleMax, `Title must be ${LIMITS.titleMax} characters or fewer.`);
+export const taskTitle = (): z.ZodString => cappedText("Title", LIMITS.titleMax).min(1);
 
 export const taskDescription = (): z.ZodString =>
-  z
-    .string()
-    .max(LIMITS.descriptionMax, `Description must be ${LIMITS.descriptionMax} characters or fewer.`);
+  cappedText("Description", LIMITS.descriptionMax);
 
 export const taskTags = (): z.ZodArray<z.ZodString> =>
   z
-    .array(z.string().max(LIMITS.tagMax, `Each tag must be ${LIMITS.tagMax} characters or fewer.`))
+    .array(cappedText("Each tag", LIMITS.tagMax))
     .max(LIMITS.tagsMax, `A task can carry at most ${LIMITS.tagsMax} tags.`);
 
+export const subtaskTitle = (): z.ZodString =>
+  cappedText("Subtask title", LIMITS.subtaskTitleMax).min(1);
+
 /** Plain text riding along with a subtask: the "how", where the title is the "what". */
-export const subtaskNote = (): z.ZodString =>
-  z
-    .string()
-    .max(LIMITS.subtaskNoteMax, `Note must be ${LIMITS.subtaskNoteMax} characters or fewer.`);
+export const subtaskNote = (): z.ZodString => cappedText("Note", LIMITS.subtaskNoteMax);
 
 /** The free-text half of a snooze: who or what the task is waiting on. */
-export const blockedNote = (): z.ZodString =>
-  z
-    .string()
-    .max(LIMITS.blockedNoteMax, `Note must be ${LIMITS.blockedNoteMax} characters or fewer.`);
+export const blockedNote = (): z.ZodString => cappedText("Note", LIMITS.blockedNoteMax);
+
+/** Comment markdown. */
+export const commentBody = (): z.ZodString =>
+  cappedText("Comment body", LIMITS.commentBodyMax).min(1);
+
+/** What a handoff wants sent back. */
+export const returnFormat = (): z.ZodString =>
+  cappedText("Return format", LIMITS.handoffReturnMax);
 
 export const Role = z.enum(["owner", "admin", "member"]);
 export type Role = z.infer<typeof Role>;
@@ -124,11 +130,7 @@ export const Handoff = z.object({
   /** Whose agent filed it. The recipient is the task's assignee. */
   requestedBy: Id,
   state: HandoffState,
-  returnFormat: z
-    .string()
-    .max(LIMITS.handoffReturnMax, `Return format must be ${LIMITS.handoffReturnMax} characters or fewer.`)
-    .nullable()
-    .default(null),
+  returnFormat: returnFormat().nullable().default(null),
   /** Tasks the recipient's agent should read before starting. */
   contextTaskIds: z.array(Id).max(LIMITS.handoffContextMax).default([]),
   stateChangedAt: Ts,
@@ -187,10 +189,7 @@ export type Task = z.infer<typeof Task>;
 export const Subtask = z.object({
   id: Id,
   taskId: Id,
-  title: z
-    .string()
-    .min(1)
-    .max(LIMITS.subtaskTitleMax, `Subtask title must be ${LIMITS.subtaskTitleMax} characters or fewer.`),
+  title: subtaskTitle(),
   done: z.boolean().default(false),
   assigneeId: Id.nullable().default(null),
   assignedBy: Id.nullable().default(null),
@@ -211,10 +210,7 @@ export const Comment = z.object({
   id: Id,
   taskId: Id,
   authorId: Id,
-  body: z
-    .string()
-    .min(1)
-    .max(LIMITS.commentBodyMax, `Comment body must be ${LIMITS.commentBodyMax} characters or fewer.`), // markdown
+  body: commentBody(),
   createdAt: Ts,
   /** How it was posted; "api"/"mcp" mean the author's agent wrote it. Null before this was recorded. */
   via: ActorVia.nullable().default(null),

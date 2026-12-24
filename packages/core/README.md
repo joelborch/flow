@@ -29,11 +29,13 @@ const task = await stub.createTask({ listId, title: "Ship it" }, actor);
 | `src/schema.ts` | Tables, indexes, FTS5 triggers, migration runner (`core-0001..0017`), seed |
 | `src/turn.ts` | `Turn`: one mutation = rows + deltas + audit, committed together |
 | `src/rows.ts` | SQL row shapes and mappings to `@flow/shared` entities |
+| `src/sql.ts` | Row readers (`findOne`, `findAll`, `column`, `scalar`) and the `Where` / `RowPatch` builders |
 | `src/statuses.ts` | Per-list status semantics and case-insensitive name resolution |
 | `src/position.ts` | Fractional ordering and column rebalancing |
 | `src/search.ts` | FTS5 + filters + keyset pagination |
 | `src/query.ts` | Read-only SQL query validation and `QUERY_VIEWS` execution |
 | `src/sandbox-seed.ts` | SQL seeding helpers and rate budget for the public sandbox |
+| `src/rolling-minute.ts` | In-memory per-minute counter behind the query and sandbox write budgets |
 | `src/id.ts` | Prefixed nanoid-style ids (`crypto.getRandomValues`) |
 | `src/visibility.ts` | Per-space permissions: who can see and write which spaces |
 | `src/sync-floor.ts` | Resync floor forcing a snapshot after visibility-changing turns |

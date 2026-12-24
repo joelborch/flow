@@ -15,15 +15,14 @@ import { QUERY_DEFAULT_ROWS, QUERY_MAX_ROWS } from "@flow/core/query";
 import {
   BulkUpdateInput,
   CreateCommentInput,
+  CreateSubtaskInput,
   CreateTaskInput,
   Id,
-  LIMITS,
   ListHandoffsInput,
   MoveTaskInput,
   ReplyHandoffInput,
   RequestHandoffInput,
   SearchTasksInput,
-  subtaskNote,
   ToggleSubtaskInput,
   Ts,
   UpdateTaskInput,
@@ -37,8 +36,8 @@ import {
  * context on unless it already knows it needs the long form. Trimming is per
  * tool and documented on the tool itself.
  */
-export const Format = z.enum(["concise", "detailed"]).default("concise");
-export type Format = z.infer<typeof Format>;
+const Format = z.enum(["concise", "detailed"]).default("concise");
+type Format = z.infer<typeof Format>;
 
 /** Reused verbatim from the contract — same vocabulary as REST. */
 export const SearchTasksArgs = SearchTasksInput.extend({ format: Format });
@@ -108,23 +107,7 @@ export const BulkCreateTasksArgs = z.object({
 /** Batch create under one parent. Subtasks are done/not-done — no status. */
 export const CreateSubtasksArgs = z.object({
   taskId: Id,
-  subtasks: z
-    .array(
-      z.object({
-        title: z
-          .string()
-          .min(1)
-          .max(
-            LIMITS.subtaskTitleMax,
-            `Subtask title must be ${LIMITS.subtaskTitleMax} characters or fewer.`
-          ),
-        assigneeId: Id.nullable().optional(),
-        dueDate: Ts.nullable().optional(),
-        note: subtaskNote().nullable().optional(),
-      })
-    )
-    .min(1)
-    .max(100),
+  subtasks: z.array(CreateSubtaskInput.omit({ taskId: true })).min(1).max(100),
 });
 
 export const ListAutomationsArgs = z.object({
@@ -153,7 +136,7 @@ export const GetAuditLogArgs = z.object({
   limit: z.number().int().min(1).max(500).default(50),
 });
 
-/** `POST /api/query`'s body: one read-only SELECT over the *_v views. */
+/** One read-only SELECT (or WITH … SELECT) over the *_v views; also `POST /api/query`'s body. */
 export const QueryArgs = z.object({
   sql: z.string().min(1),
   maxRows: z.number().int().min(1).max(QUERY_MAX_ROWS).default(QUERY_DEFAULT_ROWS),

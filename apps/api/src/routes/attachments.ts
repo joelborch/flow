@@ -2,17 +2,17 @@
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { z } from "zod";
-import { Id, type Attachment } from "@flow/shared";
+import { errorMessage, type Attachment } from "@flow/shared";
 import { id, ID_PREFIX } from "@flow/core/id";
 import { requireAdmin, requireAuth } from "../auth.js";
 import { workspace } from "../do.js";
 import type { AppEnv } from "../env.js";
-import { ApiError, badRequest, notFound, parseOrThrow, readJson, tooLarge } from "../errors.js";
+import { ApiError, badRequest, idParam, notFound, readInput, tooLarge } from "../errors.js";
 
 export const attachmentRoutes = new Hono<AppEnv>();
 
 /** Hard ceiling per file. */
-export const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024; // 100 MB
+const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024; // 100 MB
 
 const DEFAULT_MIME = "application/octet-stream";
 
@@ -27,7 +27,7 @@ const DEFAULT_MIME = "application/octet-stream";
  * apps/web/src/task/Attachments.tsx mirrors this list to decide which links open
  * in a tab and which download.
  */
-export const INLINE_MIME_TYPES: ReadonlySet<string> = new Set([
+const INLINE_MIME_TYPES: ReadonlySet<string> = new Set([
   "image/png",
   "image/jpeg",
   "image/gif",
@@ -57,7 +57,7 @@ export function mimeEssence(raw: string | null | undefined): string | null {
  * `writeHttpMetadata()`, whose stored disposition (every pre-fix upload says
  * `inline`) and uploader-supplied type must never win.
  */
-export function applyDownloadHeaders(headers: Headers, mimeType: string, filename: string): void {
+function applyDownloadHeaders(headers: Headers, mimeType: string, filename: string): void {
   headers.set("Content-Type", mimeEssence(mimeType) ?? DEFAULT_MIME);
   headers.set("Content-Disposition", contentDisposition(filename, mimeType));
   applyLockdownHeaders(headers);
@@ -124,12 +124,11 @@ export function attachmentKey(taskId: string, attachmentId: string, filename: st
  */
 attachmentRoutes.post("/tasks/:taskId/attachments", async (c) => {
   const auth = requireAuth(c);
-  const taskId = parseOrThrow(Id, c.req.param("taskId"), "taskId");
+  const taskId = idParam(c, "taskId");
 
   // Also the permission check: a task in a private space the caller cannot see
   // throws here, before a single byte reaches R2.
-  const detail = await workspace(c.env).getTaskDetail(taskId, auth.user.id);
-  if (!detail) throw notFound(`no task ${taskId}`);
+  await workspace(c.env).getTaskDetail(taskId, auth.user.id);
 
   const filename = sanitizeFilename(
     c.req.query("filename") ?? c.req.header("X-Filename") ?? "upload.bin"
@@ -158,10 +157,8 @@ attachmentRoutes.post("/tasks/:taskId/attachments", async (c) => {
   // Uploader-controlled, so it is only ever advisory: the download path decides
   // disposition from an allowlist and pins nosniff + a sandbox CSP.
   const mimeType = mimeEssence(c.req.header("Content-Type")) ?? DEFAULT_MIME;
-  // The R2 key has to exist before the upload, so the id is minted here and
-  // passed to the DO. packages/core generates its own id today and ignores this,
-  // which is harmless — the key then embeds this upload id rather than the
-  // attachment id — and becomes exact the moment it honours `input.id`.
+  // The R2 key embeds the attachment id and has to exist before the upload, so
+  // the id is minted here and passed to the DO.
   const attachmentId = id(ID_PREFIX.attachment);
   const r2Key = attachmentKey(taskId, attachmentId, filename);
 
@@ -192,11 +189,11 @@ attachmentRoutes.post("/tasks/:taskId/attachments", async (c) => {
 
 attachmentRoutes.get("/tasks/:taskId/attachments", async (c) => {
   const auth = requireAuth(c);
-  const taskId = parseOrThrow(Id, c.req.param("taskId"), "taskId");
+  const taskId = idParam(c, "taskId");
   // Through getTaskDetail rather than listAttachments: it is the read that
   // applies per-space permissions, and it returns the attachments anyway.
-  const detail = await workspace(c.env).getTaskDetail(taskId, auth.user.id);
-  return c.json({ attachments: detail.attachments });
+  const { attachments } = await workspace(c.env).getTaskDetail(taskId, auth.user.id);
+  return c.json({ attachments });
 });
 
 /**
@@ -209,21 +206,13 @@ attachmentRoutes.get("/tasks/:taskId/attachments", async (c) => {
  */
 attachmentRoutes.patch("/attachments/:attachmentId/storage", async (c) => {
   const auth = requireAdmin(c);
-  const attachmentId = parseOrThrow(Id, c.req.param("attachmentId"), "attachmentId");
-  const body = parseOrThrow(AttachmentStorageBody, await readJson(c));
+  const attachmentId = idParam(c, "attachmentId");
+  const body = await readInput(c, AttachmentStorageBody);
   const ws = workspace(c.env);
 
   if (body.action === "finalize_drive") {
-    const attachment = await ws.setAttachmentDriveStorage(
-      {
-        attachmentId,
-        driveFileId: body.driveFileId,
-        driveWebViewLink: body.driveWebViewLink,
-        driveDestination: body.driveDestination,
-      },
-      auth.actor
-    );
-    return c.json(attachment);
+    const { action: _, ...drive } = body;
+    return c.json(await ws.setAttachmentDriveStorage({ attachmentId, ...drive }, auth.actor));
   }
 
   const attachment = await ws.getAttachment(attachmentId);
@@ -255,7 +244,7 @@ attachmentRoutes.patch("/attachments/:attachmentId/storage", async (c) => {
  */
 attachmentRoutes.get("/attachments/:attachmentId", async (c) => {
   const auth = requireAuth(c);
-  const attachmentId = parseOrThrow(Id, c.req.param("attachmentId"), "attachmentId");
+  const attachmentId = idParam(c, "attachmentId");
 
   const ws = workspace(c.env);
   const meta = await ws.getAttachment(attachmentId);
@@ -273,11 +262,11 @@ attachmentRoutes.get("/attachments/:attachmentId", async (c) => {
  */
 attachmentRoutes.get("/tasks/:taskId/attachments/:attachmentId", async (c) => {
   const auth = requireAuth(c);
-  const taskId = parseOrThrow(Id, c.req.param("taskId"), "taskId");
-  const attachmentId = parseOrThrow(Id, c.req.param("attachmentId"), "attachmentId");
+  const taskId = idParam(c, "taskId");
+  const attachmentId = idParam(c, "attachmentId");
 
-  const detail = await workspace(c.env).getTaskDetail(taskId, auth.user.id);
-  const meta = detail.attachments.find((a) => a.id === attachmentId);
+  const { attachments } = await workspace(c.env).getTaskDetail(taskId, auth.user.id);
+  const meta = attachments.find((a) => a.id === attachmentId);
   if (!meta) throw notFound(`no attachment ${attachmentId} on task ${taskId}`);
   return streamAttachment(c, meta);
 });
@@ -289,7 +278,7 @@ attachmentRoutes.get("/tasks/:taskId/attachments/:attachmentId", async (c) => {
  * (multi-range, or a unit other than bytes): a 200 with the full body is always
  * a valid answer to a Range request, whereas a wrong 206 is not.
  */
-export type ParsedRange =
+type ParsedRange =
   | { kind: "none" }
   | { kind: "unsatisfiable" }
   | { kind: "range"; offset: number; length: number };
@@ -303,47 +292,33 @@ export type ParsedRange =
  * silently truncated 206.
  */
 export function parseRangeHeader(header: string | null | undefined, size: number): ParsedRange {
-  if (header === null || header === undefined || header.trim() === "") return { kind: "none" };
-
-  const match = /^bytes\s*=\s*(\d*)\s*-\s*(\d*)$/i.exec(header.trim());
-  if (!match) return { kind: "none" }; // multi-range or unknown unit: serve whole
+  const match = /^bytes\s*=\s*(\d*)\s*-\s*(\d*)$/i.exec((header ?? "").trim());
+  if (!match) return { kind: "none" }; // absent, multi-range or unknown unit: serve whole
   const [, rawStart, rawEnd] = match;
   if (rawStart === "" && rawEnd === "") return { kind: "none" };
 
   // Suffix form: the last N bytes.
   if (rawStart === "") {
     const suffix = Number(rawEnd);
-    if (!Number.isSafeInteger(suffix) || suffix <= 0) return { kind: "unsatisfiable" };
-    if (size === 0) return { kind: "unsatisfiable" };
     const length = Math.min(suffix, size);
+    if (!Number.isSafeInteger(suffix) || length === 0) return { kind: "unsatisfiable" };
     return { kind: "range", offset: size - length, length };
   }
 
   const offset = Number(rawStart);
-  if (!Number.isSafeInteger(offset) || offset < 0 || offset >= size) {
-    return { kind: "unsatisfiable" };
-  }
   const lastByte = rawEnd === "" ? size - 1 : Math.min(Number(rawEnd), size - 1);
-  if (!Number.isSafeInteger(lastByte) || lastByte < offset) return { kind: "unsatisfiable" };
+  if (offset > lastByte) return { kind: "unsatisfiable" };
   return { kind: "range", offset, length: lastByte - offset + 1 };
 }
 
 /** `bytes 0-99/1234`, built from what R2 actually returned. */
 export function contentRangeHeader(range: R2Range | undefined, size: number): string | null {
   if (range === undefined) return null;
-  let offset: number;
-  let length: number;
   // R2 can return the union with `suffix` present-but-undefined, so a plain
-  // `"suffix" in range` check takes this branch with NaN math. Check the value.
-  const suffix = (range as { suffix?: number }).suffix;
-  if (typeof suffix === "number") {
-    length = Math.min(suffix, size);
-    offset = size - length;
-  } else {
-    const r = range as { offset?: number; length?: number };
-    offset = r.offset ?? 0;
-    length = r.length ?? size - offset;
-  }
+  // `"suffix" in range` check would do NaN math. Check the value.
+  const r = range as { offset?: number; length?: number; suffix?: number };
+  const offset = typeof r.suffix === "number" ? Math.max(size - r.suffix, 0) : (r.offset ?? 0);
+  const length = (typeof r.suffix === "number" ? undefined : r.length) ?? size - offset;
   if (length <= 0) return null;
   return `bytes ${offset}-${offset + length - 1}/${size}`;
 }
@@ -401,39 +376,46 @@ async function streamAttachment(c: Context<AppEnv>, meta: Attachment): Promise<R
   }
 
   const contentRange = wanted.kind === "range" ? contentRangeHeader(object.range, object.size) : null;
-  if (contentRange !== null) {
-    headers.set("Content-Range", contentRange);
-    return new Response(object.body, { status: 206, headers });
-  }
-  return new Response(object.body, { status: 200, headers });
+  if (contentRange !== null) headers.set("Content-Range", contentRange);
+  return new Response(object.body, { status: contentRange === null ? 200 : 206, headers });
+}
+
+/**
+ * Drop R2 objects whose metadata the DO has just deleted. It returned their
+ * keys (and parked them in pending_object_deletes), so no separate lookup is
+ * needed. Nothing can reach the objects any more, so they go after responding,
+ * and the pending rows are cleared once that succeeds. If it doesn't (Worker
+ * evicted, delete failed), the backup job's daily sweep picks the keys up.
+ */
+export function deleteDetachedObjects(
+  c: Context<AppEnv>,
+  removed: { r2Key: string } | { r2Keys: string[] },
+  failureMsg: string
+): void {
+  const keys = "r2Key" in removed ? removed.r2Key : removed.r2Keys;
+  c.executionCtx.waitUntil(
+    (async () => {
+      try {
+        await c.env.ATTACHMENTS.delete(keys);
+        await workspace(c.env).clearPendingObjectDeletes([keys].flat());
+      } catch (err) {
+        console.error(
+          JSON.stringify({ level: "warn", msg: failureMsg, ...removed, error: errorMessage(err) })
+        );
+      }
+    })()
+  );
 }
 
 attachmentRoutes.delete("/attachments/:attachmentId", async (c) => {
   const auth = requireAuth(c);
-  const attachmentId = parseOrThrow(Id, c.req.param("attachmentId"), "attachmentId");
+  const attachmentId = idParam(c, "attachmentId");
 
-  // The DO returns the r2Key it just detached (and parked in
-  // pending_object_deletes), so no separate lookup is needed. Metadata is
-  // gone, so the object is unreachable; drop it after responding and clear
-  // the pending row once that succeeds — if it doesn't (Worker evicted,
-  // delete failed), the backup job's daily sweep picks the key up.
-  const removed = await workspace(c.env).deleteAttachment(attachmentId, auth.actor);
-  c.executionCtx.waitUntil(
-    (async () => {
-      try {
-        await c.env.ATTACHMENTS.delete(removed.r2Key);
-        await workspace(c.env).clearPendingObjectDeletes([removed.r2Key]);
-      } catch (err) {
-        console.error(
-          JSON.stringify({
-            level: "warn",
-            msg: "orphaned R2 object after attachment delete; backup job sweep will retry",
-            r2Key: removed.r2Key,
-            error: err instanceof Error ? err.message : String(err),
-          })
-        );
-      }
-    })()
+  const { r2Key } = await workspace(c.env).deleteAttachment(attachmentId, auth.actor);
+  deleteDetachedObjects(
+    c,
+    { r2Key },
+    "orphaned R2 object after attachment delete; backup job sweep will retry"
   );
   return c.json({ ok: true, deleted: attachmentId });
 });

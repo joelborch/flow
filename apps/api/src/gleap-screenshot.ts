@@ -4,23 +4,22 @@ import { isRecord, type Attachment, type Actor } from "@flow/shared";
 import { resolveInboundActor } from "./auth.js";
 import { workspace } from "./do.js";
 import type { Env } from "./env.js";
-import { attachmentKey, sanitizeFilename } from "./routes/attachments.js";
+import { attachmentKey } from "./routes/attachments.js";
+import { sha256Hex } from "./tokens.js";
 
-export const GLEAP_TICKET_API = "https://api.gleap.io/v3/tickets";
-export const DEFAULT_GLEAP_ATTACHMENT_HOSTS = [".gleap.io"] as const;
-export const MAX_GLEAP_TICKET_BYTES = 5 * 1024 * 1024;
-export const MAX_GLEAP_SCREENSHOT_BYTES = 20 * 1024 * 1024;
-export const MAX_GLEAP_REDIRECTS = 3;
+const GLEAP_TICKET_API = "https://api.gleap.io/v3/tickets";
+const DEFAULT_GLEAP_ATTACHMENT_HOSTS = [".gleap.io"];
+const MAX_GLEAP_TICKET_BYTES = 5 * 1024 * 1024;
+const MAX_GLEAP_SCREENSHOT_BYTES = 20 * 1024 * 1024;
+const MAX_GLEAP_REDIRECTS = 3;
+/** The image types a screenshot may be, with the extension each is stored under. */
+const SCREENSHOT_EXTENSIONS = new Map([
+  ["image/jpeg", "jpg"],
+  ["image/png", "png"],
+  ["image/webp", "webp"],
+]);
 
-export type GleapScreenshotJob = {
-  kind: "gleap-screenshot";
-  taskId: string;
-  ticketId: string;
-  projectId: string;
-  screenshotUrl: string | null;
-};
-
-export type GleapScreenshotResult =
+type GleapScreenshotResult =
   | { status: "attached"; attachment: Attachment }
   | { status: "already-attached"; attachment: Attachment }
   | { status: "not-ready" }
@@ -50,11 +49,11 @@ export function gleapProjectToken(projectId: string, rawSecret?: string): string
   }
   if (!isRecord(parsed)) return null;
 
-  for (const [key, value] of Object.entries(parsed)) {
-    if (key.trim() === "" || typeof value !== "string" || value.trim() === "") return null;
-  }
-  if (!Object.prototype.hasOwnProperty.call(parsed, exactProjectId)) return null;
-  return asString(parsed[exactProjectId]) || null;
+  const malformed = Object.entries(parsed).some(
+    ([key, value]) => key.trim() === "" || asString(value) === ""
+  );
+  if (malformed || !Object.hasOwn(parsed, exactProjectId)) return null;
+  return asString(parsed[exactProjectId]);
 }
 
 export const GleapScreenshotJobSchema = z
@@ -62,29 +61,23 @@ export const GleapScreenshotJobSchema = z
     kind: z.literal("gleap-screenshot"),
     taskId: z.string().trim().min(1),
     ticketId: z.string().trim().min(1),
-    projectId: z.unknown().optional().transform((v) => (typeof v === "string" ? v.trim() : "")),
-    screenshotUrl: z
-      .union([z.string(), z.null()])
-      .transform((v) => (typeof v === "string" && v.trim() !== "" ? v.trim() : null)),
+    projectId: z.string().trim().catch(""),
+    screenshotUrl: z.string().trim().nullable().transform((v) => v || null),
   })
   .refine((v) => v.projectId !== "" || v.screenshotUrl !== null);
 
-export function parseGleapScreenshotJob(body: unknown): GleapScreenshotJob | null {
-  const parsed = GleapScreenshotJobSchema.safeParse(body);
-  return parsed.success ? parsed.data : null;
-}
+export type GleapScreenshotJob = z.infer<typeof GleapScreenshotJobSchema>;
 
 export function gleapRetryDelay(attempt: number): number {
-  const delays = [10, 30, 60, 120, 300];
-  return delays[Math.max(0, Math.min(attempt - 1, delays.length - 1))] ?? 300;
+  return [10, 30, 60, 120][Math.max(attempt - 1, 0)] ?? 300;
 }
 
-export function gleapAttachmentHosts(configured?: string): string[] {
+function gleapAttachmentHosts(configured?: string): string[] {
   const values = (configured ?? "")
     .split(",")
     .map((value) => value.trim().toLowerCase())
     .filter(Boolean);
-  return values.length > 0 ? values : [...DEFAULT_GLEAP_ATTACHMENT_HOSTS];
+  return values.length > 0 ? values : DEFAULT_GLEAP_ATTACHMENT_HOSTS;
 }
 
 export function assertAllowedGleapAssetUrl(value: string, allowedHosts: readonly string[]): URL {
@@ -111,6 +104,11 @@ export function assertAllowedGleapAssetUrl(value: string, allowedHosts: readonly
   return url;
 }
 
+/** Drop a response nobody will read, so its connection is freed. */
+async function discard(response: Response): Promise<void> {
+  await response.body?.cancel().catch(() => undefined);
+}
+
 async function readBoundedBody(response: Response, limit: number): Promise<Uint8Array> {
   const declared = Number(response.headers.get("content-length") ?? 0);
   if (Number.isFinite(declared) && declared > limit) {
@@ -133,13 +131,7 @@ async function readBoundedBody(response: Response, limit: number): Promise<Uint8
     reader.releaseLock();
   }
 
-  const body = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return body;
+  return new Uint8Array(await new Blob(chunks).arrayBuffer());
 }
 
 async function fetchGleapTicket(
@@ -152,31 +144,18 @@ async function fetchGleapTicket(
     redirect: "manual",
     signal: AbortSignal.timeout(10_000),
   });
-  if (response.status >= 300 && response.status < 400) {
-    await response.body?.cancel().catch(() => undefined);
-    throw new Error("Gleap ticket lookup redirected unexpectedly");
-  }
   if (!response.ok) {
-    await response.body?.cancel().catch(() => undefined);
-    throw new Error(`Gleap ticket lookup returned ${response.status}`);
+    await discard(response);
+    throw new Error(
+      response.status >= 300 && response.status < 400
+        ? "Gleap ticket lookup redirected unexpectedly"
+        : `Gleap ticket lookup returned ${response.status}`
+    );
   }
   const body = await readBoundedBody(response, MAX_GLEAP_TICKET_BYTES);
   const parsed: unknown = JSON.parse(new TextDecoder().decode(body));
   if (!isRecord(parsed)) throw new Error("Gleap ticket lookup returned a non-object");
   return parsed;
-}
-
-function screenshotState(ticket: Rec): {
-  url: string | null;
-  pending: boolean;
-  failed: boolean;
-} {
-  const screenshotUrl = asString(ticket["screenshotUrl"]);
-  return {
-    url: screenshotUrl === "" ? null : screenshotUrl,
-    pending: ticket["generatingScreenshot"] === true,
-    failed: ticket["screenshotRenderingFailed"] === true,
-  };
 }
 
 async function fetchAllowedImage(
@@ -185,14 +164,14 @@ async function fetchAllowedImage(
   fetcher: Fetcher
 ): Promise<{ body: Uint8Array; mimeType: string }> {
   let url = assertAllowedGleapAssetUrl(rawUrl, allowedHosts);
-  for (let redirect = 0; redirect <= MAX_GLEAP_REDIRECTS; redirect += 1) {
+  for (let redirect = 0; ; redirect += 1) {
     const response = await fetcher(url.toString(), {
       redirect: "manual",
       signal: AbortSignal.timeout(30_000),
     });
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get("location");
-      await response.body?.cancel().catch(() => undefined);
+      await discard(response);
       if (location === null || redirect === MAX_GLEAP_REDIRECTS) {
         throw new Error("Gleap screenshot redirect could not be resolved safely");
       }
@@ -200,38 +179,22 @@ async function fetchAllowedImage(
       continue;
     }
     if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined);
+      await discard(response);
       throw new Error(`Gleap screenshot returned ${response.status}`);
     }
-    const mimeType = (response.headers.get("content-type") ?? "")
-      .split(";", 1)[0]
-      ?.trim()
-      .toLowerCase() ?? "";
-    if (!new Set(["image/jpeg", "image/png", "image/webp"]).has(mimeType)) {
-      await response.body?.cancel().catch(() => undefined);
+    const contentType = response.headers.get("content-type") ?? "";
+    const mimeType = contentType.split(";", 1)[0]!.trim().toLowerCase();
+    if (!SCREENSHOT_EXTENSIONS.has(mimeType)) {
+      await discard(response);
       throw new Error(`Gleap screenshot content type ${mimeType || "(missing)"} is not an image`);
     }
-    return {
-      body: await readBoundedBody(response, MAX_GLEAP_SCREENSHOT_BYTES),
-      mimeType,
-    };
+    return { body: await readBoundedBody(response, MAX_GLEAP_SCREENSHOT_BYTES), mimeType };
   }
-  throw new Error("Gleap screenshot exceeded the redirect limit");
 }
 
 function filenameFor(job: GleapScreenshotJob, mimeType: string): string {
-  const safeTicketId = job.ticketId.replace(/[^a-z0-9_-]+/gi, "-").slice(0, 80) || "ticket";
-  const extension = mimeType === "image/png" ? "png" : mimeType === "image/webp" ? "webp" : "jpg";
-  return sanitizeFilename(`gleap-${safeTicketId}.${extension}`);
-}
-
-async function deterministicAttachmentId(taskId: string, ticketId: string): Promise<string> {
-  const encoded = new TextEncoder().encode(`${taskId}\0${ticketId}\0screenshot`);
-  const digest = await crypto.subtle.digest("SHA-256", encoded);
-  const hex = [...new Uint8Array(digest)]
-    .map((byte) => byte.toString(16).padStart(2, "0"))
-    .join("");
-  return `at_${hex.slice(0, 20)}`;
+  const safeTicketId = job.ticketId.replace(/[^a-z0-9_-]+/gi, "-").slice(0, 80);
+  return `gleap-${safeTicketId}.${SCREENSHOT_EXTENSIONS.get(mimeType)}`;
 }
 
 async function storeScreenshot(
@@ -242,7 +205,9 @@ async function storeScreenshot(
   fetcher: Fetcher
 ): Promise<GleapScreenshotResult> {
   const ws = workspace(env);
-  const attachmentId = await deterministicAttachmentId(job.taskId, job.ticketId);
+  // Deterministic, so a retried job finds the screenshot it already stored.
+  const digest = await sha256Hex(`${job.taskId}\0${job.ticketId}\0screenshot`);
+  const attachmentId = `at_${digest.slice(0, 20)}`;
   const detail = await ws.getTaskDetail(job.taskId);
   const existing = detail.attachments.find((attachment) => attachment.id === attachmentId);
   if (existing) return { status: "already-attached", attachment: existing };
@@ -287,10 +252,12 @@ export async function reconcileGleapScreenshot(
   if (screenshotUrl === null) {
     const token = gleapProjectToken(job.projectId, env.GLEAP_PROJECT_TOKENS_JSON);
     if (!token) throw new Error(`Gleap API token is not configured for project ${job.projectId}`);
-    const state = screenshotState(await fetchGleapTicket(job, token, fetcher));
-    if (state.failed) return { status: "unavailable" };
-    if (state.url === null) return state.pending ? { status: "not-ready" } : { status: "unavailable" };
-    screenshotUrl = state.url;
+    const ticket = await fetchGleapTicket(job, token, fetcher);
+    if (ticket["screenshotRenderingFailed"] === true) return { status: "unavailable" };
+    screenshotUrl = asString(ticket["screenshotUrl"]);
+    if (screenshotUrl === "") {
+      return { status: ticket["generatingScreenshot"] === true ? "not-ready" : "unavailable" };
+    }
   }
 
   const { actor } = await resolveInboundActor(env);

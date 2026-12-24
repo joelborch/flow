@@ -1,21 +1,32 @@
-import { AUTOMATION_MAX_DEPTH, type Action, type Actor, type AutomationRule, type AutomationRunLog } from "@flow/shared";
+import {
+  AUTOMATION_MAX_DEPTH,
+  type Action,
+  type Actor,
+  type AutomationRule,
+  type AutomationRunLog,
+  type Task,
+  type UpsertAutomationInput,
+} from "@flow/shared";
 import { evaluateAutomations } from "./automation/engine.js";
 import { dueDateWithCutoff, nextRecurringDue } from "./automation/recurrence.js";
 import type { AutomationContext, SideEffectPayload, TaskFacts } from "./automation/types.js";
 import {
   DAY_MS,
-  LIST_COLUMNS,
-  SPACE_COLUMNS,
+  RULE_COLUMNS,
   TASK_COLUMNS,
   type WorkspaceHost,
+  findTask,
+  listRow,
+  normalizeTags,
   requireListRow,
   requireSpace,
-  requireTaskRow,
-  taskRow,
+  requireTask,
+  userById,
 } from "./db-helpers.js";
 import { appHostname, isEmailDryRun } from "./env.js";
 import { id } from "./id.js";
-import { type ListRow, type RuleRow, type SpaceRow, type TaskRowSql, toRule, toTask } from "./rows.js";
+import { type RuleRow, toRule, toTask } from "./rows.js";
+import { Where, column, findAll, scalar } from "./sql.js";
 import { getStatus } from "./statuses.js";
 import { applySubtaskCreate, applyTaskCreate, applyTaskMove, applyTaskUpdate } from "./task-mutations.js";
 import { type Turn, toActor } from "./turn.js";
@@ -40,27 +51,10 @@ export function automationContext(host: WorkspaceHost, t: Turn, depth: number): 
 
 /** Everything the engine needs about one task, resolved by name not id. */
 export function loadTaskFacts(sql: SqlStorage, taskId: string): TaskFacts | null {
-  const row = taskRow(sql, taskId);
-  if (row === null) return null;
-  const task = toTask(row);
-  const listRow = sql
-    .exec<ListRow>(`SELECT ${LIST_COLUMNS} FROM lists WHERE id = ?`, task.listId)
-    .toArray()[0];
-  if (!listRow) return null;
-  const spaceRow = sql
-    .exec<SpaceRow>(`SELECT ${SPACE_COLUMNS} FROM spaces WHERE id = ?`, listRow.space_id)
-    .toArray()[0];
-
-  const assigneeRow =
-    task.assigneeId === null
-      ? undefined
-      : sql
-          .exec<{ id: string; name: string; email: string }>(
-            "SELECT id, name, email FROM users WHERE id = ?",
-            task.assigneeId
-          )
-          .toArray()[0];
-
+  const task = findTask(sql, taskId);
+  const list = task && listRow(sql, task.listId);
+  if (!task || !list) return null;
+  const assignee = task.assigneeId === null ? null : userById(sql, task.assigneeId);
   const counts = sql
     .exec<{ total: number; done: number }>(
       "SELECT COUNT(*) AS total, COALESCE(SUM(done), 0) AS done FROM subtasks WHERE task_id = ?",
@@ -71,47 +65,25 @@ export function loadTaskFacts(sql: SqlStorage, taskId: string): TaskFacts | null
   return {
     task,
     statusName: getStatus(sql, task.statusId)?.name ?? "",
-    list: { id: listRow.id, name: listRow.name, spaceId: listRow.space_id },
-    space: { id: listRow.space_id, name: spaceRow?.name ?? "" },
-    assignee: assigneeRow
-      ? { id: assigneeRow.id, name: assigneeRow.name, email: assigneeRow.email }
-      : null,
+    list: { id: list.id, name: list.name, spaceId: list.space_id },
+    space: { id: list.space_id, name: column(sql, "SELECT name FROM spaces WHERE id = ?", list.space_id)[0] ?? "" },
+    assignee: assignee && { id: assignee.id, name: assignee.name, email: assignee.email },
     subtaskTotal: counts.total,
     subtaskDone: counts.done,
   };
 }
 
-/**
- * Re-entry point for automation actions. Mutations land in the SAME turn as
- * the trigger, so the client receives one coherent batch of deltas, and the
- * deltas they produce are stamped with `depth` — which is how the cap holds.
- *
- * `depth` is the engine's `ctx.depth + 1`: the depth at which this action
- * executes. Outbound actions (call_webhook, send_email) never arrive here —
- * the engine queues those itself.
- *
- * Template strings (`{{task.title}}` etc.) are the engine's responsibility:
- * whatever text arrives on a create_task/create_subtask action is used
- * verbatim.
- */
-function addRuleTags(host: WorkspaceHost, t: Turn, taskId: string, tags: readonly string[]): void {
-  const current = toTask(requireTaskRow(host.sql, taskId)).tags;
-  const seen = new Set(current.map((x) => x.toLowerCase()));
-  const merged = [...current];
-  for (const tag of tags) {
-    const clean = tag.trim();
-    if (clean !== "" && !seen.has(clean.toLowerCase())) {
-      seen.add(clean.toLowerCase());
-      merged.push(clean);
-    }
-  }
-  if (merged.length !== current.length) {
-    applyTaskUpdate(host, t, { taskId, tags: merged }, "automation.add_tags");
+function addRuleTags(host: WorkspaceHost, t: Turn, taskId: string, added: readonly string[]): void {
+  const current = requireTask(host.sql, taskId).tags;
+  const held = new Set(current.map((tag) => tag.toLowerCase()));
+  const fresh = normalizeTags(added).filter((tag) => !held.has(tag.toLowerCase()));
+  if (fresh.length > 0) {
+    applyTaskUpdate(host, t, { taskId, tags: [...current, ...fresh] }, "automation.add_tags");
   }
 }
 
 function removeRuleTags(host: WorkspaceHost, t: Turn, taskId: string, tags: readonly string[]): void {
-  const current = toTask(requireTaskRow(host.sql, taskId)).tags;
+  const current = requireTask(host.sql, taskId).tags;
   const removed = new Set(tags.map((tag) => tag.trim().toLowerCase()));
   const filtered = current.filter((tag) => !removed.has(tag.toLowerCase()));
   if (filtered.length !== current.length) {
@@ -126,24 +98,23 @@ function applyRecurringTaskCreate(
   action: Extract<Action, { kind: "create_next_recurring_task" }>
 ): void {
   const { sql } = host;
-  const source = toTask(requireTaskRow(sql, taskId));
+  const source = requireTask(sql, taskId);
   if (source.dueDate === null) {
     throw new Error(`Recurring task ${taskId} has no due date.`);
   }
   const idLower = action.identityTag.toLowerCase();
-  if (!source.tags.some((tag) => tag.toLowerCase() === idLower)) {
+  const hasIdentityTag = (task: Task): boolean => task.tags.some((tag) => tag.toLowerCase() === idLower);
+  if (!hasIdentityTag(source)) {
     throw new Error(`Recurring task ${taskId} is missing identity tag ${action.identityTag}.`);
   }
   const dueDate = nextRecurringDue(source.dueDate, action.recurrence, action.timeZone);
-  const duplicate = sql
-    .exec<TaskRowSql>(
-      `SELECT ${TASK_COLUMNS} FROM tasks WHERE list_id = ? AND due_date = ?`,
-      source.listId,
-      dueDate
-    )
-    .toArray()
-    .map(toTask)
-    .some((task) => task.tags.some((tag) => tag.toLowerCase() === idLower));
+  const duplicate = findAll(
+    sql,
+    toTask,
+    `SELECT ${TASK_COLUMNS} FROM tasks WHERE list_id = ? AND due_date = ?`,
+    source.listId,
+    dueDate
+  ).some(hasIdentityTag);
   if (duplicate) return;
 
   applyTaskCreate(host, t, {
@@ -157,6 +128,10 @@ function applyRecurringTaskCreate(
     tags: source.tags,
   });
 }
+
+/** Due `days` after this turn; an action that sets no due date gives none. */
+const dueInDays = (t: Turn, days: number | null | undefined): number | null =>
+  days == null ? null : t.now + days * DAY_MS;
 
 function dispatchAction(host: WorkspaceHost, t: Turn, action: Action, taskId: string): void {
   switch (action.kind) {
@@ -191,7 +166,7 @@ function dispatchAction(host: WorkspaceHost, t: Turn, action: Action, taskId: st
         ...(action.statusName === null ? {} : { status: action.statusName }),
         assigneeId: action.assigneeId,
         priority: action.priority,
-        dueDate: action.dueInDays === null ? null : t.now + action.dueInDays * DAY_MS,
+        dueDate: dueInDays(t, action.dueInDays),
         tags: action.tags,
       });
       break;
@@ -200,10 +175,7 @@ function dispatchAction(host: WorkspaceHost, t: Turn, action: Action, taskId: st
         taskId,
         title: action.title,
         assigneeId: action.assigneeId,
-        dueDate:
-          action.dueInDays === null || action.dueInDays === undefined
-            ? null
-            : t.now + action.dueInDays * DAY_MS,
+        dueDate: dueInDays(t, action.dueInDays),
       });
       break;
     case "move_to_list":
@@ -218,6 +190,19 @@ function dispatchAction(host: WorkspaceHost, t: Turn, action: Action, taskId: st
   }
 }
 
+/**
+ * Re-entry point for automation actions. Mutations land in the SAME turn as
+ * the trigger, so the client receives one coherent batch of deltas, and the
+ * deltas they produce are stamped with `depth` — which is how the cap holds.
+ *
+ * `depth` is the engine's `ctx.depth + 1`: the depth at which this action
+ * executes. Outbound actions (call_webhook, send_email) never arrive here —
+ * the engine queues those itself.
+ *
+ * Template strings (`{{task.title}}` etc.) are the engine's responsibility:
+ * whatever text arrives on a create_task/create_subtask action is used
+ * verbatim.
+ */
 export function applyAction(
   host: WorkspaceHost,
   t: Turn,
@@ -253,27 +238,22 @@ export function applyAction(
  * AUTOMATION_MAX_DEPTH). A rule that throws never fails the user's mutation.
  */
 export function drainAutomations(host: WorkspaceHost, t: Turn): void {
-  if (t.silent) return;
   const HARD_CAP = 5_000;
-  let i = 0;
+  // `t.entries` grows while this runs: a for...of over it reaches those too.
   let evaluated = 0;
-  while (i < t.entries.length) {
-    const entry = t.entries[i]!;
-    i++;
-    if (entry.evaluated) continue;
-    entry.evaluated = true;
+  for (const { delta, depth } of t.entries) {
     if (++evaluated > HARD_CAP) {
-      // Deltas at or past the cap are still handed over: the engine recognises
-      // the depth itself and writes a clean "depth cap" automation_runs entry
-      // instead of silently dropping the chain. It takes no actions, so the
-      // loop still terminates.
       console.error("automation fan-out cap reached; stopping evaluation for this turn");
       break;
     }
     try {
-      evaluateAutomations(automationContext(host, t, entry.depth), entry.delta);
+      // Deltas at or past the depth cap are still handed over: the engine
+      // recognises the depth itself and writes a clean "depth cap"
+      // automation_runs entry instead of silently dropping the chain. It takes
+      // no actions, so the loop still terminates.
+      evaluateAutomations(automationContext(host, t, depth), delta);
     } catch (err) {
-      console.error("automation evaluation failed", entry.delta.entity, entry.delta.id, err);
+      console.error("automation evaluation failed", delta.entity, delta.id, err);
     }
   }
 }
@@ -289,39 +269,14 @@ export function listAutomationRuns(
   sql: SqlStorage,
   filter: { ruleId?: string; taskId?: string; before?: number; limit?: number } = {}
 ): AutomationRunLog[] {
-  const where: string[] = [];
-  const params: SqlStorageValue[] = [];
-  if (filter.ruleId !== undefined) {
-    where.push("rule_id = ?");
-    params.push(filter.ruleId);
-  }
-  if (filter.taskId !== undefined) {
-    where.push("task_id = ?");
-    params.push(filter.taskId);
-  }
-  if (filter.before !== undefined) {
-    where.push("id < ?");
-    params.push(filter.before);
-  }
+  const where = new Where();
+  where.addIf("rule_id = ?", filter.ruleId);
+  where.addIf("task_id = ?", filter.taskId);
+  where.addIf("id < ?", filter.before);
   const limit = Math.min(Math.max(filter.limit ?? 100, 1), 500);
-  return sql
-    .exec<{
-      id: number;
-      rule_id: string;
-      task_id: string;
-      trigger: string;
-      results: string;
-      depth: number;
-      at: number;
-    }>(
-      `SELECT id, rule_id, task_id, trigger, results, depth, at FROM automation_runs
-       ${where.length === 0 ? "" : `WHERE ${where.join(" AND ")}`}
-       ORDER BY id DESC LIMIT ?`,
-      ...params,
-      limit
-    )
-    .toArray()
-    .map((r) => ({
+  return findAll(
+    sql,
+    (r: { id: number; rule_id: string; task_id: string; trigger: string; results: string; depth: number; at: number }) => ({
       id: r.id,
       ruleId: r.rule_id,
       taskId: r.task_id,
@@ -329,76 +284,57 @@ export function listAutomationRuns(
       results: JSON.parse(r.results) as AutomationRunLog["results"],
       depth: r.depth,
       at: r.at,
-    }));
+    }),
+    `SELECT id, rule_id, task_id, trigger, results, depth, at FROM automation_runs
+     ${where} ORDER BY id DESC LIMIT ?`,
+    ...where.params,
+    limit
+  );
 }
 
 export function upsertAutomation(
   host: WorkspaceHost,
-  input: Parameters<typeof import("./rows.js").toRule>[0] extends never ? never : import("@flow/shared").UpsertAutomationInput,
+  input: UpsertAutomationInput,
   actor: string | Actor
 ): AutomationRule {
   return host.runTurn(toActor(actor), (t) => {
     const { sql } = host;
-    const scope = input.scope;
+    const { scope } = input;
     if (scope.kind === "list") requireListRow(sql, scope.listId);
     else requireSpace(sql, scope.spaceId);
 
-    const existingId = input.id;
     const isUpdate =
-      existingId !== undefined &&
-      sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM automation_rules WHERE id = ?", existingId).one().n > 0;
-
-    const ruleId = isUpdate && existingId !== undefined ? existingId : id("ar_");
-    const scopeId = scope.kind === "list" ? scope.listId : scope.spaceId;
-
-    if (isUpdate) {
-      sql.exec(
-        `UPDATE automation_rules SET name = ?, enabled = ?, scope = ?, scope_kind = ?, scope_id = ?,
-           trigger = ?, trigger_kind = ?, conditions = ?, actions = ?, updated_at = ?
-         WHERE id = ?`,
-        input.name,
-        input.enabled ? 1 : 0,
-        JSON.stringify(scope),
-        scope.kind,
-        scopeId,
-        JSON.stringify(input.trigger),
-        input.trigger.kind,
-        JSON.stringify(input.conditions),
-        JSON.stringify(input.actions),
-        t.now,
-        ruleId
-      );
-    } else {
-      sql.exec(
-        `INSERT INTO automation_rules
-           (id, name, enabled, scope, scope_kind, scope_id, trigger, trigger_kind,
-            conditions, actions, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        ruleId,
-        input.name,
-        input.enabled ? 1 : 0,
-        JSON.stringify(scope),
-        scope.kind,
-        scopeId,
-        JSON.stringify(input.trigger),
-        input.trigger.kind,
-        JSON.stringify(input.conditions),
-        JSON.stringify(input.actions),
-        t.now,
-        t.now
-      );
-    }
-
+      input.id !== undefined && scalar(sql, "SELECT COUNT(*) FROM automation_rules WHERE id = ?", input.id) > 0;
+    // An id nobody holds is not adopted: the rule is created under a fresh one.
+    const ruleId = isUpdate ? input.id! : id("ar_");
     const rule = toRule(
       sql
         .exec<RuleRow>(
-          `SELECT id, name, enabled, scope, trigger, conditions, actions, created_at, updated_at
-           FROM automation_rules WHERE id = ?`,
-          ruleId
+          `INSERT INTO automation_rules
+             (id, name, enabled, scope, scope_kind, scope_id, trigger, trigger_kind,
+              conditions, actions, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET name = excluded.name, enabled = excluded.enabled,
+             scope = excluded.scope, scope_kind = excluded.scope_kind, scope_id = excluded.scope_id,
+             trigger = excluded.trigger, trigger_kind = excluded.trigger_kind,
+             conditions = excluded.conditions, actions = excluded.actions, updated_at = excluded.updated_at
+           RETURNING ${RULE_COLUMNS}`,
+          ruleId,
+          input.name,
+          Number(input.enabled),
+          JSON.stringify(scope),
+          scope.kind,
+          scope.kind === "list" ? scope.listId : scope.spaceId,
+          JSON.stringify(input.trigger),
+          input.trigger.kind,
+          JSON.stringify(input.conditions),
+          JSON.stringify(input.actions),
+          t.now,
+          t.now
         )
         .one()
     );
-    t.emit(isUpdate ? "update" : "create", "automation_rule", rule.id, rule as unknown as Record<string, unknown>);
+    t.emit(isUpdate ? "update" : "create", "automation_rule", rule.id, rule);
     t.audit(isUpdate ? "automation.update" : "automation.create", rule.id, { name: rule.name });
     return rule;
   });
@@ -410,13 +346,11 @@ export function deleteAutomation(
   actor: string | Actor
 ): { ok: true } {
   return host.runTurn(toActor(actor), (t) => {
-    const row = host.sql
-      .exec<{ name: string }>("SELECT name FROM automation_rules WHERE id = ?", ruleId)
-      .toArray()[0];
-    if (!row) throw new Error(`Automation rule ${ruleId} not found.`);
+    const name = column(host.sql, "SELECT name FROM automation_rules WHERE id = ?", ruleId)[0];
+    if (name === undefined) throw new Error(`Automation rule ${ruleId} not found.`);
     host.sql.exec("DELETE FROM automation_rules WHERE id = ?", ruleId);
     t.emit("delete", "automation_rule", ruleId, null);
-    t.audit("automation.delete", ruleId, { name: row.name });
-    return { ok: true } as const;
+    t.audit("automation.delete", ruleId, { name });
+    return { ok: true };
   });
 }

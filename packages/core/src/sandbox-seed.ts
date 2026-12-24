@@ -1,3 +1,4 @@
+import { RollingMinute } from "./rolling-minute.js";
 import { tagsText } from "./rows.js";
 
 // The workspace the public sandbox (sandbox/wrangler.jsonc) starts every hour
@@ -25,25 +26,24 @@ export const SANDBOX_WRITES_PER_MINUTE = 30;
 /** Thrown when the sandbox's shared write budget is spent; the Worker maps it to a 429. */
 export class SandboxBusy extends Error {}
 
-/** The shared budget: a rolling minute of mutation timestamps, in DO memory. */
+/** The one budget every sandbox visitor shares. */
 export class SandboxWriteBudget {
-  private recent: number[] = [];
+  private readonly budget: RollingMinute;
 
   constructor(
     private readonly perMinute = SANDBOX_WRITES_PER_MINUTE,
-    private readonly now: () => number = Date.now
-  ) {}
+    now: () => number = Date.now
+  ) {
+    this.budget = new RollingMinute(perMinute, now);
+  }
 
   take(): void {
-    const now = this.now();
-    this.recent = this.recent.filter((at) => at > now - 60_000);
-    if (this.recent.length >= this.perMinute) {
-      const wait = Math.max(1, Math.ceil((this.recent[0]! + 60_000 - now) / 1000));
+    const wait = this.budget.take();
+    if (wait > 0) {
       throw new SandboxBusy(
         `too many changes in the sandbox: everyone shares ${this.perMinute} a minute; try again in ${wait}s`
       );
     }
-    this.recent.push(now);
   }
 }
 
@@ -328,7 +328,7 @@ export function seedSandboxWorkspace(
         `INSERT INTO subtasks (id, task_id, title, done, position, created_at)
          VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET title = excluded.title, done = excluded.done`,
-        `sb_sb_${t.key}_${j + 1}`, taskId, title, done ? 1 : 0, j + 1, at(-10)
+        `sb_sb_${t.key}_${j + 1}`, taskId, title, Number(done), j + 1, at(-10)
       );
     });
 

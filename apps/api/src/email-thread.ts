@@ -1,11 +1,12 @@
 /// <reference types="@cloudflare/workers-types" />
 // Threading and sending for mail Flow writes back to the person who emailed a
-// ticket in: the intake acknowledgement (./email-intake.ts) and the comments a
+// ticket in: the intake acknowledgement (./email-intake) and the comments a
 // person chooses to email back (./side-effects). Kept apart from both so
 // neither has to import the other.
 
 import { SYNTHETIC_ID_PREFIX } from "@flow/core/email-intake";
 import { errorMessage } from "@flow/shared";
+import { assertLiveEmailSender, type SideEffectEnv } from "./side-effects/email-config.js";
 
 /** Email Service caps each custom header value at 2,048 bytes. */
 export const HEADER_VALUE_MAX_BYTES = 2048;
@@ -45,22 +46,35 @@ export function errorCode(err: unknown): string {
 }
 
 /**
- * Send with custom headers, and once more without them if the binding refuses
- * a header: mail that lands outside the thread beats mail that never lands.
- * `onHeadersRefused` gets the refusal's code so the caller can log it.
+ * A live send, with custom headers when there are any, and once more without
+ * them if the binding refuses one: mail that lands outside the thread beats
+ * mail that never lands. `what` and `ids` say which mail it was in the log.
  */
-export async function sendWithHeaders(
-  binding: SendEmail,
+export async function sendToRequester(
+  env: SideEffectEnv,
   base: EmailMessageBuilder,
-  headers: Record<string, string>,
-  onHeadersRefused: (code: string) => void
+  headers: Record<string, string> | null,
+  what: string,
+  ids: Record<string, string>
 ): Promise<void> {
+  assertLiveEmailSender(env);
+  const binding = env.SEND_EMAIL;
+  if (!binding) {
+    throw new Error('EMAIL_DRY_RUN is off but the SEND_EMAIL binding is missing from wrangler.jsonc');
+  }
   try {
-    await binding.send({ ...base, headers });
+    await binding.send(headers === null ? base : { ...base, headers });
   } catch (err) {
     const code = errorCode(err);
-    if (!code.startsWith("E_HEADER")) throw err;
-    onHeadersRefused(code);
+    if (headers === null || !code.startsWith("E_HEADER")) throw err;
+    console.warn(
+      JSON.stringify({
+        level: "warn",
+        msg: `${what}: threading headers were refused; resending without them`,
+        ...ids,
+        code,
+      })
+    );
     await binding.send(base);
   }
 }

@@ -11,52 +11,43 @@
 // a constant string, so the classes we add here survive an ordinary re-render.
 // New nodes are covered because setBoardLayout repaints after every layout
 // change, and that runs in an effect after the board has committed.
-import { signal, type Signal } from "@preact/signals";
-import type { Priority } from "@flow/shared";
-import { me, tasks, updateTask } from "../store/index.js";
+import { signal } from "@preact/signals";
+import type { UpdateTaskInput } from "@flow/shared";
+import { addTags, me, tasks, updateTask } from "../store/index.js";
 import { openTask } from "../shell/nav.js";
 
 export type PickerKind = "status" | "assignee" | "priority" | "due" | "tags";
 
-/** The board's shape, in reading order: columns left to right, cards top down. */
-export type BoardColumn = { statusId: string; taskIds: string[] };
-
-export const boardColumns: Signal<BoardColumn[]> = signal<BoardColumn[]>([]);
-export const focusedTaskId: Signal<string | null> = signal<string | null>(null);
-export const selectedIds: Signal<ReadonlySet<string>> = signal<ReadonlySet<string>>(new Set());
-export const openPicker: Signal<PickerKind | null> = signal<PickerKind | null>(null);
-export const cheatSheetOpen: Signal<boolean> = signal(false);
+/** Task ids in reading order: columns left to right, cards top down. */
+let columns: string[][] = [];
+export const focusedTaskId = signal<string | null>(null);
+export const selectedIds = signal<ReadonlySet<string>>(new Set());
+export const openPicker = signal<PickerKind | null>(null);
+export const cheatSheetOpen = signal(false);
 
 /** The card a Shift-range extends from: whatever you last picked on purpose. */
 let anchorId: string | null = null;
 
 // --- painting --------------------------------------------------------------
 
-const FOCUS_CLASS = "card-focused";
-const SELECT_CLASS = "card-selected";
-
 function paint(scroll = false): void {
-  if (typeof document === "undefined") return;
-  const focused = focusedTaskId.peek();
-  const sel = selectedIds.peek();
   for (const el of document.querySelectorAll<HTMLElement>("[data-task-id]")) {
-    const id = el.dataset.taskId;
-    if (id === undefined) continue;
-    const on = id === focused;
-    el.classList.toggle(FOCUS_CLASS, on);
-    el.classList.toggle(SELECT_CLASS, sel.has(id));
-    if (on && scroll) el.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const id = el.dataset.taskId!;
+    const focused = id === focusedTaskId.peek();
+    el.classList.toggle("card-focused", focused);
+    el.classList.toggle("card-selected", selectedIds.peek().has(id));
+    if (focused && scroll) el.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
 }
 
-function setFocused(id: string | null, scroll: boolean): void {
-  if (focusedTaskId.peek() !== id) focusedTaskId.value = id;
+function setFocused(id: string | null, scroll = false): void {
+  focusedTaskId.value = id;
   paint(scroll);
 }
 
 function setSelection(next: ReadonlySet<string>): void {
   selectedIds.value = next;
-  paint(false);
+  paint();
 }
 
 /**
@@ -64,23 +55,17 @@ function setSelection(next: ReadonlySet<string>): void {
  * and stale selection get dropped: a card filtered away, moved by someone
  * else's delta, or deleted must not stay lit or stay selected.
  */
-export function setBoardLayout(columns: BoardColumn[]): void {
-  boardColumns.value = columns;
+export function setBoardLayout(next: string[][]): void {
+  columns = next;
 
-  const live = new Set<string>();
-  for (const col of columns) for (const id of col.taskIds) live.add(id);
+  const live = new Set(columns.flat());
+  if (!live.has(focusedTaskId.peek() ?? "")) focusedTaskId.value = null;
+  if (!live.has(anchorId ?? "")) anchorId = null;
 
-  const focused = focusedTaskId.peek();
-  if (focused !== null && !live.has(focused)) focusedTaskId.value = null;
-  if (anchorId !== null && !live.has(anchorId)) anchorId = null;
+  const kept = [...selectedIds.peek()].filter((id) => live.has(id));
+  if (kept.length !== selectedIds.peek().size) selectedIds.value = new Set(kept);
 
-  const sel = selectedIds.peek();
-  if (sel.size > 0) {
-    const kept = new Set([...sel].filter((id) => live.has(id)));
-    if (kept.size !== sel.size) selectedIds.value = kept;
-  }
-
-  paint(false);
+  paint();
 }
 
 export function resetBoardKeyboard(): void {
@@ -89,69 +74,45 @@ export function resetBoardKeyboard(): void {
   selectedIds.value = new Set();
   openPicker.value = null;
   cheatSheetOpen.value = false;
-  paint(false);
+  paint();
 }
 
 // --- geometry --------------------------------------------------------------
 
 function locate(id: string | null): { col: number; row: number } | null {
   if (id === null) return null;
-  const cols = boardColumns.peek();
-  for (let c = 0; c < cols.length; c++) {
-    const r = cols[c]!.taskIds.indexOf(id);
-    if (r !== -1) return { col: c, row: r };
-  }
-  return null;
+  const col = columns.findIndex((ids) => ids.includes(id));
+  return col === -1 ? null : { col, row: columns[col]!.indexOf(id) };
 }
 
-function firstCard(): string | null {
-  for (const col of boardColumns.peek()) {
-    const id = col.taskIds[0];
-    if (id !== undefined) return id;
-  }
-  return null;
-}
-
-export function moveFocus(dir: "up" | "down" | "left" | "right"): void {
-  const cols = boardColumns.peek();
-  if (cols.length === 0) return;
-
+function moveFocus([across, down]: [number, number]): void {
   const at = locate(focusedTaskId.peek());
   if (!at) {
-    setFocused(firstCard(), true);
-    return;
-  }
-
-  if (dir === "up" || dir === "down") {
-    const ids = cols[at.col]!.taskIds;
-    const row = Math.min(Math.max(at.row + (dir === "down" ? 1 : -1), 0), ids.length - 1);
-    setFocused(ids[row] ?? null, true);
+    setFocused(columns.flat()[0] ?? null, true);
     return;
   }
 
   // Sideways keeps your place down the column and skips columns the filters
   // emptied — landing on nothing would silently drop focus mid-keystroke.
-  const step = dir === "right" ? 1 : -1;
-  for (let c = at.col + step; c >= 0 && c < cols.length; c += step) {
-    const ids = cols[c]!.taskIds;
-    if (ids.length === 0) continue;
-    setFocused(ids[Math.min(at.row, ids.length - 1)] ?? null, true);
-    return;
-  }
+  let col = at.col + across;
+  while (columns[col]?.length === 0) col += across;
+  const ids = columns[col];
+  if (!ids) return;
+  const row = Math.min(Math.max(at.row + down, 0), ids.length - 1);
+  setFocused(ids[row]!, true);
 }
 
 /** Hover moves focus, so the pointer and the keyboard never disagree. */
 export function focusCard(taskId: string): void {
   if (openPicker.peek() !== null || cheatSheetOpen.peek()) return;
-  setFocused(taskId, false);
+  setFocused(taskId);
 }
 
 // --- selection -------------------------------------------------------------
 
-export function toggleSelect(taskId: string): void {
+function toggleSelect(taskId: string): void {
   const next = new Set(selectedIds.peek());
-  if (next.has(taskId)) next.delete(taskId);
-  else next.add(taskId);
+  if (!next.delete(taskId)) next.add(taskId);
   anchorId = taskId;
   setSelection(next);
 }
@@ -164,19 +125,12 @@ export function toggleSelect(taskId: string): void {
 export function rangeSelect(taskId: string): void {
   const to = locate(taskId);
   const from = locate(anchorId);
-  if (!to || !from || from.col !== to.col) {
+  if (!to || from?.col !== to.col) {
     toggleSelect(taskId);
     return;
   }
-  const ids = boardColumns.peek()[to.col]!.taskIds;
-  const lo = Math.min(from.row, to.row);
-  const hi = Math.max(from.row, to.row);
-  const next = new Set(selectedIds.peek());
-  for (let i = lo; i <= hi; i++) {
-    const id = ids[i];
-    if (id !== undefined) next.add(id);
-  }
-  setSelection(next);
+  const range = columns[to.col]!.slice(Math.min(from.row, to.row), Math.max(from.row, to.row) + 1);
+  setSelection(new Set([...selectedIds.peek(), ...range]));
 }
 
 export function clearSelection(): void {
@@ -198,48 +152,31 @@ export function targetIds(): string[] {
 // board consistent card by card. A bulk PATCH would need its own settle path in
 // the store to get the same guarantee.
 
-type FieldPatch = {
-  status?: string;
-  assigneeId?: string | null;
-  priority?: Priority | null;
-  dueDate?: number | null;
-};
+export type TargetPatch = Omit<UpdateTaskInput, "taskId">;
 
-export function applyToTargets(patch: FieldPatch): void {
+export function applyToTargets(patch: TargetPatch): void {
   for (const taskId of targetIds()) void updateTask({ taskId, ...patch });
 }
 
-/** Tags merge rather than replace — a bulk tag is an addition, not a reset. */
 export function addTagsToTargets(raw: string): void {
-  const add = raw
-    .split(",")
-    .map((p) => p.trim().replace(/^#/, ""))
-    .filter((p) => p !== "");
-  if (add.length === 0) return;
-  const byId = tasks.peek();
   for (const taskId of targetIds()) {
-    const task = byId.get(taskId);
-    if (!task) continue;
-    const next = new Set(task.tags);
-    const before = next.size;
-    for (const tag of add) next.add(tag);
-    if (next.size !== before) void updateTask({ taskId, tags: [...next] });
+    const task = tasks.peek().get(taskId);
+    if (task) addTags(task, raw);
   }
 }
 
-export function assignToMe(): void {
-  const meId = me.peek()?.id;
-  if (!meId) return;
-  applyToTargets({ assigneeId: meId });
+function assignToMe(): void {
+  const assigneeId = me.peek()?.id;
+  if (assigneeId) applyToTargets({ assigneeId });
 }
 
 // --- the key handler -------------------------------------------------------
 
-function typing(el: EventTarget | Element | null): boolean {
-  const node = el as HTMLElement | null;
-  if (!node || typeof node.tagName !== "string") return false;
-  const tag = node.tagName;
-  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || node.isContentEditable === true;
+/** Whether keystrokes there are text rather than shortcuts. */
+export function typing(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el) return false;
+  return ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName) || el.isContentEditable;
 }
 
 /**
@@ -248,76 +185,59 @@ function typing(el: EventTarget | Element | null): boolean {
  * overlay component.
  */
 export function modalUp(): boolean {
-  if (typeof document === "undefined") return false;
   return document.querySelector('[role="dialog"][aria-modal="true"]:not([data-board-overlay])') !== null;
 }
 
-const PICKER_KEYS = new Map<string, PickerKind>([
-  ["s", "status"],
-  ["a", "assignee"],
-  ["p", "priority"],
-  ["d", "due"],
-  ["t", "tags"],
-]);
+const PICKER_KEYS: Record<string, PickerKind> = {
+  s: "status",
+  a: "assignee",
+  p: "priority",
+  d: "due",
+  t: "tags",
+};
 
-const NAV_DIRECTIONS = new Map<string, "down" | "up" | "left" | "right">([
-  ["j", "down"],
-  ["arrowdown", "down"],
-  ["k", "up"],
-  ["arrowup", "up"],
-  ["h", "left"],
-  ["arrowleft", "left"],
-  ["l", "right"],
-  ["arrowright", "right"],
-]);
+/** Columns across, rows down. */
+const NAV_KEYS: Record<string, [number, number]> = {
+  j: [0, 1],
+  arrowdown: [0, 1],
+  k: [0, -1],
+  arrowup: [0, -1],
+  h: [-1, 0],
+  arrowleft: [-1, 0],
+  l: [1, 0],
+  arrowright: [1, 0],
+};
 
-function handleEscapeKey(): boolean {
-  // Unwind one layer at a time, outermost first.
-  if (openPicker.peek() !== null) {
-    openPicker.value = null;
-    return true;
-  }
-  if (selectedIds.peek().size > 0) {
-    clearSelection();
-    return true;
-  }
-  if (focusedTaskId.peek() !== null) {
-    setFocused(null, false);
-    return true;
-  }
-  return false;
+/** Escape unwinds one layer at a time, outermost first. */
+function unwind(): boolean {
+  if (openPicker.peek() !== null) openPicker.value = null;
+  else if (selectedIds.peek().size > 0) clearSelection();
+  else if (focusedTaskId.peek() !== null) setFocused(null);
+  else return false;
+  return true;
 }
 
-function handleTaskActionKey(ev: KeyboardEvent, key: string, focused: string | null): boolean {
-  if (ev.key === "Enter" || key === "x" || key === "c") {
-    if (focused === null) return false;
-    ev.preventDefault();
-    if (ev.key === "Enter") openTask(focused);
-    else if (key === "x") ev.shiftKey ? rangeSelect(focused) : toggleSelect(focused);
-    else openTask(focused, { focus: "comment" });
-    return true;
-  }
-  if (key === "i") {
-    ev.preventDefault();
-    assignToMe();
-    return true;
-  }
-  const picker = PICKER_KEYS.get(key);
-  if (picker) {
-    ev.preventDefault();
-    openPicker.value = picker;
-    return true;
-  }
-  return false;
+/** What a key does to the focused card or the selection, if anything. */
+function taskAction(key: string, shift: boolean): (() => void) | undefined {
+  if (targetIds().length === 0) return undefined;
+  if (key === "i") return assignToMe;
+  const picker = PICKER_KEYS[key];
+  if (picker) return () => (openPicker.value = picker);
+  const focused = focusedTaskId.peek();
+  if (focused === null) return undefined;
+  if (key === "x") return () => (shift ? rangeSelect(focused) : toggleSelect(focused));
+  if (key === "enter") return () => openTask(focused);
+  if (key === "c") return () => openTask(focused, { focus: "comment" });
+  return undefined;
 }
 
 /**
- * Returns true when the key was consumed. The board calls this first and falls
- * back to its own handling (n, Escape closing a composer) when it returns false.
+ * Returns true when the key was consumed. The board calls this first, for keys
+ * pressed outside a text field and without a modifier, and falls back to its
+ * own handling (n, Escape closing a composer) when it returns false.
  */
 export function handleBoardKey(ev: KeyboardEvent): boolean {
-  if (ev.metaKey || ev.ctrlKey || ev.altKey) return false;
-  if (typing(ev.target) || typing(document.activeElement)) return false;
+  if (typing(document.activeElement)) return false;
   // Tab can leave a card highlighted while a native control owns Enter.
   if (ev.key === "Enter") {
     const target = ev.target instanceof Element ? ev.target : document.activeElement;
@@ -326,33 +246,22 @@ export function handleBoardKey(ev: KeyboardEvent): boolean {
 
   // The cheat sheet is ours, so it answers before the modal guard rather than
   // being locked out by it.
-  if (cheatSheetOpen.peek()) {
-    if (ev.key === "Escape" || ev.key === "?") {
-      ev.preventDefault();
-      cheatSheetOpen.value = false;
-      return true;
-    }
-    return false;
-  }
-
-  if (modalUp()) return false;
-  if (ev.key === "?") {
+  const sheetOpen = cheatSheetOpen.peek();
+  if (!sheetOpen && modalUp()) return false;
+  if (ev.key === "?" || (sheetOpen && ev.key === "Escape")) {
     ev.preventDefault();
-    cheatSheetOpen.value = true;
+    cheatSheetOpen.value = !sheetOpen;
     return true;
   }
-  if (ev.key === "Escape") return handleEscapeKey();
+  if (sheetOpen) return false;
+  if (ev.key === "Escape") return unwind();
   if (openPicker.peek() !== null) return false;
 
   const key = ev.key.toLowerCase();
-  const nav = NAV_DIRECTIONS.get(key);
-  if (nav) {
-    ev.preventDefault();
-    moveFocus(nav);
-    return true;
-  }
-
-  const focused = focusedTaskId.peek();
-  if (focused === null && targetIds().length === 0) return false;
-  return handleTaskActionKey(ev, key, focused);
+  const nav = NAV_KEYS[key];
+  const action = nav ? () => moveFocus(nav) : taskAction(key, ev.shiftKey);
+  if (!action) return false;
+  ev.preventDefault();
+  action();
+  return true;
 }

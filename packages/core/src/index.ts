@@ -1,28 +1,27 @@
 /// <reference types="@cloudflare/workers-types" />
 import { DurableObject } from "cloudflare:workers";
 import type {
-  Actor, ApiKey, Attachment, AuditEntry, AutomationRule, AutomationRunLog, BoardSnapshot,
-  BulkResult, BulkUpdateInput, Comment, CreateTaskInput, EmailIntake, List, ListHandoffsInput, MoveTaskInput,
-  NotificationPref, ReplyHandoffInput, RequestHandoffInput, SearchTasksInput, SearchTasksResult,
-  SetEmailIntakeInput, Space, SpaceVisibility, Status, Subtask, Task, TaskDetail, UpdateTaskInput,
-  UpsertAutomationInput, User, WorkspaceRpc,
+  Actor, BulkUpdateInput, CreateTaskInput, ListHandoffsInput, MoveTaskInput, NotificationPref,
+  ReplyHandoffInput, RequestHandoffInput, SearchTasksInput, SetEmailIntakeInput, SpaceVisibility,
+  UpdateTaskInput, UpsertAutomationInput, WorkspaceRpc,
 } from "@flow/shared";
 import { armAlarm, getBackupStatus, handleAlarm, runBackupNow, runJob, scheduleJob } from "./alarm.js";
 import { deleteAutomation, listAutomationRuns, upsertAutomation } from "./automation-apply.js";
 import type { JobRow } from "./rows.js";
 import { isSandbox, type CoreEnv } from "./env.js";
 import {
-  type BackupStatus, type CreateApiKeyInput, type CreateAttachmentInput,
-  type ParsedCommentInput, type ParsedListInput, type ParsedSpaceInput, type ParsedSubtaskInput,
-  type ParsedToggleInput, type SetAttachmentDriveStorageInput, type UpsertUserInput,
-  type WorkspaceHost, getAttachment, listAttachments, listAutomations, listComments, listSubtasks,
-  listUsers, markEmailReply, recordDeliveryFailure, requireSpace,
+  type CreateApiKeyInput, type CreateAttachmentInput, type ParsedCommentInput, type ParsedListInput,
+  type ParsedSpaceInput, type ParsedSubtaskInput, type ParsedToggleInput,
+  type SetAttachmentDriveStorageInput, type UpsertUserInput, type WorkspaceHost, getAttachment,
+  listAttachments, listAutomations, listComments, listSubtasks, listUsers, markEmailReply,
+  recordDeliveryFailure, requireSpace,
 } from "./db-helpers.js";
 import { checkEmailIntake, ingestEmail, listEmailIntakes, setEmailIntake } from "./email-intake-store.js";
-import type { EmailIntakeCheck, IngestEmailInput, IngestEmailResult } from "./email-intake.js";
+import type { IngestEmailInput } from "./email-intake.js";
 import { listHandoffs, replyHandoff, requestHandoff } from "./handoffs-store.js";
-import { executeTaskTurn, executeTurn, getNotificationPrefs, setNotificationPrefs } from "./notify-drain.js";
-import { QueryRateLimiter, type QueryResult } from "./query.js";
+import { executeTaskTurn, executeTurn, setNotificationPrefs } from "./notify-drain.js";
+import { readNotificationPrefs } from "./notifications.js";
+import { QueryRateLimiter } from "./query.js";
 import {
   getAuditLog, getListByInboundToken, getListWithSecrets, getSnapshot, getTaskDetail, getTaskDetails,
   getUserByEmail, getWorkspaceMap, listApiKeys, resolveApiKey, runQuery, searchTasks,
@@ -32,13 +31,14 @@ import {
   ASSIGNMENT_ATTRIBUTION_MIGRATION_ID, CHANGES_SPACE_ID_MIGRATION_ID, needsMigration,
   runMigrations, seedIfEmpty, seedJobs,
 } from "./schema.js";
+import { scalar } from "./sql.js";
 import { bumpResyncFloor } from "./sync-floor.js";
 import {
   bulkUpdate, clearPendingObjectDeletes, createAttachment, createComment, createSubtask, createTask,
   deleteAttachment, deleteComment, deleteSubtask, deleteTask, markAttachmentDriveCleanupComplete,
   moveTask, setAttachmentDriveStorage, toggleSubtask, updateSubtask, updateTask,
 } from "./task-mutations.js";
-import { listSpaceMemberIds, visibleSpaceIds } from "./visibility.js";
+import { listSpaceMemberIds } from "./visibility.js";
 import {
   claimOwner, createApiKey, createList, createSpace, deleteList, deleteSpace, revokeApiKey,
   seedSandbox, setApiKeyEmailRequesters, setListInboundToken, setSpaceMembers, setSpaceVisibility,
@@ -46,46 +46,17 @@ import {
 } from "./workspace-mutations.js";
 import { handleWsClose, handleWsError, handleWsFetch, handleWsMessage } from "./ws.js";
 
-export {
-  SANDBOX_KEY_NAME, SANDBOX_MEMBER_ID, SANDBOX_WRITES_PER_MINUTE, SandboxBusy, SandboxWriteBudget,
-} from "./sandbox-seed.js";
-export type {
-  EmailIngestAttachment, EmailIntakeCheck, IngestEmailInput, IngestEmailResult,
-} from "./email-intake.js";
-export {
-  EMAIL_INGEST_PERMANENT_ERROR, EMAIL_INTAKE_HOURLY_LIMIT, EMAIL_INTAKE_LIST_HOURLY_LIMIT,
-  EMAIL_INTAKE_TAG, EMAIL_INTAKE_UNVERIFIED_TAG, EMAIL_REPLY_REFERENCE_LIMIT, SYNTHETIC_ID_PREFIX,
-  messageIdsIn, normalizeMessageId, replySubject, senderAllowed, type EmailReplyTarget,
-} from "./email-intake.js";
-export { ID_PREFIX, INBOUND_TOKEN_PREFIX, id, token } from "./id.js";
-export { HANDOFF_TAG, OPEN_HANDOFF_STATES } from "./handoffs.js";
-export {
-  AUDIT_PRUNE_BATCH, AUDIT_PRUNE_MAX_BATCHES, AUDIT_RETENTION_DAYS, AUTOMATION_RUNS_RETENTION,
-  BACKUP_RETENTION, BACKUP_STALE_MS, CHANGES_RETENTION, SNAPSHOT_CLOSED_WINDOW_MS, type BackupStatus,
-  type CoreEnv, type CreateApiKeyInput, type CreateAttachmentInput, type SetAttachmentDriveStorageInput,
-  type UpsertUserInput,
-} from "./db-helpers.js";
-export { appHostname, isEmailDryRun, isEmailIntakeReplyEnabled, isSandbox } from "./env.js";
+export { SANDBOX_KEY_NAME, SANDBOX_MEMBER_ID } from "./sandbox-seed.js";
+export { EMAIL_INGEST_PERMANENT_ERROR, type IngestEmailInput, type IngestEmailResult } from "./email-intake.js";
+export type { BackupStatus } from "./db-helpers.js";
 
 /** Full Worker/DO environment combining internal `CoreEnv` with the `WORKSPACE` binding. */
 export interface Env extends CoreEnv {
   WORKSPACE: DurableObjectNamespace<Workspace>;
 }
-// Queues' per-message (128KB) and per-sendBatch (100 msgs / 256KB) limits:
-// oversized payloads are truncated to fit, and chunking respects both caps.
-export {
-  SIDE_EFFECTS_BATCH_BYTES, SIDE_EFFECTS_BATCH_SIZE, SIDE_EFFECTS_MESSAGE_BYTES,
-  TRUNCATION_MARKER, chunkSideEffects, fitSideEffect, sideEffectBytes,
-} from "./side-effect-size.js";
-/** Re-exported so callers can reuse the fractional-ordering maths. */
-export { between as positionBetween, POSITION_STEP } from "./position.js";
-// REPLAY_GAP_LIMIT lives in ./sync-floor.ts with the rest of the
-// snapshot-vs-replay decision; re-exported below to keep the surface stable.
-export { REPLAY_GAP_LIMIT } from "./sync-floor.js";
-export {
-  QUERY_DEFAULT_ROWS, QUERY_MAX_ROWS, QUERY_MEMBER_MAX_ROWS, QUERY_MEMBER_PER_MINUTE,
-  QUERY_VIEWS, QueryRejected, type QueryResult,
-} from "./query.js";
+
+/** Who a mutation is attributed to: a full actor, or a bare user id acting over the API. */
+type ActorArg = string | Actor;
 
 /**
  * The workspace Durable Object: a single instance holds the entire workspace
@@ -94,13 +65,13 @@ export {
  * Every mutation runs as one synchronous turn — rows, one Delta per entity
  * change in `changes`, an audit row, inline automation evaluation — and only
  * then broadcasts to hibernating WebSockets and enqueues outbound side effects.
+ *
+ * The RPC methods are the Worker's whole surface. Each one hands over to the
+ * function of the same name, where its contract and return type are documented;
+ * they are spelled out here because DO RPC only exposes prototype methods.
  */
 export class Workspace extends DurableObject<Env> implements WorkspaceRpc {
   private readonly sql: SqlStorage;
-  /** Members' runQuery budget; in memory, so an eviction resets it. */
-  private readonly queryLimiter = new QueryRateLimiter();
-  /** Sandbox only: one write budget every visitor shares (see SandboxWriteBudget). */
-  private readonly sandboxWrites = new SandboxWriteBudget();
   private readonly host: WorkspaceHost;
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -110,12 +81,14 @@ export class Workspace extends DurableObject<Env> implements WorkspaceRpc {
       ctx,
       env,
       sql: this.sql,
-      queryLimiter: this.queryLimiter,
-      sandboxWrites: this.sandboxWrites,
+      /** Members' runQuery budget; in memory, so an eviction resets it. */
+      queryLimiter: new QueryRateLimiter(),
+      /** Sandbox only: one write budget every visitor shares (see SandboxWriteBudget). */
+      sandboxWrites: new SandboxWriteBudget(),
       /** Cached view of the armed alarm so mutations rarely await getAlarm(). */
       armedAlarm: null,
-      maxSeq: () => this.maxSeq(),
-      runTurn: (actor, fn, silent = false) => executeTurn(this.host, actor, fn, silent),
+      maxSeq: () => scalar(this.sql, "SELECT COALESCE(MAX(seq), 0) AS v FROM changes"),
+      runTurn: (actor, fn) => executeTurn(this.host, actor, fn),
       runTaskTurn: (actor, fn) => executeTaskTurn(this.host, actor, fn),
       armAlarm: () => armAlarm(this.host),
       getSnapshot: (forUserId) => getSnapshot(this.host, forUserId),
@@ -140,7 +113,7 @@ export class Workspace extends DurableObject<Env> implements WorkspaceRpc {
           applied.includes(CHANGES_SPACE_ID_MIGRATION_ID) ||
           applied.includes(ASSIGNMENT_ATTRIBUTION_MIGRATION_ID)
         ) {
-          bumpResyncFloor(this.sql, this.maxSeq());
+          bumpResyncFloor(this.sql, this.host.maxSeq());
         }
         seedIfEmpty(this.sql);
         if (!isSandbox(env)) seedJobs(this.sql);
@@ -150,24 +123,12 @@ export class Workspace extends DurableObject<Env> implements WorkspaceRpc {
       // A job kind added after this workspace last migrated (seedJobs used to
       // run only on an empty scheduled_jobs table, which left new kinds dead
       // on existing workspaces). Re-arm so the new job's run_at is honored.
-      ctx.blockConcurrencyWhile(async () => {
-        await armAlarm(this.host);
-      });
+      ctx.blockConcurrencyWhile(() => armAlarm(this.host));
     }
   }
 
-  private maxSeq(): number {
-    return this.sql.exec<{ v: number }>("SELECT COALESCE(MAX(seq), 0) AS v FROM changes").one().v;
-  }
+  // --- WebSockets (Hibernation API) -------------------------------------------
 
-  // =========================================================================
-  // WebSockets (Hibernation API)
-  // =========================================================================
-
-  /**
-   * WebSocket upgrade at `/ws`. The api Worker authenticates the request and
-   * forwards it with `?userId=us_…`; the DO does not re-authenticate.
-   */
   fetch(req: Request): Response { return handleWsFetch(this.host, req); }
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     return handleWsMessage(this.host, ws, message);
@@ -177,434 +138,153 @@ export class Workspace extends DurableObject<Env> implements WorkspaceRpc {
   }
   async webSocketError(_ws: WebSocket, error: unknown): Promise<void> { handleWsError(error); }
 
-  // =========================================================================
-  // Notification preferences (per user, self-service via the REST layer)
-  // =========================================================================
+  // --- Notification preferences (per user, self-service via the REST layer) ---
 
-  getNotificationPrefs(userId: string): NotificationPref { return getNotificationPrefs(this.sql, userId); }
-  /** Merge the patch onto the user's current prefs and persist the full set. */
-  setNotificationPrefs(userId: string, patch: Partial<NotificationPref>): NotificationPref {
+  getNotificationPrefs(userId: string) { return readNotificationPrefs(this.sql, userId); }
+  setNotificationPrefs(userId: string, patch: Partial<NotificationPref>) {
     return setNotificationPrefs(this.sql, userId, patch);
   }
 
-  /**
-   * Every space id this user may see, or null for owners and admins — null is
-   * the "no filtering needed" signal, not "sees nothing".
-   */
-  visibleSpaceIds(userId: string): string[] | null {
-    const visible = visibleSpaceIds(this.sql, userId);
-    return visible === null ? null : [...visible];
-  }
+  // --- Reads ------------------------------------------------------------------
+
   /** Members of a space, oldest first. Owner/admin-gated by the caller. */
-  listSpaceMembers(spaceId: string): string[] {
+  listSpaceMembers(spaceId: string) {
     requireSpace(this.sql, spaceId);
     return listSpaceMemberIds(this.sql, spaceId);
   }
-
-  // =========================================================================
-  // Reads
-  // =========================================================================
-
-  /**
-   * Full board state. Closed tasks whose closedAt is older than 60 days are
-   * omitted to keep the payload bounded — they stay queryable via searchTasks
-   * with `includeClosed: true`.
-   *
-   * `forUserId` applies per-space permissions: spaces the user cannot see, and
-   * every list, task and subtask under them, are absent from the result.
-   * Omitting it returns the unfiltered workspace and is for internal callers
-   * only — every request-serving path passes the authenticated user's id.
-   */
-  getSnapshot(forUserId?: string): BoardSnapshot { return getSnapshot(this.host, forUserId); }
-
-  /**
-   * Lightweight hierarchy for MCP `flow_get_workspace_map` and pickers.
-   * `forUserId` filters it by per-space permissions, exactly as getSnapshot does.
-   */
-  getWorkspaceMap(forUserId?: string): {
-    seq: number;
-    spaces: Array<
-      Space & { lists: Array<{ id: string; name: string; archived: boolean; statuses: Status[]; openTasks: number }> }
-    >;
-    users: User[];
-  } { return getWorkspaceMap(this.host, forUserId); }
-
-  /**
-   * One task with its children. `forUserId` refuses the read when the task
-   * lives in a space that user cannot see — with the same sentence a blocked
-   * write gets, rather than a bare 404, so nobody wastes time on a "missing"
-   * task that is simply someone else's.
-   */
-  getTaskDetail(taskId: string, forUserId?: string): TaskDetail {
-    return getTaskDetail(this.host, taskId, forUserId);
-  }
-
-  /**
-   * Many tasks' details in one DO turn, so a reader such as the monthly backup
-   * makes one RPC per page instead of one per task, and every detail in the
-   * batch comes from the same workspace state. A missing or hidden task becomes
-   * an entry in `errors` with getTaskDetail's message rather than failing the
-   * whole batch.
-   */
-  getTaskDetails(
-    taskIds: string[],
-    forUserId?: string
-  ): { details: TaskDetail[]; errors: Array<{ taskId: string; error: string }> } {
+  getSnapshot(forUserId?: string) { return getSnapshot(this.host, forUserId); }
+  getWorkspaceMap(forUserId?: string) { return getWorkspaceMap(this.host, forUserId); }
+  getTaskDetail(taskId: string, forUserId?: string) { return getTaskDetail(this.host, taskId, forUserId); }
+  getTaskDetails(taskIds: string[], forUserId?: string) {
     return getTaskDetails(this.host, taskIds, forUserId);
   }
-
-  /**
-   * `actor` is optional for internal callers; when present, results are limited
-   * to the spaces that user may see (including `total`, so paging stays honest).
-   */
-  searchTasks(input: SearchTasksInput, actor?: string | Actor): SearchTasksResult {
-    return searchTasks(this.sql, input, actor);
+  searchTasks(input: SearchTasksInput, actor?: ActorArg) { return searchTasks(this.sql, input, actor); }
+  listUsers() { return listUsers(this.sql); }
+  getUserByEmail(email: string) { return getUserByEmail(this.sql, email); }
+  listSubtasks(taskId: string) { return listSubtasks(this.sql, taskId); }
+  listComments(taskId: string) { return listComments(this.sql, taskId); }
+  listAttachments(taskId: string) { return listAttachments(this.sql, taskId); }
+  getAttachment(attachmentId: string) { return getAttachment(this.sql, attachmentId); }
+  listAutomations() { return listAutomations(this.sql); }
+  listAutomationRuns(filter?: Parameters<typeof listAutomationRuns>[1]) {
+    return listAutomationRuns(this.sql, filter);
   }
-  listUsers(): User[] { return listUsers(this.sql); }
-  getUserByEmail(email: string): User | null { return getUserByEmail(this.sql, email); }
-
-  /**
-   * First-login bootstrap: lets OWNER_EMAIL claim the seeded owner@placeholder.flow row.
-   */
-  claimOwner(email: string): User | null { return claimOwner(this.host, email); }
-  listSubtasks(taskId: string): Subtask[] { return listSubtasks(this.sql, taskId); }
-  listComments(taskId: string): Comment[] { return listComments(this.sql, taskId); }
-  listAttachments(taskId: string): Attachment[] { return listAttachments(this.sql, taskId); }
-  /** Single attachment row — the api Worker needs r2Key to stream a download. */
-  getAttachment(attachmentId: string): Attachment | null { return getAttachment(this.sql, attachmentId); }
-  listAutomations(): AutomationRule[] { return listAutomations(this.sql); }
-
-  /**
-   * Automation run log, newest first.
-   *
-   * `before` is a keyset cursor (the previous page's smallest `id`), matching
-   * how getAuditLog pages: an offset would skip or repeat rows as new runs land
-   * between requests.
-   */
-  listAutomationRuns(
-    filter: { ruleId?: string; taskId?: string; before?: number; limit?: number } = {}
-  ): AutomationRunLog[] { return listAutomationRuns(this.sql, filter); }
-
-  /**
-   * Correct the "queued" automation_runs row a webhook/email action wrote at
-   * enqueue time (runAction in the automation engine always logs `ok: true`
-   * before delivery is attempted, since delivery happens out-of-band in the
-   * queue consumer). Called by the side-effects consumer for a permanent
-   * (non-retryable) failure, and by the flow-dlq consumer once retries are
-   * exhausted. Writes a plain bookkeeping row directly — this runs outside any
-   * mutation turn, so there is no delta to broadcast and no audit trail entry,
-   * same as writeRunLog. Never throws: a failure here must not crash the queue
-   * consumer that called it.
-   */
-  recordDeliveryFailure(input: {
-    ruleId: string; taskId: string; kind: "webhook" | "email"; detail: string;
-  }): { ok: true } { return recordDeliveryFailure(this.sql, input); }
-
-  getAuditLog(
-    filter: {
-      entity?: string;
-      /** Mutation name, e.g. "task.update". */
-      action?: string;
-      userId?: string;
-      apiKeyId?: string;
-      /** Keyset cursor: the previous page's `nextBefore`. */
-      before?: number;
-      /** Inclusive lower timestamp bound (`at >= after`). */
-      after?: number;
-      limit?: number;
-    } = {}
-  ): { entries: AuditEntry[]; nextBefore: number | null } { return getAuditLog(this.sql, filter); }
-
-  /**
-   * Deletes this workspace outright: its alarm, then every row. Only the
-   * sandbox Worker calls it, on the previous hour's workspace once visitors
-   * have moved on to a fresh one, and it refuses anywhere SANDBOX isn't on, so
-   * a stray call can never empty a real workspace.
-   */
-  async wipeSandbox(): Promise<{ ok: true }> { return wipeSandbox(this.host); }
-  seedSandbox(now: number = Date.now()): { ok: true } { return seedSandbox(this.host, now); }
-
-  /**
-   * Read-only SQL over the query views (see ./query.ts), as forUserId sees
-   * them: every space for an owner/admin, only their visible spaces for a
-   * member, who also gets a lower row cap and a per-minute budget.
-   */
-  runQuery(text: string, maxRows: number | undefined, forUserId: string): QueryResult {
+  getAuditLog(filter?: Parameters<typeof getAuditLog>[1]) { return getAuditLog(this.sql, filter); }
+  runQuery(text: string, maxRows: number | undefined, forUserId: string) {
     return runQuery(this.host, text, maxRows, forUserId);
   }
-  /** Auth hot path: resolve a bearer token hash, stamping last_used_at. */
-  resolveApiKey(tokenHash: string): { key: ApiKey; user: User } | null {
-    return resolveApiKey(this.sql, tokenHash);
-  }
-  listApiKeys(): ApiKey[] { return listApiKeys(this.sql); }
+  resolveApiKey(tokenHash: string) { return resolveApiKey(this.sql, tokenHash); }
+  listApiKeys() { return listApiKeys(this.sql); }
+  getListByInboundToken(inboundToken: string) { return getListByInboundToken(this.sql, inboundToken); }
+  getListWithSecrets(listId: string) { return getListWithSecrets(this.sql, listId); }
 
-  /**
-   * Resolve the list behind an inbound webhook bearer token.
-   *
-   * One of only two reads that carry `inboundToken`; the caller (the inbound
-   * route) uses it for auth and never puts the list in a response body.
-   */
-  getListByInboundToken(inboundToken: string): List | null {
-    return getListByInboundToken(this.sql, inboundToken);
-  }
+  // --- Tasks ------------------------------------------------------------------
 
-  /**
-   * One list WITH its inbound token. Admin-only by contract — the api Worker
-   * gates it — and the reason `getSnapshot()` can null the token unconditionally
-   * without breaking the "show me the intake credential" flow.
-   */
-  getListWithSecrets(listId: string): List | null { return getListWithSecrets(this.sql, listId); }
+  createTask(input: CreateTaskInput, actor: ActorArg) { return createTask(this.host, input, actor); }
+  updateTask(input: UpdateTaskInput, actor: ActorArg) { return updateTask(this.host, input, actor); }
+  moveTask(input: MoveTaskInput, actor: ActorArg) { return moveTask(this.host, input, actor); }
+  bulkUpdate(input: BulkUpdateInput, actor: ActorArg) { return bulkUpdate(this.host, input, actor); }
+  deleteTask(taskId: string, actor: ActorArg) { return deleteTask(this.host, taskId, actor); }
+  clearPendingObjectDeletes(r2Keys: string[]) { return clearPendingObjectDeletes(this.sql, r2Keys); }
 
-  // =========================================================================
-  // Task mutations
-  // =========================================================================
-  createTask(input: CreateTaskInput, actor: string | Actor): Task { return createTask(this.host, input, actor); }
-  updateTask(input: UpdateTaskInput, actor: string | Actor): Task { return updateTask(this.host, input, actor); }
-  moveTask(input: MoveTaskInput, actor: string | Actor): Task { return moveTask(this.host, input, actor); }
+  // --- Subtasks (Asana-style: done/not-done, no statuses) ---------------------
 
-  /**
-   * Per-item results: one bad row never rolls back the good ones, and the
-   * caller can retry exactly the failures.
-   */
-  bulkUpdate(input: BulkUpdateInput, actor: string | Actor): BulkResult {
-    return bulkUpdate(this.host, input, actor);
+  createSubtask(input: ParsedSubtaskInput, actor: ActorArg) { return createSubtask(this.host, input, actor); }
+  updateSubtask(input: Parameters<typeof updateSubtask>[1], actor: ActorArg) {
+    return updateSubtask(this.host, input, actor);
   }
-  /** Returns the r2Keys of any deleted attachments so the caller can clean up R2. */
-  deleteTask(taskId: string, actor: string | Actor): { ok: true; r2Keys: string[] } {
-    return deleteTask(this.host, taskId, actor);
-  }
+  toggleSubtask(input: ParsedToggleInput, actor: ActorArg) { return toggleSubtask(this.host, input, actor); }
+  deleteSubtask(subtaskId: string, actor: ActorArg) { return deleteSubtask(this.host, subtaskId, actor); }
 
-  /**
-   * Drops rows from pending_object_deletes once the caller has actually
-   * removed the R2 objects (a delete route's waitUntil, or the backup job's
-   * sweep). Not wrapped in runTurn: this is bookkeeping cleanup for storage
-   * that already has no workspace-visible representation, not a mutation —
-   * it has no actor, produces no delta, and belongs in no audit log.
-   */
-  clearPendingObjectDeletes(r2Keys: string[]): { ok: true; cleared: number } {
-    return clearPendingObjectDeletes(this.sql, r2Keys);
-  }
+  // --- Comments ---------------------------------------------------------------
 
-  // =========================================================================
-  // Subtasks (Asana-style: done/not-done, no statuses)
-  // =========================================================================
-  createSubtask(input: ParsedSubtaskInput, actor: string | Actor): Subtask {
-    return createSubtask(this.host, input, actor);
-  }
-  updateSubtask(
-    input: {
-      subtaskId: string; title?: string; assigneeId?: string | null;
-      dueDate?: number | null; note?: string | null; position?: number;
-    },
-    actor: string | Actor
-  ): Subtask { return updateSubtask(this.host, input, actor); }
-  toggleSubtask(input: ParsedToggleInput, actor: string | Actor): Subtask {
-    return toggleSubtask(this.host, input, actor);
-  }
-  deleteSubtask(subtaskId: string, actor: string | Actor): { ok: true } {
-    return deleteSubtask(this.host, subtaskId, actor);
-  }
-
-  // =========================================================================
-  // Comments
-  // =========================================================================
-  createComment(input: ParsedCommentInput, actor: string | Actor): Comment {
-    return createComment(this.host, input, actor);
-  }
-  /**
-   * The queue consumer's report on an emailed comment: "sent" once the mail
-   * service accepted it, "failed" once delivery gave up. Only a comment still
-   * "sending" moves, so a late or repeated report can't flip a settled one.
-   */
-  markEmailReply(commentId: string, status: "sent" | "failed"): { ok: boolean } {
+  createComment(input: ParsedCommentInput, actor: ActorArg) { return createComment(this.host, input, actor); }
+  markEmailReply(commentId: string, status: "sent" | "failed") {
     return markEmailReply(this.host, commentId, status);
   }
-  deleteComment(commentId: string, actor: string | Actor): { ok: true } {
-    return deleteComment(this.host, commentId, actor);
-  }
+  deleteComment(commentId: string, actor: ActorArg) { return deleteComment(this.host, commentId, actor); }
 
-  // =========================================================================
-  // Agent handoffs (see ./handoffs.ts for the state rules)
-  // =========================================================================
+  // --- Agent handoffs (see ./handoffs.ts for the state rules) -----------------
 
-  /**
-   * File a request for a teammate's agent. One task turn through
-   * applyTaskCreate, so task_created automations fire and the recipient gets
-   * the assignment email (see notifyForDelta).
-   */
-  requestHandoff(input: RequestHandoffInput, actor: string | Actor): Task {
-    return requestHandoff(this.host, input, actor);
-  }
-  /**
-   * Answer, ask back, or move a handoff along, in one turn: the message (if
-   * any) is a comment through applyCommentCreate, so `via` is recorded and a
-   * snoozed task wakes; the state change (if any) is one task update carrying
-   * the new `handoff` and, for done/declined or a reopen, the status move.
-   */
-  replyHandoff(input: ReplyHandoffInput, actor: string | Actor): { task: Task; comment: Comment | null } {
-    return replyHandoff(this.host, input, actor);
-  }
-  /**
-   * Handoffs assigned to the actor (incoming) or filed by them (outgoing),
-   * newest state change first, limited to spaces the actor can see. Explicit
-   * `states` filter on the handoff state alone, so asking for done or declined
-   * returns the (closed) tasks behind them. The default (open states) also
-   * skips closed tasks: someone closing a handoff task by hand, without
-   * touching its state, has still taken it off everyone's plate.
-   */
-  listHandoffs(input: ListHandoffsInput, actor: string | Actor): Task[] {
-    return listHandoffs(this.sql, input, actor);
-  }
+  requestHandoff(input: RequestHandoffInput, actor: ActorArg) { return requestHandoff(this.host, input, actor); }
+  replyHandoff(input: ReplyHandoffInput, actor: ActorArg) { return replyHandoff(this.host, input, actor); }
+  listHandoffs(input: ListHandoffsInput, actor: ActorArg) { return listHandoffs(this.sql, input, actor); }
 
-  // =========================================================================
-  // Attachments — the api Worker does the R2 upload, the DO owns the metadata
-  // =========================================================================
-  createAttachment(input: CreateAttachmentInput, actor: string | Actor): Attachment {
+  // --- Attachments: the api Worker does the R2 upload, the DO owns the metadata
+
+  createAttachment(input: CreateAttachmentInput, actor: ActorArg) {
     return createAttachment(this.host, input, actor);
   }
-  /**
-   * Make a verified Drive file canonical while retaining the R2 key until a
-   * separate, read-back-gated cleanup call succeeds.
-   */
-  setAttachmentDriveStorage(input: SetAttachmentDriveStorageInput, actor: string | Actor): Attachment {
+  setAttachmentDriveStorage(input: SetAttachmentDriveStorageInput, actor: ActorArg) {
     return setAttachmentDriveStorage(this.host, input, actor);
   }
-  /** Mark cleanup complete only for the exact Drive file the caller read back. */
-  markAttachmentDriveCleanupComplete(
-    attachmentId: string, driveFileId: string, actor: string | Actor
-  ): Attachment { return markAttachmentDriveCleanupComplete(this.host, attachmentId, driveFileId, actor); }
-  /**
-   * Returns the r2Key so the caller can delete the object from R2 (and clear
-   * the pending_object_deletes row this parks in the same turn).
-   */
-  deleteAttachment(attachmentId: string, actor: string | Actor): { ok: true; r2Key: string } {
+  markAttachmentDriveCleanupComplete(attachmentId: string, driveFileId: string, actor: ActorArg) {
+    return markAttachmentDriveCleanupComplete(this.host, attachmentId, driveFileId, actor);
+  }
+  deleteAttachment(attachmentId: string, actor: ActorArg) {
     return deleteAttachment(this.host, attachmentId, actor);
   }
 
-  // =========================================================================
-  // Spaces & lists
-  // =========================================================================
-  createSpace(input: ParsedSpaceInput, actor: string | Actor): Space {
-    return createSpace(this.host, input, actor);
+  // --- Spaces & lists ---------------------------------------------------------
+
+  createSpace(input: ParsedSpaceInput, actor: ActorArg) { return createSpace(this.host, input, actor); }
+  updateSpace(input: Parameters<typeof updateSpace>[1], actor: ActorArg) {
+    return updateSpace(this.host, input, actor);
   }
-  updateSpace(
-    input: { spaceId: string; name?: string; color?: string | null; archived?: boolean; position?: number },
-    actor: string | Actor
-  ): Space { return updateSpace(this.host, input, actor); }
-  /**
-   * Flip visibility between workspace and private; going private ensures at
-   * least one member (creator, or acting admin if created_by is null) and
-   * triggers client resync.
-   */
-  setSpaceVisibility(input: { spaceId: string; visibility: SpaceVisibility }, actor: string | Actor): Space {
+  setSpaceVisibility(input: { spaceId: string; visibility: SpaceVisibility }, actor: ActorArg) {
     return setSpaceVisibility(this.host, input, actor);
   }
-  /**
-   * Replace a space's member list. `userIds` is the complete set afterwards, so
-   * the caller never has to diff — the UI always knows the whole list.
-   *
-   * Unknown user ids are rejected rather than silently dropped: a typo'd id
-   * would otherwise look like a granted permission that never works.
-   */
-  setSpaceMembers(
-    input: { spaceId: string; userIds: string[] }, actor: string | Actor
-  ): { spaceId: string; userIds: string[] } { return setSpaceMembers(this.host, input, actor); }
-  deleteSpace(spaceId: string, actor: string | Actor): { ok: true } {
-    return deleteSpace(this.host, spaceId, actor);
+  setSpaceMembers(input: { spaceId: string; userIds: string[] }, actor: ActorArg) {
+    return setSpaceMembers(this.host, input, actor);
   }
-  createList(input: ParsedListInput, actor: string | Actor): List { return createList(this.host, input, actor); }
-  updateList(
-    input: { listId: string; name?: string; archived?: boolean; position?: number; spaceId?: string },
-    actor: string | Actor
-  ): List { return updateList(this.host, input, actor); }
-  /** Issue (or rotate) the bearer token for the list's inbound webhook. */
-  setListInboundToken(
-    input: { listId: string; enabled: boolean }, actor: string | Actor
-  ): { listId: string; inboundToken: string | null } { return setListInboundToken(this.host, input, actor); }
-  deleteList(listId: string, actor: string | Actor): { ok: true } {
-    return deleteList(this.host, listId, actor);
+  deleteSpace(spaceId: string, actor: ActorArg) { return deleteSpace(this.host, spaceId, actor); }
+  createList(input: ParsedListInput, actor: ActorArg) { return createList(this.host, input, actor); }
+  updateList(input: Parameters<typeof updateList>[1], actor: ActorArg) {
+    return updateList(this.host, input, actor);
   }
+  setListInboundToken(input: { listId: string; enabled: boolean }, actor: ActorArg) {
+    return setListInboundToken(this.host, input, actor);
+  }
+  deleteList(listId: string, actor: ActorArg) { return deleteList(this.host, listId, actor); }
 
-  // =========================================================================
-  // Email intake (see ./email-intake.ts)
-  // =========================================================================
+  // --- Email intake (see ./email-intake.ts) -----------------------------------
 
-  /** Every list's intake, by alias. Holds sender allowlists: the Worker admin-gates it. */
-  listEmailIntakes(): EmailIntake[] { return listEmailIntakes(this.sql); }
-  /**
-   * Create or replace (`input`) or remove (`null`) one list's intake.
-   *
-   * Owner/admin only, checked here as well as on the route: an intake lets
-   * people outside the workspace write into it, so the sole writer does not
-   * take the caller's word for it. Intakes are not in the snapshot, so this
-   * writes an audit row and no delta.
-   */
-  setEmailIntake(listId: string, input: SetEmailIntakeInput | null, actor: string | Actor): EmailIntake | null {
+  listEmailIntakes() { return listEmailIntakes(this.sql); }
+  setEmailIntake(listId: string, input: SetEmailIntakeInput | null, actor: ActorArg) {
     return setEmailIntake(this.host, listId, input, actor);
   }
-  /** Read-only and cheap: the Worker's pre-check before it parses or uploads. */
-  checkEmailIntake(input: { alias: string; sender: string; messageId: string }): EmailIntakeCheck {
+  checkEmailIntake(input: { alias: string; sender: string; messageId: string }) {
     return checkEmailIntake(this.sql, input);
   }
-  /**
-   * Route one parsed message in one turn: a comment on the ticket it replies
-   * to, or a new ticket in the intake's list, plus its attachments and the
-   * email_messages row that dedupes it. The Worker's pre-check ran before an
-   * await, so every refusal is re-derived here and returned the same way.
-   *
-   * Conditions a retry can never fix throw with EMAIL_INGEST_PERMANENT_ERROR
-   * as the message prefix, so the Worker rejects instead of asking for a retry.
-   */
-  ingestEmail(input: IngestEmailInput, actor: string | Actor): IngestEmailResult {
-    return ingestEmail(this.host, input, actor);
-  }
+  ingestEmail(input: IngestEmailInput, actor: ActorArg) { return ingestEmail(this.host, input, actor); }
 
-  // =========================================================================
-  // Users, API keys, automation rules
-  // =========================================================================
+  // --- Users, API keys, automation rules --------------------------------------
 
-  /** Upsert by id when given, otherwise by email (case-insensitive). */
-  upsertUser(input: UpsertUserInput, actor: string | Actor): User { return upsertUser(this.host, input, actor); }
-  createApiKey(input: CreateApiKeyInput, actor: string | Actor): ApiKey {
-    return createApiKey(this.host, input, actor);
-  }
-  revokeApiKey(keyId: string, actor: string | Actor): { ok: true } {
-    return revokeApiKey(this.host, keyId, actor);
-  }
-  /**
-   * Allow or stop one key emailing a ticket's requester (see requireEmailReply).
-   * Owner or admin, from the app or an api key (there is no switch in the web
-   * app); never over MCP. Audited either way.
-   */
-  setApiKeyEmailRequesters(keyId: string, allowed: boolean, actor: string | Actor): ApiKey {
+  claimOwner(email: string) { return claimOwner(this.host, email); }
+  upsertUser(input: UpsertUserInput, actor: ActorArg) { return upsertUser(this.host, input, actor); }
+  createApiKey(input: CreateApiKeyInput, actor: ActorArg) { return createApiKey(this.host, input, actor); }
+  revokeApiKey(keyId: string, actor: ActorArg) { return revokeApiKey(this.host, keyId, actor); }
+  setApiKeyEmailRequesters(keyId: string, allowed: boolean, actor: ActorArg) {
     return setApiKeyEmailRequesters(this.host, keyId, allowed, actor);
   }
-  upsertAutomation(input: UpsertAutomationInput, actor: string | Actor): AutomationRule {
+  upsertAutomation(input: UpsertAutomationInput, actor: ActorArg) {
     return upsertAutomation(this.host, input, actor);
   }
-  deleteAutomation(ruleId: string, actor: string | Actor): { ok: true } {
-    return deleteAutomation(this.host, ruleId, actor);
+  deleteAutomation(ruleId: string, actor: ActorArg) { return deleteAutomation(this.host, ruleId, actor); }
+
+  // --- Alarm, scheduled jobs and queue reports --------------------------------
+
+  async alarm(alarmInfo?: AlarmInvocationInfo): Promise<void> { return handleAlarm(this.host, alarmInfo); }
+  private runJob(job: JobRow, now: number) { return runJob(this.host, job, now); }
+  scheduleJob(input: Parameters<typeof scheduleJob>[1]): void { scheduleJob(this.host, input); }
+  runBackupNow() { return runBackupNow(this.host); }
+  getBackupStatus(now?: number) { return getBackupStatus(this.sql, now); }
+  recordDeliveryFailure(input: Parameters<typeof recordDeliveryFailure>[1]) {
+    return recordDeliveryFailure(this.sql, input);
   }
 
-  // =========================================================================
-  // Alarm: one alarm multiplexes every scheduled job
-  // =========================================================================
-  async alarm(alarmInfo?: AlarmInvocationInfo): Promise<void> { return handleAlarm(this.host, alarmInfo); }
-  private runJob(job: JobRow, now: number): Promise<Record<string, number>> { return runJob(this.host, job, now); }
-  /** Queue a one-off job; automations can use this via ctx.sql too. */
-  scheduleJob(input: { runAt: number; kind: string; payload?: unknown; everyMs?: number }): void {
-    scheduleJob(this.host, input);
-  }
-  /** Manual trigger for the daily backup (admin route); same code path as the
-   *  scheduled job, including the prune, the orphan sweep and the outcome
-   *  recorded in `job_status`. */
-  runBackupNow(): Promise<Record<string, number>> { return runBackupNow(this.host); }
-  /**
-   * The backup's last recorded outcome. `stale` compares against `now`, so it
-   * also catches a backup that stopped running without ever reporting a
-   * failure (an isolate killed mid-dump never reaches the catch). The error
-   * text and object key are for admins; /api/health exposes only the times
-   * and the flag.
-   */
-  getBackupStatus(now: number = Date.now()): BackupStatus { return getBackupStatus(this.sql, now); }
+  // --- Public sandbox (refused anywhere SANDBOX isn't on) ---------------------
+
+  async wipeSandbox() { return wipeSandbox(this.host); }
+  seedSandbox(now?: number) { return seedSandbox(this.host, now); }
 }

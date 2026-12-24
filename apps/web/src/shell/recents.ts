@@ -14,83 +14,48 @@
 // that actually decide what a reader sees.
 import { computed, effect, signal, type ReadonlySignal, type Signal } from "@preact/signals";
 import type { List } from "@flow/shared";
-import type { StoreTask } from "../store/index.js";
-import { listById, tasks } from "../store/index.js";
+import { writeStored } from "../lib/storage.js";
+import { listById, tasks, type StoreTask } from "../store/index.js";
 import { activeListId, openTaskId } from "./nav.js";
-import { pinnedLists } from "./prefs.js";
+import { pinnedLists, storedArray } from "./prefs.js";
 
-export const RECENTS_KEY = "flow.sidebar.recents";
+const RECENTS_KEY = "flow.sidebar.recents";
 
-export type RecentKind = "list" | "task";
-export type RecentEntry = { kind: RecentKind; id: string; at: number };
+type RecentKind = "list" | "task";
+type RecentEntry = { kind: RecentKind; id: string; at: number };
 
 /** How long you have to stay on a route before it counts as a visit. */
-export const DWELL_MS = 2_000;
+const DWELL_MS = 2_000;
 /** Raw entries kept on disk, newest first. */
-export const MAX_RAW = 30;
+const MAX_RAW = 30;
 /** Older than this and it is history, not "recent". */
-export const MAX_AGE_MS = 14 * 86_400_000;
-export const MAX_RECENT_LISTS = 8;
-export const MAX_RECENT_TASKS = 10;
+const MAX_AGE_MS = 14 * 86_400_000;
+const MAX_RECENT_LISTS = 8;
+const MAX_RECENT_TASKS = 10;
 
 /** Newest wins per id, newest first, capped. The only ordering rule there is. */
 function dedupe(entries: RecentEntry[]): RecentEntry[] {
-  const sorted = [...entries].sort((a, b) => b.at - a.at);
-  const seen = new Set<string>();
-  const out: RecentEntry[] = [];
-  for (const e of sorted) {
-    if (seen.has(e.id)) continue;
-    seen.add(e.id);
-    out.push(e);
-    if (out.length >= MAX_RAW) break;
-  }
-  return out;
+  return [...entries]
+    .sort((a, b) => b.at - a.at)
+    .filter((e, i, sorted) => sorted.findIndex((other) => other.id === e.id) === i)
+    .slice(0, MAX_RAW);
 }
 
-function read(): RecentEntry[] {
-  try {
-    const raw = localStorage.getItem(RECENTS_KEY);
-    if (raw === null) return [];
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    const out: RecentEntry[] = [];
-    for (const v of parsed) {
-      if (typeof v !== "object" || v === null) continue;
-      const e = v as Partial<RecentEntry>;
-      if ((e.kind !== "list" && e.kind !== "task") || typeof e.id !== "string") continue;
-      if (typeof e.at !== "number" || !Number.isFinite(e.at)) continue;
-      out.push({ kind: e.kind, id: e.id, at: e.at });
-    }
-    return dedupe(out);
-  } catch {
-    // Bad JSON, or storage blocked (private mode, embedded webview).
-    return [];
-  }
+function isEntry(v: unknown): v is RecentEntry {
+  const e = v as Partial<RecentEntry> | null;
+  return (e?.kind === "list" || e?.kind === "task") && typeof e.id === "string" && Number.isFinite(e.at);
 }
 
-function write(entries: readonly RecentEntry[]): void {
-  try {
-    localStorage.setItem(RECENTS_KEY, JSON.stringify(entries));
-  } catch {
-    // Persisting is a nicety; losing it must never break the sidebar.
-  }
-}
-
-export const recents: Signal<RecentEntry[]> = signal(read());
+const recents: Signal<RecentEntry[]> = signal(dedupe(storedArray(RECENTS_KEY).filter(isEntry)));
 
 /**
  * Reads through `peek` so the recording effect never takes a dependency on the
  * signal it is about to write.
  */
-export function recordVisit(kind: RecentKind, id: string, at: number = Date.now()): void {
-  const next = dedupe([{ kind, id, at }, ...recents.peek()]);
+function recordVisit(kind: RecentKind, id: string): void {
+  const next = dedupe([{ kind, id, at: Date.now() }, ...recents.peek()]);
   recents.value = next;
-  write(next);
-}
-
-export function clearRecents(): void {
-  recents.value = [];
-  write([]);
+  writeStored("localStorage", RECENTS_KEY, JSON.stringify(next));
 }
 
 // A board and an open task are two separate things to remember, and a deep link
@@ -114,31 +79,23 @@ if (typeof window !== "undefined") {
 // entries age out, pinned lists are already on screen a few pixels higher, and
 // an id the store cannot resolve has nothing to render.
 
-export const recentListRows: ReadonlySignal<List[]> = computed(() => {
+function recentRows<T>(kind: RecentKind, max: number, resolve: (entry: RecentEntry) => T | undefined): T[] {
   const cutoff = Date.now() - MAX_AGE_MS;
-  const byId = listById.value;
-  const pinned = new Set(pinnedLists.value);
-  const out: List[] = [];
-  for (const e of recents.value) {
-    if (e.kind !== "list" || e.at < cutoff || pinned.has(e.id)) continue;
-    const list = byId.get(e.id);
-    if (!list) continue;
-    out.push(list);
-    if (out.length >= MAX_RECENT_LISTS) break;
-  }
-  return out;
-});
+  return recents.value
+    .filter((e) => e.kind === kind && e.at >= cutoff)
+    .flatMap((e) => resolve(e) ?? [])
+    .slice(0, max);
+}
 
-export const recentTaskRows: ReadonlySignal<Array<{ task: StoreTask; at: number }>> = computed(() => {
-  const cutoff = Date.now() - MAX_AGE_MS;
-  const byId = tasks.value;
-  const out: Array<{ task: StoreTask; at: number }> = [];
-  for (const e of recents.value) {
-    if (e.kind !== "task" || e.at < cutoff) continue;
-    const task = byId.get(e.id);
-    if (!task) continue;
-    out.push({ task, at: e.at });
-    if (out.length >= MAX_RECENT_TASKS) break;
-  }
-  return out;
-});
+export const recentListRows: ReadonlySignal<List[]> = computed(() =>
+  recentRows("list", MAX_RECENT_LISTS, ({ id }) =>
+    pinnedLists.value.includes(id) ? undefined : listById.value.get(id)
+  )
+);
+
+export const recentTaskRows: ReadonlySignal<Array<{ task: StoreTask; at: number }>> = computed(() =>
+  recentRows("task", MAX_RECENT_TASKS, ({ id, at }) => {
+    const task = tasks.value.get(id);
+    return task && { task, at };
+  })
+);

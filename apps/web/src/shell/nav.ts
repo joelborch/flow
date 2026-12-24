@@ -10,7 +10,7 @@ import { MY_WORK_PATH, listPath, navigate, route, routeTaskId, withTask } from "
 /** The task whose panel is open, straight from the URL. */
 export const openTaskId: ReadonlySignal<string | null> = routeTaskId;
 
-export type View = { kind: "my-work" } | { kind: "list"; listId: string | null };
+type View = { kind: "my-work" } | { kind: "list"; listId: string | null };
 
 /**
  * My Work is a route (/my-work), and main.tsx sends the bare root there, so it
@@ -45,7 +45,7 @@ export function showMyWork(): void {
  * boolean: pressing C twice on the same task has to focus the composer twice,
  * and the panel is already open the second time.
  */
-export type PanelFocus = { taskId: string; target: "comment"; nonce: number };
+type PanelFocus = { taskId: string; target: "comment"; nonce: number };
 
 export const panelFocus: Signal<PanelFocus | null> = signal(null);
 
@@ -76,11 +76,7 @@ export function openDrawer(): void {
 }
 
 export function closeDrawer(): void {
-  if (drawerOpen.value) drawerOpen.value = false;
-}
-
-export function toggleDrawer(): void {
-  drawerOpen.value = !drawerOpen.value;
+  drawerOpen.value = false;
 }
 
 // --- sidebar chrome --------------------------------------------------------

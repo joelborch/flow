@@ -7,7 +7,7 @@
   "types": "src/index.ts",
   "exports": {
     ".": "./src/index.ts",
-    "./automation": "./src/automation/index.ts",
+    "./automation": "./src/automation/types.ts",
     "./env": "./src/env.ts",
     "./id": "./src/id.ts",
     "./email-intake": "./src/email-intake.ts",

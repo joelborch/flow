@@ -1,15 +1,16 @@
 // The task panel's property editors. Every change goes
 // straight through the store's optimistic updateTask; there is no local mirror
 // of task fields, so a WS delta from anyone else lands here too.
-import type { ComponentChildren } from "preact";
+import type { ComponentChildren, TargetedEvent, VNode } from "preact";
 import { useRef, useState } from "preact/hooks";
-import type { Priority } from "@flow/shared";
-import { me, updateTask, users, type StoreTask } from "../store/index.js";
+import type { UpdateTaskInput } from "@flow/shared";
+import { addTags, me, updateTask, users, type StoreTask } from "../store/index.js";
 import { isClosed, statusesOf, statusOfTask, userById } from "../shell/data.js";
 import { cn, formatDue, fromDateInput, isOverdue, toDateInput } from "../shell/format.js";
-import { isSnoozed, snoozePreset, snoozeUntilLabel, visibleTags } from "../lib/fmt.js";
+import { firstName, isSnoozed, snoozePreset, snoozeUntilLabel, visibleTags } from "../lib/fmt.js";
+import { readStored, writeStored } from "../lib/storage.js";
 import {
-  Avatar, Chip, Menu, MenuItem, PRIORITIES, PRIORITY_COLOR,
+  Avatar, ChevronDown, ChevronRight, Chip, Menu, MenuItem, PRIORITIES, PRIORITY_COLOR,
   PRIORITY_LABEL, PriorityFlag, StatusDot, TagIcon, UserSearchMenu, X,
 } from "../shell/ui.js";
 
@@ -17,26 +18,110 @@ const FIELD =
   "flex min-h-[36px] w-full items-center gap-2 rounded-lg px-2 py-1 text-[13px] text-text transition-colors hover:bg-bg sm:min-h-[30px]";
 const EMPTY = "text-faint";
 
-// The label gutter narrows on a phone rather than stacking: five stacked rows
-// would push the description off the first screen.
-export function PropertyRow({ label, icon, children }: { label: string; icon?: ComponentChildren; children: ComponentChildren }) {
+type FieldProps = { task: StoreTask };
+
+export function edit(task: StoreTask, patch: Omit<UpdateTaskInput, "taskId">): void {
+  void updateTask({ taskId: task.id, ...patch });
+}
+
+// --- shared pieces ---------------------------------------------------------
+
+/** A menu row that closes its menu, then acts. */
+export function MenuAction({ close, run, muted, children, ...row }: {
+  close: () => void;
+  run: () => void;
+  /** For the row that takes a value away. */
+  muted?: boolean;
+  selected?: boolean;
+  danger?: boolean;
+  children: ComponentChildren;
+}) {
   return (
-    <div class="flex items-start gap-2 py-0.5 sm:gap-3">
-      <div class="flex w-[80px] shrink-0 items-center gap-1.5 pt-[9px] text-[13px] text-muted sm:w-[104px] sm:pt-[7px]">
-        {icon}
-        <span class="truncate">{label}</span>
-      </div>
-      <div class="-ml-2 min-w-0 flex-1">{children}</div>
-    </div>
+    <MenuItem
+      {...row}
+      onClick={() => {
+        close();
+        run();
+      }}
+    >
+      {muted ? <span class="text-muted">{children}</span> : children}
+    </MenuItem>
   );
+}
+
+/** One value to pick, drawn the way the field itself draws it. */
+function OptionRow({ icon, label, current, close, run }: {
+  icon: VNode;
+  label: string;
+  current?: boolean;
+  close: () => void;
+  run: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      onClick={() => {
+        close();
+        run();
+      }}
+      class="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left text-[13px] text-text hover:bg-bg sm:py-1.5"
+    >
+      {icon}
+      <span class="min-w-0 flex-1 truncate">{label}</span>
+      {current && <span class="text-[11px] font-medium text-faint">current</span>}
+    </button>
+  );
+}
+
+/** The ✕ beside a field that holds a value: always there on touch, on hover elsewhere. */
+function ClearButton({ label, onClick }: { label: string; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      onClick={onClick}
+      class="ml-1 rounded p-2 text-faint opacity-100 transition-opacity hover:bg-bg hover:text-muted sm:p-1 sm:opacity-0 sm:group-hover:opacity-100"
+    >
+      <X class="h-3 w-3" />
+    </button>
+  );
+}
+
+/** Props for a text field that edits a draft of `saved` and commits it on blur or Enter. */
+export function useDraft(saved: string, commit: (next: string) => void) {
+  const [draft, setDraft] = useState(saved);
+  const [focused, setFocused] = useState(false);
+  // Someone else's edit should land here, but not while it is being typed into.
+  if (!focused && saved !== draft) setDraft(saved);
+
+  type TextField = HTMLInputElement | HTMLTextAreaElement;
+  return {
+    value: draft,
+    onFocus: () => setFocused(true),
+    onInput: (e: TargetedEvent<TextField>) => setDraft(e.currentTarget.value),
+    onKeyDown: (e: TargetedEvent<TextField, KeyboardEvent>) => {
+      if (e.key !== "Enter" && e.key !== "Escape") return;
+      e.preventDefault();
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setDraft(saved);
+        setFocused(false);
+      }
+      e.currentTarget.blur();
+    },
+    onBlur: () => {
+      setFocused(false);
+      const next = draft.trim();
+      if (next !== saved) commit(next);
+    },
+  };
 }
 
 // --- status ----------------------------------------------------------------
 
-export function StatusPicker({ task }: { task: StoreTask }) {
-  const statuses = statusesOf(task.listId);
+function StatusPicker({ task }: FieldProps) {
   const current = statusOfTask(task);
-
   return (
     <Menu
       label="Change status"
@@ -55,21 +140,17 @@ export function StatusPicker({ task }: { task: StoreTask }) {
       )}
     >
       {(close) =>
-        statuses.map((s) => (
-          <button
+        statusesOf(task.listId).map((s) => (
+          <OptionRow
             key={s.id}
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              close();
-              if (s.id !== task.statusId) void updateTask({ taskId: task.id, status: s.name });
+            icon={<StatusDot color={s.color} />}
+            label={s.name}
+            current={s.id === task.statusId}
+            close={close}
+            run={() => {
+              if (s.id !== task.statusId) edit(task, { status: s.name });
             }}
-            class="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left text-[13px] text-text hover:bg-bg sm:py-1.5"
-          >
-            <StatusDot color={s.color} />
-            <span class="min-w-0 flex-1 truncate">{s.name}</span>
-            {s.id === task.statusId && <span class="text-[11px] font-medium text-faint">current</span>}
-          </button>
+          />
         ))
       }
     </Menu>
@@ -78,7 +159,7 @@ export function StatusPicker({ task }: { task: StoreTask }) {
 
 // --- assignee --------------------------------------------------------------
 
-export function AssigneePicker({ task }: { task: StoreTask }) {
+function AssigneePicker({ task }: FieldProps) {
   const assignee = userById(task.assigneeId);
   return (
     <UserSearchMenu
@@ -86,11 +167,11 @@ export function AssigneePicker({ task }: { task: StoreTask }) {
       users={users.value}
       selectedId={task.assigneeId}
       unassignedLabel="Unassigned"
-      onSelect={(assigneeId) => void updateTask({ taskId: task.id, assigneeId })}
+      onSelect={(assigneeId) => edit(task, { assigneeId })}
       trigger={() => (
         <span class={FIELD}>
           <Avatar user={assignee} size="sm" />
-          <span class={cn("truncate", !assignee && EMPTY)}>{assignee ? assignee.name : "Unassigned"}</span>
+          <span class={cn("truncate", !assignee && EMPTY)}>{assignee?.name ?? "Unassigned"}</span>
         </span>
       )}
     />
@@ -99,31 +180,25 @@ export function AssigneePicker({ task }: { task: StoreTask }) {
 
 // --- turn (waitingOn): whose move it is, separate from who owns the task ----
 
-export function WaitingOnPicker({ task }: { task: StoreTask }) {
+function WaitingOnPicker({ task }: FieldProps) {
   const [note, setNote] = useState("");
   const current = userById(task.waitingOn);
   const owner = userById(task.assigneeId);
-  const meId = me.value?.id;
   // With no turn passed, the move is the owner's.
   const holderId = task.waitingOn ?? task.assigneeId;
 
   // One-click target: back to whoever assigned it, otherwise to the owner.
   // Never me, and never whoever already has the turn.
-  const quickTargetId =
-    [task.assignedBy, task.assigneeId].find((id) => id != null && id !== meId && id !== holderId) ?? null;
-  const rawQuickTarget = quickTargetId ? userById(quickTargetId) : undefined;
-  const quickTarget = rawQuickTarget && !rawQuickTarget.deactivated ? rawQuickTarget : undefined;
+  const quickTarget = userById(
+    [task.assignedBy, task.assigneeId].find((id) => id != null && id !== me.value?.id && id !== holderId)
+  );
 
-  const pass = (userId: string) => {
+  const pass = (waitingOn: string) => {
     // The note rides with a real pass only; the server refuses one sent to
     // whoever already holds the turn.
     const turnNote = note.trim();
     setNote("");
-    void updateTask({
-      taskId: task.id,
-      waitingOn: userId,
-      ...(turnNote !== "" && userId !== task.waitingOn ? { turnNote } : {}),
-    });
+    edit(task, { waitingOn, ...(turnNote !== "" && waitingOn !== task.waitingOn && { turnNote }) });
   };
 
   return (
@@ -142,7 +217,7 @@ export function WaitingOnPicker({ task }: { task: StoreTask }) {
           <span class={FIELD}>
             {current ? <Avatar user={current} size="sm" /> : null}
             <span class={cn("truncate", !current && EMPTY)}>
-              {current ? current.name : owner ? `${owner.name.split(" ")[0] ?? owner.name} (owner)` : "No one"}
+              {current ? current.name : owner ? `${firstName(owner)} (owner)` : "No one"}
             </span>
           </span>
         )}
@@ -154,7 +229,7 @@ export function WaitingOnPicker({ task }: { task: StoreTask }) {
                 maxLength={500}
                 placeholder="Add a note (optional)"
                 aria-label="Note to send with the pass"
-                onInput={(e) => setNote((e.currentTarget as HTMLInputElement).value)}
+                onInput={(e) => setNote(e.currentTarget.value)}
                 class="w-full rounded-md border border-line bg-bg px-2 py-1.5 text-[16px] text-text placeholder:text-faint focus:border-line-strong focus:outline-none sm:text-[13px]"
               />
               <p class="px-0.5 pt-1 text-[11px] leading-snug text-faint">
@@ -163,27 +238,22 @@ export function WaitingOnPicker({ task }: { task: StoreTask }) {
             </div>
             {task.waitingOn != null ? (
               <div class="mt-2 border-t border-line pt-1">
-                <MenuItem
-                  onClick={() => {
-                    close();
-                    void updateTask({ taskId: task.id, waitingOn: null });
-                  }}
-                >
-                  <span class="text-muted">{owner ? "Hand back to the owner" : "Clear the turn"}</span>
-                </MenuItem>
+                <MenuAction muted close={close} run={() => edit(task, { waitingOn: null })}>
+                  {owner ? "Hand back to the owner" : "Clear the turn"}
+                </MenuAction>
               </div>
             ) : null}
           </>
         )}
       />
-      {quickTarget ? (
+      {quickTarget && !quickTarget.deactivated ? (
         <button
           type="button"
           onClick={() => pass(quickTarget.id)}
           class="shrink-0 rounded-md px-2 py-1 text-[12px] font-medium text-accent transition-colors hover:bg-accent-soft"
           title={`Pass the turn to ${quickTarget.name}`}
         >
-          Pass to {quickTarget.name.split(" ")[0] ?? quickTarget.name}
+          Pass to {firstName(quickTarget)}
         </button>
       ) : null}
     </div>
@@ -192,18 +262,18 @@ export function WaitingOnPicker({ task }: { task: StoreTask }) {
 
 // --- due date --------------------------------------------------------------
 
-export function DuePicker({ task }: { task: StoreTask }) {
+/** Noon local, so a date never slips a day across a timezone boundary. */
+function noonInDays(days: number): number {
+  const d = new Date();
+  d.setDate(d.getDate() + days);
+  return d.setHours(12, 0, 0, 0);
+}
+
+function DuePicker({ task }: FieldProps) {
   // A date in the past is only "overdue" while the task is still open; a done
   // task with last week's due date is just done.
   const overdue = isOverdue(task.dueDate) && !isClosed(task);
-  const setDue = (dueDate: number | null) => void updateTask({ taskId: task.id, dueDate });
-  // Noon local, so a date never slips a day across a timezone boundary.
-  const inDays = (days: number): number => {
-    const d = new Date();
-    d.setDate(d.getDate() + days);
-    d.setHours(12, 0, 0, 0);
-    return d.getTime();
-  };
+  const setDue = (dueDate: number | null) => edit(task, { dueDate });
 
   // A menu like every other field: the common answers one click away, and the
   // date box inside it for the rest. (It used to be a hidden native input,
@@ -215,7 +285,7 @@ export function DuePicker({ task }: { task: StoreTask }) {
         width="w-56"
         trigger={() => (
           <span class={cn(FIELD, "cursor-pointer")}>
-            <span class={cn(task.dueDate === null ? EMPTY : overdue ? "text-danger" : "text-text")}>
+            <span class={task.dueDate === null ? EMPTY : overdue ? "text-danger" : "text-text"}>
               {task.dueDate === null ? "No due date" : formatDue(task.dueDate)}
             </span>
             {overdue && <span class="text-[11px] font-medium text-danger">overdue</span>}
@@ -224,62 +294,31 @@ export function DuePicker({ task }: { task: StoreTask }) {
       >
         {(close) => (
           <div>
-            {(
-              [
-                ["Today", 0],
-                ["Tomorrow", 1],
-                ["Next week", 7],
-              ] as const
-            ).map(([label, days]) => (
-              <MenuItem
-                key={label}
-                onClick={() => {
-                  close();
-                  setDue(inDays(days));
-                }}
-              >
-                {label}
-              </MenuItem>
-            ))}
+            <MenuAction close={close} run={() => setDue(noonInDays(0))}>Today</MenuAction>
+            <MenuAction close={close} run={() => setDue(noonInDays(1))}>Tomorrow</MenuAction>
+            <MenuAction close={close} run={() => setDue(noonInDays(7))}>Next week</MenuAction>
             <div class="mt-1 border-t border-line px-2 pb-1 pt-2">
               <input
                 type="date"
                 aria-label="Due date"
                 value={toDateInput(task.dueDate)}
                 onChange={(e) => {
-                  const v = (e.currentTarget as HTMLInputElement).value;
                   close();
-                  setDue(v ? fromDateInput(v) : null);
+                  setDue(fromDateInput(e.currentTarget.value));
                 }}
                 class="w-full rounded-lg border border-line bg-surface px-2 py-1 text-[16px] text-text focus:border-accent/50 focus:outline-none sm:text-[13px]"
               />
             </div>
             {task.dueDate !== null && (
               <div class="mt-1 border-t border-line pt-1">
-                <MenuItem
-                  onClick={() => {
-                    close();
-                    setDue(null);
-                  }}
-                >
-                  <span class="text-muted">No due date</span>
-                </MenuItem>
+                <MenuAction muted close={close} run={() => setDue(null)}>No due date</MenuAction>
               </div>
             )}
           </div>
         )}
       </Menu>
 
-      {task.dueDate !== null && (
-        <button
-          type="button"
-          aria-label="Clear due date"
-          onClick={() => setDue(null)}
-          class="ml-1 rounded p-2 text-faint opacity-100 transition-opacity hover:bg-bg hover:text-muted sm:p-1 sm:opacity-0 sm:group-hover:opacity-100"
-        >
-          <X class="h-3 w-3" />
-        </button>
-      )}
+      {task.dueDate !== null && <ClearButton label="Clear due date" onClick={() => setDue(null)} />}
     </div>
   );
 }
@@ -289,11 +328,19 @@ export function DuePicker({ task }: { task: StoreTask }) {
 // Work until its date passes or somebody comments on it. It never changes the
 // status, so nothing about the pipeline is a lie while the task is parked.
 
-export function SnoozePicker({ task }: { task: StoreTask }) {
+function SnoozePicker({ task }: FieldProps) {
   const ref = useRef<HTMLInputElement>(null);
   const snoozed = isSnoozed(task.snoozedUntil);
+  const snooze = (snoozedUntil: number | null) => edit(task, { snoozedUntil });
 
-  const snoozeUntil = (ts: number) => void updateTask({ taskId: task.id, snoozedUntil: ts });
+  // The native picker lives outside the menu, so it survives the
+  // close; opening it on the next frame avoids racing the unmount.
+  const pickDate = () =>
+    requestAnimationFrame(() => {
+      const el = ref.current;
+      if (el?.showPicker) el.showPicker();
+      else el?.focus();
+    });
 
   return (
     <div class="group relative flex items-center">
@@ -302,84 +349,35 @@ export function SnoozePicker({ task }: { task: StoreTask }) {
         width="w-56"
         trigger={() => (
           <span class={cn(FIELD, "cursor-pointer")}>
-            <span class={cn(snoozed ? "text-text" : EMPTY)}>
-              {snoozed && task.snoozedUntil !== null
-                ? snoozeUntilLabel(task.snoozedUntil)
-                : "Not snoozed"}
+            <span class={snoozed ? "text-text" : EMPTY}>
+              {snoozed ? snoozeUntilLabel(task.snoozedUntil!) : "Not snoozed"}
             </span>
           </span>
         )}
       >
         {(close) => (
           <div>
-            <MenuItem
-              onClick={() => {
-                close();
-                snoozeUntil(snoozePreset("tomorrow"));
-              }}
-            >
-              Tomorrow
-            </MenuItem>
-            <MenuItem
-              onClick={() => {
-                close();
-                snoozeUntil(snoozePreset("week"));
-              }}
-            >
-              Next week
-            </MenuItem>
-            <MenuItem
-              onClick={() => {
-                close();
-                // The native picker lives outside the menu, so it survives the
-                // close; opening it on the next frame avoids racing the unmount.
-                requestAnimationFrame(() => {
-                  const el = ref.current;
-                  if (!el) return;
-                  if (typeof el.showPicker === "function") el.showPicker();
-                  else el.focus();
-                });
-              }}
-            >
-              Pick a date…
-            </MenuItem>
+            <MenuAction close={close} run={() => snooze(snoozePreset("tomorrow"))}>Tomorrow</MenuAction>
+            <MenuAction close={close} run={() => snooze(snoozePreset("week"))}>Next week</MenuAction>
+            <MenuAction close={close} run={pickDate}>Pick a date…</MenuAction>
             {snoozed && (
               <>
                 <div class="my-1 h-px bg-bg" />
-                <MenuItem
-                  onClick={() => {
-                    close();
-                    void updateTask({ taskId: task.id, snoozedUntil: null });
-                  }}
-                >
-                  <span class="text-muted">Wake now</span>
-                </MenuItem>
+                <MenuAction muted close={close} run={() => snooze(null)}>Wake now</MenuAction>
               </>
             )}
           </div>
         )}
       </Menu>
 
-      {snoozed && (
-        <button
-          type="button"
-          aria-label="Wake now"
-          onClick={() => void updateTask({ taskId: task.id, snoozedUntil: null })}
-          class="ml-1 rounded p-2 text-faint opacity-100 transition-opacity hover:bg-bg hover:text-muted sm:p-1 sm:opacity-0 sm:group-hover:opacity-100"
-        >
-          <X class="h-3 w-3" />
-        </button>
-      )}
+      {snoozed && <ClearButton label="Wake now" onClick={() => snooze(null)} />}
 
       <input
         ref={ref}
         type="date"
         aria-label="Snooze until"
         value={toDateInput(task.snoozedUntil)}
-        onChange={(e) => {
-          const v = (e.currentTarget as HTMLInputElement).value;
-          void updateTask({ taskId: task.id, snoozedUntil: v ? fromDateInput(v) : null });
-        }}
+        onChange={(e) => snooze(fromDateInput(e.currentTarget.value))}
         class="absolute left-2 top-0 h-full w-px opacity-0"
       />
     </div>
@@ -391,40 +389,14 @@ export function SnoozePicker({ task }: { task: StoreTask }) {
  * client reply, an approval). Whose move it is inside the team is the Turn. Free text, saved on blur or Enter — it is a reminder
  * for a person, not a reference to one, so there is nothing to resolve.
  */
-export function BlockedNoteField({ task }: { task: StoreTask }) {
-  const [draft, setDraft] = useState(task.blockedNote ?? "");
-  const [focused, setFocused] = useState(false);
-  // Someone else's edit should land here, but not while it is being typed into.
-  if (!focused && (task.blockedNote ?? "") !== draft) setDraft(task.blockedNote ?? "");
-
-  const commit = () => {
-    setFocused(false);
-    const next = draft.trim();
-    if (next === (task.blockedNote ?? "")) return;
-    void updateTask({ taskId: task.id, blockedNote: next === "" ? null : next });
-  };
-
+function BlockedNoteField({ task }: FieldProps) {
+  const draft = useDraft(task.blockedNote ?? "", (next) => edit(task, { blockedNote: next || null }));
   return (
     <input
-      value={draft}
+      {...draft}
       maxLength={200}
       placeholder="A client reply, an approval…"
       aria-label="Blocked on"
-      onFocus={() => setFocused(true)}
-      onInput={(e) => setDraft((e.currentTarget as HTMLInputElement).value)}
-      onKeyDown={(e) => {
-        if (e.key === "Enter") {
-          e.preventDefault();
-          (e.currentTarget as HTMLInputElement).blur();
-        } else if (e.key === "Escape") {
-          e.preventDefault();
-          e.stopPropagation();
-          setDraft(task.blockedNote ?? "");
-          setFocused(false);
-          (e.currentTarget as HTMLInputElement).blur();
-        }
-      }}
-      onBlur={commit}
       class={cn(FIELD, "bg-transparent text-[16px] placeholder:text-faint focus:outline-none sm:text-[13px]")}
     />
   );
@@ -435,8 +407,8 @@ export function BlockedNoteField({ task }: { task: StoreTask }) {
  * parked. The property row alone is too quiet for something that is actively
  * hiding this card from everyone's board.
  */
-export function SnoozeBanner({ task }: { task: StoreTask }) {
-  if (!isSnoozed(task.snoozedUntil) || task.snoozedUntil === null) return null;
+export function SnoozeBanner({ task }: FieldProps) {
+  if (task.snoozedUntil === null || !isSnoozed(task.snoozedUntil)) return null;
   return (
     <div class="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-line bg-raised px-3 py-2 text-[13px]">
       <span class="font-medium text-text">{snoozeUntilLabel(task.snoozedUntil)}</span>
@@ -444,7 +416,7 @@ export function SnoozeBanner({ task }: { task: StoreTask }) {
       <span class="text-faint">· hidden from the board</span>
       <button
         type="button"
-        onClick={() => void updateTask({ taskId: task.id, snoozedUntil: null })}
+        onClick={() => edit(task, { snoozedUntil: null })}
         class="ml-auto shrink-0 rounded-md border border-line bg-surface px-2 py-1 text-[12px] font-medium text-text hover:bg-bg"
       >
         Wake now
@@ -455,7 +427,7 @@ export function SnoozeBanner({ task }: { task: StoreTask }) {
 
 // --- priority --------------------------------------------------------------
 
-export function PriorityPicker({ task }: { task: StoreTask }) {
+function PriorityPicker({ task }: FieldProps) {
   return (
     <Menu
       label="Change priority"
@@ -477,31 +449,24 @@ export function PriorityPicker({ task }: { task: StoreTask }) {
     >
       {(close) => (
         <div>
-          {PRIORITIES.map((p: Priority) => (
-            <button
-              key={p}
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                close();
-                void updateTask({ taskId: task.id, priority: p });
-              }}
-              class="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left text-[13px] text-text hover:bg-bg sm:py-1.5"
-            >
-              <PriorityFlag priority={p} />
-              <span class="min-w-0 flex-1 truncate">{PRIORITY_LABEL[p]}</span>
-            </button>
+          {PRIORITIES.map((priority) => (
+            <OptionRow
+              key={priority}
+              icon={<PriorityFlag priority={priority} />}
+              label={PRIORITY_LABEL[priority]}
+              close={close}
+              run={() => edit(task, { priority })}
+            />
           ))}
           <div class="my-1 h-px bg-bg" />
-          <MenuItem
+          <MenuAction
+            muted
             selected={task.priority === null}
-            onClick={() => {
-              close();
-              void updateTask({ taskId: task.id, priority: null });
-            }}
+            close={close}
+            run={() => edit(task, { priority: null })}
           >
-            <span class="text-muted">Clear priority</span>
-          </MenuItem>
+            Clear priority
+          </MenuAction>
         </div>
       )}
     </Menu>
@@ -510,29 +475,16 @@ export function PriorityPicker({ task }: { task: StoreTask }) {
 
 // --- tags ------------------------------------------------------------------
 
-export function TagEditor({ task }: { task: StoreTask }) {
+function TagEditor({ task }: FieldProps) {
   const [draft, setDraft] = useState("");
   const [adding, setAdding] = useState(false);
-  const inputRef = useRef<HTMLInputElement>(null);
   const tags = visibleTags(task.tags);
 
-  const commit = (raw: string) => {
-    const next = new Set(task.tags);
-    let changed = false;
-    for (const part of raw.split(",")) {
-      const tag = part.trim().replace(/^#/, "");
-      if (tag && !next.has(tag)) {
-        next.add(tag);
-        changed = true;
-      }
-    }
+  const commit = () => {
     setDraft("");
-    if (changed) void updateTask({ taskId: task.id, tags: [...next] });
+    addTags(task, draft);
   };
-
-  const remove = (tag: string) => {
-    void updateTask({ taskId: task.id, tags: task.tags.filter((t) => t !== tag) });
-  };
+  const remove = (tag: string) => edit(task, { tags: task.tags.filter((t) => t !== tag) });
 
   return (
     <div class="flex flex-wrap items-center gap-1.5 px-2 py-1.5">
@@ -542,19 +494,18 @@ export function TagEditor({ task }: { task: StoreTask }) {
 
       {adding || tags.length === 0 ? (
         <input
-          ref={inputRef}
           autofocus={adding}
           value={draft}
           placeholder={tags.length === 0 ? "Add a tag" : "Tag"}
-          onInput={(e) => setDraft((e.currentTarget as HTMLInputElement).value)}
+          onInput={(e) => setDraft(e.currentTarget.value)}
           onKeyDown={(e) => {
+            const last = tags.at(-1);
             if (e.key === "Enter" || e.key === ",") {
               e.preventDefault();
-              commit(draft);
-            } else if (e.key === "Backspace" && draft === "" && tags.length > 0) {
+              commit();
+            } else if (e.key === "Backspace" && draft === "" && last) {
               e.preventDefault();
-              const last = tags[tags.length - 1];
-              if (last) remove(last);
+              remove(last);
             } else if (e.key === "Escape") {
               e.preventDefault();
               e.stopPropagation();
@@ -563,7 +514,7 @@ export function TagEditor({ task }: { task: StoreTask }) {
             }
           }}
           onBlur={() => {
-            commit(draft);
+            commit();
             setAdding(false);
           }}
           class="min-w-[86px] flex-1 bg-transparent text-[16px] text-text placeholder:text-faint focus:outline-none sm:text-[13px]"
@@ -576,6 +527,67 @@ export function TagEditor({ task }: { task: StoreTask }) {
         >
           <TagIcon class="h-3 w-3" />
           Add
+        </button>
+      )}
+    </div>
+  );
+}
+
+// --- the rows --------------------------------------------------------------
+
+type Field = {
+  label: string;
+  Editor: (props: FieldProps) => VNode;
+  empty?: (task: StoreTask) => boolean;
+};
+
+// The first four are what people set every day. The other four show when they
+// hold a value, and the rest wait behind "More fields" so the panel opens on
+// the task, not a form.
+const FIELDS: Field[] = [
+  { label: "Status", Editor: StatusPicker },
+  { label: "Assignee", Editor: AssigneePicker },
+  { label: "Turn", Editor: WaitingOnPicker },
+  { label: "Due", Editor: DuePicker },
+  { label: "Priority", Editor: PriorityPicker, empty: (task) => task.priority === null },
+  { label: "Tags", Editor: TagEditor, empty: (task) => task.tags.length === 0 },
+  { label: "Snooze", Editor: SnoozePicker, empty: (task) => task.snoozedUntil === null },
+  { label: "Blocked on", Editor: BlockedNoteField, empty: (task) => task.blockedNote === null },
+];
+
+const MORE_FIELDS_KEY = "flow.panel.moreFields";
+
+export function TaskProperties({ task }: FieldProps) {
+  // Remembered per browser: someone who always wants every field sees them.
+  const [moreFields, setMoreFields] = useState(() => readStored("localStorage", MORE_FIELDS_KEY) === "1");
+  const shown = FIELDS.filter(({ empty }) => moreFields || !empty?.(task));
+
+  return (
+    <div class="mt-4 space-y-0.5">
+      {/* The label gutter narrows on a phone rather than stacking: five stacked
+          rows would push the description off the first screen. */}
+      {shown.map(({ label, Editor }) => (
+        <div key={label} class="flex items-start gap-2 py-0.5 sm:gap-3">
+          <div class="flex w-[80px] shrink-0 items-center gap-1.5 pt-[9px] text-[13px] text-muted sm:w-[104px] sm:pt-[7px]">
+            <span class="truncate">{label}</span>
+          </div>
+          <div class="-ml-2 min-w-0 flex-1">
+            <Editor task={task} />
+          </div>
+        </div>
+      ))}
+      {(moreFields || shown.length < FIELDS.length) && (
+        <button
+          type="button"
+          onClick={() => {
+            writeStored("localStorage", MORE_FIELDS_KEY, moreFields ? "0" : "1");
+            setMoreFields(!moreFields);
+          }}
+          aria-expanded={moreFields}
+          class="mt-1 inline-flex items-center gap-1 rounded-md px-1 py-1 text-[12px] font-medium text-muted transition-colors hover:bg-bg hover:text-text"
+        >
+          {moreFields ? <ChevronDown class="h-3 w-3" /> : <ChevronRight class="h-3 w-3" />}
+          {moreFields ? "Fewer fields" : "More fields"}
         </button>
       )}
     </div>

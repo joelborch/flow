@@ -4,9 +4,8 @@ import type { List, Space, User } from "@flow/shared";
 
 /** Structural names the personal quick-add target is resolved against — see
  *  resolveQuickAddDestination below. */
-export const PERSONAL_SPACE_NAME = "Personal";
-export const WORK_INBOX_LIST_NAME = "Inbox";
-export const WORK_INBOX_LIST_NAMES = ["Inbox", "Work Inbox"] as const;
+const PERSONAL_SPACE_NAME = "Personal";
+const WORK_INBOX_LIST_NAMES = ["Inbox", "Work Inbox"];
 
 export const quickAddOpen = signal(false);
 
@@ -28,7 +27,7 @@ export function canUseQuickAdd(me: Pick<User, "role"> | null | undefined): boole
   return me?.role === "owner";
 }
 
-export type QuickAddDestination = {
+type QuickAddDestination = {
   listId: string;
   status: string;
   assigneeId: string;
@@ -57,7 +56,7 @@ export function resolveQuickAddDestination(
 
   const list = lists.find(
     (l) =>
-      WORK_INBOX_LIST_NAMES.includes(l.name as (typeof WORK_INBOX_LIST_NAMES)[number]) &&
+      WORK_INBOX_LIST_NAMES.includes(l.name) &&
       l.spaceId === space.id &&
       !l.archived
   );
@@ -74,16 +73,11 @@ export function resolveQuickAddDestination(
   };
 }
 
-export type RecognizedDueDate = {
+type RecognizedDueDate = {
   title: string;
   dueDate: number;
   text: string;
-  index: number;
 };
-
-function localNoon(year: number, month: number, day: number): number {
-  return new Date(year, month - 1, day, 12, 0, 0, 0).getTime();
-}
 
 /**
  * Recognize one date-only phrase at the end of a task title. `ignoredInput`
@@ -101,14 +95,12 @@ export function recognizeDueDate(
 
   const alias = /(?:^|\s)(TOM|tom)$/.exec(candidate);
   if (alias) {
-    const index = alias.index + alias[0].length - alias[1]!.length;
     const date = new Date(reference);
     date.setDate(date.getDate() + 1);
     return {
       title: candidate.slice(0, alias.index).trimEnd(),
-      dueDate: localNoon(date.getFullYear(), date.getMonth() + 1, date.getDate()),
+      dueDate: date.setHours(12, 0, 0, 0),
       text: alias[1]!,
-      index,
     };
   }
 
@@ -129,23 +121,18 @@ export function recognizeDueDate(
 
   return {
     title: before.trimEnd(),
-    dueDate: localNoon(year, month, day),
+    dueDate: new Date(year, month - 1, day, 12).getTime(),
     text: result.text,
-    index: result.index,
   };
 }
 
-type ShortcutEvent = {
-  key: string;
-  metaKey: boolean;
-  ctrlKey: boolean;
-  altKey: boolean;
-  shiftKey: boolean;
-  repeat: boolean;
-  target: EventTarget | null;
-};
+type ShortcutEvent = Pick<
+  KeyboardEvent,
+  "key" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "repeat" | "target"
+>;
 
-function isTypingElement(target: EventTarget | Element | null): boolean {
+/** Whether a keystroke aimed at `target` belongs to a field rather than a shortcut. */
+export function isTypingElement(target: EventTarget | Element | null): boolean {
   const element = target as HTMLElement | null;
   if (!element || typeof element.tagName !== "string") return false;
   return (

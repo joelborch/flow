@@ -18,7 +18,7 @@
 import { isRecord } from "@flow/shared";
 
 /** Queue.sendBatch's hard cap on messages per call. */
-export const SIDE_EFFECTS_BATCH_SIZE = 100;
+const SIDE_EFFECTS_BATCH_SIZE = 100;
 /**
  * Queues caps a sendBatch call at 256KB total. Budget 200KB of serialized
  * UTF-8 JSON per chunk; the 56KB margin absorbs the per-message envelope the

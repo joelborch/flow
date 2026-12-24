@@ -1,15 +1,16 @@
-import type {
-  Actor,
-  ApiKey,
-  AuditEntry,
-  BoardSnapshot,
-  List,
-  SearchTasksInput,
-  SearchTasksResult,
-  Space,
-  Status,
-  TaskDetail,
-  User,
+import {
+  type Actor,
+  type ApiKey,
+  type AuditEntry,
+  type BoardSnapshot,
+  type List,
+  type SearchTasksInput,
+  type SearchTasksResult,
+  type Space,
+  type Status,
+  type TaskDetail,
+  type User,
+  errorMessage,
 } from "@flow/shared";
 import {
   API_KEY_COLUMNS,
@@ -24,10 +25,12 @@ import {
   listAttachments,
   listAutomations,
   listComments,
+  listRow,
   listSubtasks,
   listUsers,
-  requireTaskRow,
+  requireTask,
   spaceIdForTask,
+  userById,
 } from "./db-helpers.js";
 import { replySubject } from "./email-intake.js";
 import { type QueryResult, runReadOnlyQuery } from "./query.js";
@@ -35,24 +38,31 @@ import {
   type ApiKeyRow,
   type AuditRow,
   type ListRow,
-  type SnapshotTaskRowSql,
-  type SpaceRow,
-  type SubtaskRow,
-  type UserRow,
+  type StatusRow,
   toApiKey,
   toAuditEntry,
   toList,
   toListWithSecrets,
   toSnapshotTask,
   toSpace,
+  toStatus,
   toSubtask,
-  toTask,
   toUser,
 } from "./rows.js";
 import { searchTasks as runSearch } from "./search.js";
-import { listStatuses } from "./statuses.js";
+import { Where, findAll, findOne, firstRow } from "./sql.js";
+import { STATUS_COLUMNS, listStatuses } from "./statuses.js";
 import { toActor } from "./turn.js";
 import { automationRulesForSnapshot, visibleSpaceIds } from "./visibility.js";
+
+const LISTS_IN_ORDER = `SELECT ${LIST_COLUMNS} FROM lists ORDER BY space_id, position`;
+
+/** Every space in board order, or only those in `visible` when it is a set. */
+function visibleSpaces(sql: SqlStorage, visible: ReadonlySet<string> | null): Space[] {
+  return findAll(sql, toSpace, `SELECT ${SPACE_COLUMNS} FROM spaces ORDER BY position`).filter(
+    (sp) => visible === null || visible.has(sp.id)
+  );
+}
 
 /**
  * Full board state. Closed tasks whose closedAt is older than 60 days are
@@ -73,84 +83,53 @@ export function getSnapshot(host: WorkspaceHost, forUserId?: string): BoardSnaps
   // treatment as an unknown member: workspace-visible spaces and nothing else.
   const visible = forUserId === undefined ? null : visibleSpaceIds(sql, forUserId);
 
-  const spaces = sql
-    .exec<SpaceRow>(`SELECT ${SPACE_COLUMNS} FROM spaces ORDER BY position`)
-    .toArray()
-    .map(toSpace)
-    .filter((sp) => visible === null || visible.has(sp.id));
-
-  // The visible-list set is what the task and subtask filters key off, so the
-  // hierarchy can only ever be filtered consistently: no orphan list under a
-  // hidden space, no task whose list is gone.
-  const visibleListIds =
-    visible === null
-      ? null
-      : new Set(
-          sql
-            .exec<{ id: string; space_id: string }>("SELECT id, space_id FROM lists")
-            .toArray()
-            .filter((r) => visible.has(r.space_id))
-            .map((r) => r.id)
-        );
-
   // One pass over statuses, grouped in memory, instead of a query per list.
   const statusesByList = new Map<string, Status[]>();
-  for (const s of sql
-    .exec<{
-      id: string;
-      list_id: string;
-      name: string;
-      color: string;
-      type: string;
-      position: number;
-    }>("SELECT id, list_id, name, color, type, position FROM statuses ORDER BY list_id, position")
-    .toArray()) {
-    const bucket = statusesByList.get(s.list_id);
-    const status: Status = {
-      id: s.id,
-      name: s.name,
-      color: s.color,
-      type: s.type as Status["type"],
-      position: s.position,
-    };
-    if (bucket) bucket.push(status);
-    else statusesByList.set(s.list_id, [status]);
+  const statusRows = findAll(
+    sql,
+    (r: StatusRow) => r,
+    `SELECT ${STATUS_COLUMNS} FROM statuses ORDER BY list_id, position`
+  );
+  for (const row of statusRows) {
+    const bucket = statusesByList.get(row.list_id);
+    if (bucket) bucket.push(toStatus(row));
+    else statusesByList.set(row.list_id, [toStatus(row)]);
   }
 
-  const lists = sql
-    .exec<ListRow>(`SELECT ${LIST_COLUMNS} FROM lists ORDER BY space_id, position`)
-    .toArray()
-    .filter((r) => visibleListIds === null || visibleListIds.has(r.id))
-    .map((r) => toList(r, statusesByList.get(r.id) ?? []));
+  // Each level filters on the one above it, so the hierarchy can only ever be
+  // filtered consistently: no orphan list under a hidden space, no task whose
+  // list is gone.
+  const lists = findAll(
+    sql,
+    (r: ListRow) => toList(r, statusesByList.get(r.id) ?? []),
+    LISTS_IN_ORDER
+  ).filter((l) => visible === null || visible.has(l.spaceId));
+  const listIds = new Set(lists.map((l) => l.id));
 
-  const tasks = sql
-    .exec<SnapshotTaskRowSql>(
-      `SELECT ${SNAPSHOT_TASK_COLUMNS} FROM tasks
-       WHERE closed_at IS NULL OR closed_at >= ?
-       ORDER BY list_id, status_id, position`,
-      cutoff
-    )
-    .toArray()
-    .filter((r) => visibleListIds === null || visibleListIds.has(r.list_id))
-    .map(toSnapshotTask);
+  const tasks = findAll(
+    sql,
+    toSnapshotTask,
+    `SELECT ${SNAPSHOT_TASK_COLUMNS} FROM tasks
+     WHERE closed_at IS NULL OR closed_at >= ?
+     ORDER BY list_id, status_id, position`,
+    cutoff
+  ).filter((t) => visible === null || listIds.has(t.listId));
+  const taskIds = new Set(tasks.map((t) => t.id));
 
-  const visibleTaskIds = visibleListIds === null ? null : new Set(tasks.map((t) => t.id));
-  const subtasks = sql
-    .exec<SubtaskRow>(
-      `SELECT s.id, s.task_id, s.title, s.done, s.assignee_id, s.assigned_by, s.assigned_at,
-              s.due_date, s.note, s.position, s.created_at
-       FROM subtasks s JOIN tasks t ON t.id = s.task_id
-       WHERE t.closed_at IS NULL OR t.closed_at >= ?
-       ORDER BY s.task_id, s.position`,
-      cutoff
-    )
-    .toArray()
-    .filter((r) => visibleTaskIds === null || visibleTaskIds.has(r.task_id))
-    .map(toSubtask);
+  const subtasks = findAll(
+    sql,
+    toSubtask,
+    `SELECT s.id, s.task_id, s.title, s.done, s.assignee_id, s.assigned_by, s.assigned_at,
+            s.due_date, s.note, s.position, s.created_at
+     FROM subtasks s JOIN tasks t ON t.id = s.task_id
+     WHERE t.closed_at IS NULL OR t.closed_at >= ?
+     ORDER BY s.task_id, s.position`,
+    cutoff
+  ).filter((s) => visible === null || taskIds.has(s.taskId));
 
   return {
     seq,
-    spaces,
+    spaces: visibleSpaces(sql, visible),
     lists,
     tasks,
     subtasks,
@@ -178,26 +157,20 @@ export function getWorkspaceMap(
 } {
   const { sql } = host;
   const visible = forUserId === undefined ? null : visibleSpaceIds(sql, forUserId);
-  const counts = new Map<string, number>();
-  for (const r of sql
-    .exec<{ list_id: string; n: number }>(
+  const counts = new Map(
+    findAll(
+      sql,
+      (r: { list_id: string; n: number }) => [r.list_id, r.n] as const,
       "SELECT list_id, COUNT(*) AS n FROM tasks WHERE closed_at IS NULL GROUP BY list_id"
     )
-    .toArray()) {
-    counts.set(r.list_id, r.n);
-  }
-  const snapshotLists = sql.exec<ListRow>(`SELECT ${LIST_COLUMNS} FROM lists ORDER BY space_id, position`).toArray();
-  const spaces = sql
-    .exec<SpaceRow>(`SELECT ${SPACE_COLUMNS} FROM spaces ORDER BY position`)
-    .toArray()
-    .map(toSpace)
-    .filter((sp) => visible === null || visible.has(sp.id));
+  );
+  const lists = findAll(sql, (r: ListRow) => r, LISTS_IN_ORDER);
 
   return {
     seq: host.maxSeq(),
-    spaces: spaces.map((sp) => ({
+    spaces: visibleSpaces(sql, visible).map((sp) => ({
       ...sp,
-      lists: snapshotLists
+      lists: lists
         .filter((l) => l.space_id === sp.id)
         .map((l) => ({
           id: l.id,
@@ -219,11 +192,10 @@ export function getWorkspaceMap(
  */
 export function getTaskDetail(host: WorkspaceHost, taskId: string, forUserId?: string): TaskDetail {
   const { sql } = host;
-  const row = requireTaskRow(sql, taskId);
+  const task = requireTask(sql, taskId);
   if (forUserId !== undefined) {
     assertSpaceWritable(sql, toActor(forUserId), spaceIdForTask(sql, taskId));
   }
-  const task = toTask(row);
   const replyTo = emailReplyTarget(host, task)?.to ?? null;
   return {
     task,
@@ -253,7 +225,7 @@ export function getTaskDetails(
     try {
       details.push(getTaskDetail(host, taskId, forUserId));
     } catch (err) {
-      errors.push({ taskId, error: err instanceof Error ? err.message : String(err) });
+      errors.push({ taskId, error: errorMessage(err) });
     }
   }
   return { details, errors };
@@ -273,10 +245,7 @@ export function searchTasks(
 }
 
 export function getUserByEmail(sql: SqlStorage, email: string): User | null {
-  const row = sql
-    .exec<UserRow>(`SELECT ${USER_COLUMNS} FROM users WHERE lower(email) = lower(?)`, email.trim())
-    .toArray()[0];
-  return row ? toUser(row) : null;
+  return findOne(sql, toUser, `SELECT ${USER_COLUMNS} FROM users WHERE lower(email) = lower(?)`, email.trim());
 }
 
 export function getAuditLog(
@@ -294,42 +263,21 @@ export function getAuditLog(
     limit?: number;
   } = {}
 ): { entries: AuditEntry[]; nextBefore: number | null } {
-  const where: string[] = [];
-  const params: SqlStorageValue[] = [];
-  if (filter.entity !== undefined) {
-    where.push("entity = ?");
-    params.push(filter.entity);
-  }
-  if (filter.action !== undefined) {
-    where.push("action = ?");
-    params.push(filter.action);
-  }
-  if (filter.userId !== undefined) {
-    where.push("actor_user_id = ?");
-    params.push(filter.userId);
-  }
-  if (filter.apiKeyId !== undefined) {
-    where.push("api_key_id = ?");
-    params.push(filter.apiKeyId);
-  }
-  if (filter.before !== undefined) {
-    where.push("id < ?");
-    params.push(filter.before);
-  }
-  if (filter.after !== undefined) {
-    where.push("at >= ?");
-    params.push(filter.after);
-  }
+  const where = new Where();
+  where.addIf("entity = ?", filter.entity);
+  where.addIf("action = ?", filter.action);
+  where.addIf("actor_user_id = ?", filter.userId);
+  where.addIf("api_key_id = ?", filter.apiKeyId);
+  where.addIf("id < ?", filter.before);
+  where.addIf("at >= ?", filter.after);
   const limit = Math.min(Math.max(filter.limit ?? 100, 1), 500);
-  const rows = sql
-    .exec<AuditRow>(
-      `SELECT id, actor, action, entity, diff, at FROM audit
-       ${where.length === 0 ? "" : `WHERE ${where.join(" AND ")}`}
-       ORDER BY id DESC LIMIT ?`,
-      ...params,
-      limit
-    )
-    .toArray();
+  const rows = findAll(
+    sql,
+    (r: AuditRow) => r,
+    `SELECT id, actor, action, entity, diff, at FROM audit ${where} ORDER BY id DESC LIMIT ?`,
+    ...where.params,
+    limit
+  );
   const last = rows[rows.length - 1];
   return {
     entries: rows.map(toAuditEntry),
@@ -355,37 +303,33 @@ export function runQuery(
 
 /** Auth hot path: resolve a bearer token hash, stamping last_used_at. */
 export function resolveApiKey(sql: SqlStorage, tokenHash: string): { key: ApiKey; user: User } | null {
-  const row = sql
-    .exec<ApiKeyRow>(`SELECT ${API_KEY_COLUMNS} FROM api_keys WHERE token_hash = ?`, tokenHash)
-    .toArray()[0];
+  const row = firstRow<ApiKeyRow>(sql, `SELECT ${API_KEY_COLUMNS} FROM api_keys WHERE token_hash = ?`, tokenHash);
   if (!row || row.revoked_at !== null) return null;
-  const user = sql
-    .exec<UserRow>(`SELECT ${USER_COLUMNS} FROM users WHERE id = ?`, row.user_id)
-    .toArray()[0];
+  const user = userById(sql, row.user_id);
   if (!user) return null;
   // Not a delta-worthy change: no audit row, no broadcast.
   sql.exec("UPDATE api_keys SET last_used_at = ? WHERE id = ?", Date.now(), row.id);
-  return { key: toApiKey(row), user: toUser(user) };
+  return { key: toApiKey(row), user };
 }
 
 export function listApiKeys(sql: SqlStorage): ApiKey[] {
-  return sql
-    .exec<ApiKeyRow>(`SELECT ${API_KEY_COLUMNS} FROM api_keys ORDER BY created_at`)
-    .toArray()
-    .map(toApiKey);
+  return findAll(sql, toApiKey, `SELECT ${API_KEY_COLUMNS} FROM api_keys ORDER BY created_at`);
+}
+
+/** The secret-carrying view of a list; only the two reads below may return it. */
+function withSecrets(sql: SqlStorage, row: ListRow | undefined): List | null {
+  return row === undefined ? null : toListWithSecrets(row, listStatuses(sql, row.id));
 }
 
 /**
- * Resolve the list behind an inbound webhook bearer token.
- *
- * One of only two reads that carry `inboundToken`; the caller (the inbound
- * route) uses it for auth and never puts the list in a response body.
+ * Resolve the list behind an inbound webhook bearer token. The caller (the
+ * inbound route) uses it for auth and never puts the list in a response body.
  */
 export function getListByInboundToken(sql: SqlStorage, inboundToken: string): List | null {
-  const row = sql
-    .exec<ListRow>(`SELECT ${LIST_COLUMNS} FROM lists WHERE inbound_token = ?`, inboundToken)
-    .toArray()[0];
-  return row ? toListWithSecrets(row, listStatuses(sql, row.id)) : null;
+  return withSecrets(
+    sql,
+    firstRow<ListRow>(sql, `SELECT ${LIST_COLUMNS} FROM lists WHERE inbound_token = ?`, inboundToken)
+  );
 }
 
 /**
@@ -394,8 +338,5 @@ export function getListByInboundToken(sql: SqlStorage, inboundToken: string): Li
  * without breaking the "show me the intake credential" flow.
  */
 export function getListWithSecrets(sql: SqlStorage, listId: string): List | null {
-  const row = sql
-    .exec<ListRow>(`SELECT ${LIST_COLUMNS} FROM lists WHERE id = ?`, listId)
-    .toArray()[0];
-  return row ? toListWithSecrets(row, listStatuses(sql, row.id)) : null;
+  return withSecrets(sql, listRow(sql, listId));
 }

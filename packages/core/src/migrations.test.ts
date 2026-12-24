@@ -1,14 +1,6 @@
-import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import {
-  MIGRATIONS,
-  type MigrationTxn,
-  applyMigrations,
-  needsMigration,
-  runMigrations,
-  seedJobs,
-} from "./schema.js";
-import { savepointTxn, sqliteStorage } from "./testkit.js";
+import { MIGRATIONS, applyMigrations, needsMigration, runMigrations, seedJobs } from "./schema.js";
+import { dbBefore, memoryDb, migratedDb } from "./testkit.js";
 
 // ---------------------------------------------------------------------------
 // A migration failure must not brick the workspace. applyMigrations wraps each
@@ -31,83 +23,52 @@ import { savepointTxn, sqliteStorage } from "./testkit.js";
 // actually present in the applied set.
 // ---------------------------------------------------------------------------
 
-function freshDb(): { sql: SqlStorage; txn: MigrationTxn } {
-  const db = new DatabaseSync(":memory:");
-  const sql = sqliteStorage(db);
-  const txn = savepointTxn(db);
-  runMigrations(sql, txn); // creates _migrations and applies the real MIGRATIONS
-  return { sql, txn };
-}
-
-function tableExists(sql: SqlStorage, name: string): boolean {
-  const rows = sql
-    .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", name)
-    .toArray();
-  return rows.length > 0;
-}
-
-function migrationApplied(sql: SqlStorage, id: string): boolean {
-  const rows = sql.exec<{ id: string }>("SELECT id FROM _migrations WHERE id = ?", id).toArray();
-  return rows.length > 0;
-}
+const names = (sql: SqlStorage, query: string): string[] =>
+  sql.exec<{ name: string }>(query).toArray().map((r) => r.name);
+const tables = (sql: SqlStorage) => names(sql, "SELECT name FROM sqlite_master WHERE type = 'table'");
+const columns = (sql: SqlStorage, table: string) =>
+  names(sql, `SELECT name FROM pragma_table_info('${table}') ORDER BY cid`);
+const applied = (sql: SqlStorage) => names(sql, "SELECT id AS name FROM _migrations");
 
 describe("applyMigrations: partial-failure rollback", () => {
   it("a statement throwing leaves no partial schema and no _migrations row", () => {
-    const { sql, txn } = freshDb();
-    const broken = [
-      {
-        id: "test-0001-partial",
-        statements: [
-          "CREATE TABLE backup_test (x INTEGER)",
-          "THIS IS NOT VALID SQL",
-          "CREATE TABLE backup_test_2 (x INTEGER)",
-        ],
-      },
+    const { sql, txn } = migratedDb();
+    const before = { tables: tables(sql), applied: applied(sql) };
+    const statements = [
+      "CREATE TABLE backup_test (x INTEGER)",
+      "THIS IS NOT VALID SQL",
+      "CREATE TABLE backup_test_2 (x INTEGER)",
     ];
-
-    expect(() => applyMigrations(sql, broken, txn)).toThrow();
-    expect(tableExists(sql, "backup_test")).toBe(false);
-    expect(tableExists(sql, "backup_test_2")).toBe(false);
-    expect(migrationApplied(sql, "test-0001-partial")).toBe(false);
+    expect(() => applyMigrations(sql, [{ id: "test-0001-partial", statements }], txn)).toThrow();
+    expect({ tables: tables(sql), applied: applied(sql) }).toEqual(before);
   });
 
   it("a corrected re-run of the same id applies cleanly afterward", () => {
-    const { sql, txn } = freshDb();
-    const broken = [
-      {
-        id: "test-0002-partial",
-        statements: ["CREATE TABLE backup_test_3 (x INTEGER)", "NOT VALID SQL EITHER"],
-      },
-    ];
-    expect(() => applyMigrations(sql, broken, txn)).toThrow();
-    expect(tableExists(sql, "backup_test_3")).toBe(false);
+    const { sql, txn } = migratedDb();
+    const run = (second: string) =>
+      applyMigrations(
+        sql,
+        [{ id: "test-0002-partial", statements: ["CREATE TABLE backup_test_3 (x INTEGER)", second] }],
+        txn
+      );
+    expect(() => run("NOT VALID SQL EITHER")).toThrow();
+    expect(tables(sql)).not.toContain("backup_test_3");
 
-    const fixed = [
-      {
-        id: "test-0002-partial",
-        statements: ["CREATE TABLE backup_test_3 (x INTEGER)", "CREATE TABLE backup_test_4 (x INTEGER)"],
-      },
-    ];
-    expect(() => applyMigrations(sql, fixed, txn)).not.toThrow();
-    expect(tableExists(sql, "backup_test_3")).toBe(true);
-    expect(tableExists(sql, "backup_test_4")).toBe(true);
-    expect(migrationApplied(sql, "test-0002-partial")).toBe(true);
+    run("CREATE TABLE backup_test_4 (x INTEGER)");
+    expect(tables(sql)).toEqual(expect.arrayContaining(["backup_test_3", "backup_test_4"]));
+    expect(applied(sql)).toContain("test-0002-partial");
   });
 
   it("other already-applied migrations are untouched by a later failure", () => {
-    const { sql, txn } = freshDb();
-    const initialCount = sql
-      .exec<{ id: string }>("SELECT id FROM _migrations")
-      .toArray().length;
-    expect(() =>
-      applyMigrations(sql, [{ id: "test-0003-boom", statements: ["NOPE NOT SQL"] }], txn)
-    ).toThrow();
-    const afterCount = sql.exec<{ id: string }>("SELECT id FROM _migrations").toArray().length;
-    expect(afterCount).toBe(initialCount);
+    const { sql, txn } = migratedDb();
+    const before = applied(sql);
+    const broken = [{ id: "test-0003-boom", statements: ["NOPE NOT SQL"] }];
+    expect(() => applyMigrations(sql, broken, txn)).toThrow();
+    expect(applied(sql)).toEqual(before);
   });
 
   it("returns the ids it newly applied, and only those", () => {
-    const { sql, txn } = freshDb();
+    const { sql, txn } = migratedDb();
     const extra = [
       { id: "test-0004-a", statements: ["CREATE TABLE returned_a (x INTEGER)"] },
       { id: "test-0004-b", statements: ["CREATE TABLE returned_b (x INTEGER)"] },
@@ -118,35 +79,25 @@ describe("applyMigrations: partial-failure rollback", () => {
   });
 
   it("never issues explicit SAVEPOINT/BEGIN through sql.exec (forbidden in the DO runtime)", () => {
-    const db = new DatabaseSync(":memory:");
     const executed: string[] = [];
-    const sql = sqliteStorage(db, executed);
-    runMigrations(sql, savepointTxn(db));
-    const explicit = executed.filter((q) =>
-      /^\s*(SAVEPOINT|BEGIN|COMMIT|RELEASE|ROLLBACK)\b/i.test(q)
-    );
-    expect(explicit).toEqual([]);
+    migratedDb(executed);
+    expect(executed).not.toHaveLength(0);
+    expect(executed.filter((q) => /^\s*(SAVEPOINT|BEGIN|COMMIT|RELEASE|ROLLBACK)\b/i.test(q))).toEqual([]);
   });
 });
 
 describe("core-0012-email-intake", () => {
   it("creates both email tables and the sender and list rate-limit indexes", () => {
-    const { sql } = freshDb();
-    expect(migrationApplied(sql, "core-0012-email-intake")).toBe(true);
-    expect(tableExists(sql, "email_intakes")).toBe(true);
-    expect(tableExists(sql, "email_messages")).toBe(true);
-    const indexes = sql
-      .exec<{ name: string }>(
-        `SELECT name FROM sqlite_master WHERE type = 'index'
-         AND name IN ('idx_email_messages_sender', 'idx_email_messages_list') ORDER BY name`
-      )
-      .toArray()
-      .map((r) => r.name);
-    expect(indexes).toEqual(["idx_email_messages_list", "idx_email_messages_sender"]);
+    const { sql } = migratedDb();
+    expect(applied(sql)).toContain("core-0012-email-intake");
+    expect(tables(sql)).toEqual(expect.arrayContaining(["email_intakes", "email_messages"]));
+    expect(names(sql, "SELECT name FROM sqlite_master WHERE type = 'index'")).toEqual(
+      expect.arrayContaining(["idx_email_messages_list", "idx_email_messages_sender"])
+    );
   });
 
   it("keys email_messages by (message_id, list_id): once per list, never twice in one", () => {
-    const { sql } = freshDb();
+    const { sql } = migratedDb();
     const insert = (listId: string) =>
       sql.exec(
         `INSERT INTO email_messages (message_id, list_id, alias, task_id, comment_id, sender, received_at)
@@ -159,28 +110,21 @@ describe("core-0012-email-intake", () => {
   });
 
   it("enforces one list per alias at the storage level, as a backstop to the DO's check", () => {
-    const { sql } = freshDb();
-    sql.exec(
-      "INSERT INTO email_intakes (list_id, alias, allowed_senders, created_at, updated_at) VALUES ('ls_a', 'help', '[]', 0, 0)"
-    );
-    expect(() =>
+    const { sql } = migratedDb();
+    const insert = (listId: string) =>
       sql.exec(
-        "INSERT INTO email_intakes (list_id, alias, allowed_senders, created_at, updated_at) VALUES ('ls_b', 'help', '[]', 0, 0)"
-      )
-    ).toThrow();
+        "INSERT INTO email_intakes (list_id, alias, allowed_senders, created_at, updated_at) VALUES (?, 'help', '[]', 0, 0)",
+        listId
+      );
+    insert("ls_a");
+    expect(() => insert("ls_b")).toThrow();
   });
 });
 
 describe("core-0013-handoffs", () => {
-  const columns = (sql: SqlStorage, table: string): string[] =>
-    sql
-      .exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}') ORDER BY cid`)
-      .toArray()
-      .map((r) => r.name);
-
   it("adds the five nullable handoff columns to tasks and via to comments", () => {
-    const { sql } = freshDb();
-    expect(migrationApplied(sql, "core-0013-handoffs")).toBe(true);
+    const { sql } = migratedDb();
+    expect(applied(sql)).toContain("core-0013-handoffs");
     expect(columns(sql, "tasks")).toEqual(
       expect.arrayContaining([
         "handoff_requested_by",
@@ -194,7 +138,7 @@ describe("core-0013-handoffs", () => {
   });
 
   it("indexes the incoming and outgoing list reads, partially, on handoff rows only", () => {
-    const { sql } = freshDb();
+    const { sql } = migratedDb();
     const indexes = sql
       .exec<{ name: string; sql: string }>(
         `SELECT name, sql FROM sqlite_master WHERE type = 'index'
@@ -208,12 +152,8 @@ describe("core-0013-handoffs", () => {
   });
 
   it("leaves rows from before it as ordinary tasks and unrecorded comments", () => {
-    const db = new DatabaseSync(":memory:");
-    const sql = sqliteStorage(db);
-    const txn = savepointTxn(db);
-    sql.exec("CREATE TABLE IF NOT EXISTS _migrations (id TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)");
     // Only the migrations before it: later ones (core-0017) read its columns.
-    applyMigrations(sql, MIGRATIONS.slice(0, MIGRATIONS.findIndex((m) => m.id === "core-0013-handoffs")), txn);
+    const { sql, txn, remaining } = dbBefore("core-0013-handoffs");
     sql.exec(
       `INSERT INTO tasks (id, list_id, title, status_id, position, created_by, created_at, updated_at)
        VALUES ('tk_old', 'ls_1', 'Old', 'st_1', 1, 'us_1', 0, 0)`
@@ -222,44 +162,38 @@ describe("core-0013-handoffs", () => {
       `INSERT INTO comments (id, task_id, author_id, body, created_at) VALUES ('cm_old', 'tk_old', 'us_1', 'hi', 0)`
     );
 
-    expect(runMigrations(sql, txn)[0]).toBe("core-0013-handoffs");
-    const task = sql
-      .exec<{ handoff_state: string | null; handoff_requested_by: string | null }>("SELECT handoff_state, handoff_requested_by FROM tasks WHERE id = 'tk_old'")
-      .one();
-    expect(task).toEqual({ handoff_state: null, handoff_requested_by: null });
-    expect(sql.exec<{ via: string | null }>("SELECT via FROM comments WHERE id = 'cm_old'").one().via).toBeNull();
+    expect(runMigrations(sql, txn)).toEqual(remaining);
+    expect(sql.exec("SELECT handoff_state, handoff_requested_by FROM tasks WHERE id = 'tk_old'").one()).toEqual({
+      handoff_state: null,
+      handoff_requested_by: null,
+    });
+    expect(sql.exec("SELECT via FROM comments WHERE id = 'cm_old'").one()).toEqual({ via: null });
   });
 });
 
 describe("needsMigration", () => {
   it("false immediately after a fresh migration run", () => {
-    const { sql } = freshDb();
-    expect(needsMigration(sql)).toBe(false);
+    expect(needsMigration(migratedDb().sql)).toBe(false);
   });
 
   it("true on a workspace that has never migrated", () => {
-    const sql = sqliteStorage(new DatabaseSync(":memory:"));
-    expect(needsMigration(sql)).toBe(true);
+    expect(needsMigration(memoryDb().sql)).toBe(true);
   });
 
   it("true when a known migration id is missing, even though the row count matches", () => {
-    const { sql } = freshDb();
-    const before = sql.exec<{ id: string }>("SELECT id FROM _migrations").toArray();
-    expect(before.length).toBe(MIGRATIONS.length);
+    const { sql } = migratedDb();
+    expect(applied(sql)).toHaveLength(MIGRATIONS.length);
 
     // Simulate the exact bug this guards against: a migration id gets
     // renamed/removed in code, but the applied-ids table still holds the old
     // id from before the rename, plus a stand-in row keeping the count the
     // same as MIGRATIONS.length. The old COUNT(*) < length check would return
-    // false here (count == length) even though a real MIGRATIONS id
-    // ("core-0001-initial") is missing from the applied set.
-    const last = MIGRATIONS[MIGRATIONS.length - 1];
-    if (!last) throw new Error("MIGRATIONS is unexpectedly empty");
-    sql.exec("DELETE FROM _migrations WHERE id = ?", last.id);
-    sql.exec("INSERT INTO _migrations (id, applied_at) VALUES (?, ?)", "renamed-stand-in-id", Date.now());
+    // false here (count == length) even though a real MIGRATIONS id is
+    // missing from the applied set.
+    sql.exec("DELETE FROM _migrations WHERE id = ?", MIGRATIONS.at(-1)!.id);
+    sql.exec("INSERT INTO _migrations (id, applied_at) VALUES ('renamed-stand-in-id', 0)");
 
-    const after = sql.exec<{ id: string }>("SELECT id FROM _migrations").toArray();
-    expect(after.length).toBe(MIGRATIONS.length); // counts match...
+    expect(applied(sql)).toHaveLength(MIGRATIONS.length); // counts match...
     expect(needsMigration(sql)).toBe(true); // ...but a real id is missing
   });
 });
@@ -273,88 +207,72 @@ describe("needsMigration", () => {
 // ---------------------------------------------------------------------------
 
 describe("seedJobs", () => {
-  function jobRows(sql: SqlStorage) {
-    return sql
+  const RECURRING = ["backup", "due_date_check", "prune_changes"];
+  const NOW = 1_800_000_000_000;
+
+  const insertJob = (sql: SqlStorage, kind: string, runAt: number, everyMs: number | null) =>
+    sql.exec(
+      "INSERT INTO scheduled_jobs (run_at, kind, payload, every_ms, created_at) VALUES (?, ?, NULL, ?, ?)",
+      runAt,
+      kind,
+      everyMs,
+      NOW
+    );
+  const jobRows = (sql: SqlStorage) =>
+    sql
       .exec<{ kind: string; run_at: number; every_ms: number | null }>(
         "SELECT kind, run_at, every_ms FROM scheduled_jobs ORDER BY kind"
       )
       .toArray();
-  }
 
   it("installs all recurring kinds on an empty table", () => {
-    const { sql } = freshDb();
+    const { sql } = migratedDb();
     expect(seedJobs(sql)).toBe(3);
-    expect(jobRows(sql).map((r) => r.kind)).toEqual(["backup", "due_date_check", "prune_changes"]);
+    expect(jobRows(sql).map((r) => r.kind)).toEqual(RECURRING);
   });
 
   it("adds a missing kind to a workspace that already has the older jobs, preserving their run_at", () => {
-    const { sql } = freshDb();
-    const now = Date.now();
+    const { sql } = migratedDb();
     // The pre-backup prod state: only the two original jobs, mid-schedule.
-    sql.exec(
-      "INSERT INTO scheduled_jobs (run_at, kind, payload, every_ms, created_at) VALUES (?, 'prune_changes', NULL, 86400000, ?)",
-      1_111,
-      now
-    );
-    sql.exec(
-      "INSERT INTO scheduled_jobs (run_at, kind, payload, every_ms, created_at) VALUES (?, 'due_date_check', NULL, 3600000, ?)",
-      2_222,
-      now
-    );
+    insertJob(sql, "prune_changes", 1_111, 86_400_000);
+    insertJob(sql, "due_date_check", 2_222, 3_600_000);
 
-    expect(seedJobs(sql, now)).toBe(1); // only backup is missing
-
-    const rows = jobRows(sql);
-    expect(rows.map((r) => r.kind)).toEqual(["backup", "due_date_check", "prune_changes"]);
-    // The existing rows' next runs are untouched.
-    expect(rows.find((r) => r.kind === "prune_changes")?.run_at).toBe(1_111);
-    expect(rows.find((r) => r.kind === "due_date_check")?.run_at).toBe(2_222);
+    expect(seedJobs(sql, NOW)).toBe(1); // only backup is missing
+    expect(jobRows(sql)).toEqual([
+      expect.objectContaining({ kind: "backup" }),
+      { kind: "due_date_check", run_at: 2_222, every_ms: 3_600_000 },
+      { kind: "prune_changes", run_at: 1_111, every_ms: 86_400_000 },
+    ]);
   });
 
   it("is idempotent: a second pass inserts nothing", () => {
-    const { sql } = freshDb();
+    const { sql } = migratedDb();
     seedJobs(sql);
+    const before = jobRows(sql);
     expect(seedJobs(sql)).toBe(0);
-    expect(jobRows(sql)).toHaveLength(3);
+    expect(jobRows(sql)).toEqual(before);
   });
 
   it("a pending one-off of the same kind does not suppress the recurring seed", () => {
-    const { sql } = freshDb();
-    const now = Date.now();
-    // scheduleJob-style one-off: every_ms NULL.
-    sql.exec(
-      "INSERT INTO scheduled_jobs (run_at, kind, payload, every_ms, created_at) VALUES (?, 'backup', NULL, NULL, ?)",
-      now + 60_000,
-      now
-    );
-    expect(seedJobs(sql, now)).toBe(3); // all three recurring kinds still installed
+    const { sql } = migratedDb();
+    insertJob(sql, "backup", NOW + 60_000, null); // scheduleJob-style one-off
+    expect(seedJobs(sql, NOW)).toBe(3); // all three recurring kinds still installed
     const recurring = jobRows(sql).filter((r) => r.every_ms !== null);
-    expect(recurring.map((r) => r.kind).sort()).toEqual(["backup", "due_date_check", "prune_changes"]);
+    expect(recurring.map((r) => r.kind)).toEqual(RECURRING);
   });
 });
 
 describe("core-0014-email-replies", () => {
-  const columns = (sql: SqlStorage, table: string): string[] =>
-    sql
-      .exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}') ORDER BY cid`)
-      .toArray()
-      .map((r) => r.name);
-
   it("adds the comment email columns and email_messages.authenticated", () => {
-    const { sql } = freshDb();
-    expect(migrationApplied(sql, "core-0014-email-replies")).toBe(true);
+    const { sql } = migratedDb();
+    expect(applied(sql)).toContain("core-0014-email-replies");
     expect(columns(sql, "comments")).toEqual(expect.arrayContaining(["email_to", "email_status"]));
     expect(columns(sql, "email_messages")).toContain("authenticated");
     expect(columns(sql, "api_keys")).toContain("can_email_requesters");
   });
 
   it("backfills authenticated from each message's email.ingest audit row, defaulting to unverified", () => {
-    const db = new DatabaseSync(":memory:");
-    const sql = sqliteStorage(db);
-    const txn = savepointTxn(db);
-    sql.exec("CREATE TABLE IF NOT EXISTS _migrations (id TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)");
-    applyMigrations(sql, MIGRATIONS.filter((m) => m.id !== "core-0014-email-replies"), txn);
-
+    const { sql, txn, remaining } = dbBefore("core-0014-email-replies");
     const message = (messageId: string, taskId: string) =>
       sql.exec(
         `INSERT INTO email_messages (message_id, list_id, alias, task_id, comment_id, sender, received_at)
@@ -380,48 +298,51 @@ describe("core-0014-email-replies", () => {
       `INSERT INTO comments (id, task_id, author_id, body, created_at) VALUES ('cm_old', 'tk_1', 'us_1', 'hi', 0)`
     );
 
-    expect(runMigrations(sql, txn)).toEqual(["core-0014-email-replies"]);
-    const flags = Object.fromEntries(
-      sql
-        .exec<{ message_id: string; authenticated: number }>("SELECT message_id, authenticated FROM email_messages")
-        .toArray()
-        .map((r) => [r.message_id, r.authenticated])
+    expect(runMigrations(sql, txn)).toEqual(remaining);
+    const flags = sql.exec<{ message_id: string; authenticated: number }>(
+      "SELECT message_id, authenticated FROM email_messages"
     );
-    expect(flags).toEqual({ "verified@x": 1, "forged@x": 0, "other-list@x": 0, "no-audit@x": 0 });
-    expect(
-      sql.exec<{ email_to: string | null; email_status: string | null }>(
-        "SELECT email_to, email_status FROM comments WHERE id = 'cm_old'"
-      ).one()
-    ).toEqual({ email_to: null, email_status: null });
+    expect(Object.fromEntries(flags.toArray().map((r) => [r.message_id, r.authenticated]))).toEqual({
+      "verified@x": 1,
+      "forged@x": 0,
+      "other-list@x": 0,
+      "no-audit@x": 0,
+    });
+    expect(sql.exec("SELECT email_to, email_status FROM comments WHERE id = 'cm_old'").one()).toEqual({
+      email_to: null,
+      email_status: null,
+    });
   });
 });
 
 describe("core-0017-handoff-turns", () => {
   it("gives open handoffs the turn their state implies and leaves everything else alone", () => {
-    const db = new DatabaseSync(":memory:");
-    const sql = sqliteStorage(db);
-    const txn = savepointTxn(db);
-    sql.exec("CREATE TABLE IF NOT EXISTS _migrations (id TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)");
-    applyMigrations(sql, MIGRATIONS.slice(0, MIGRATIONS.findIndex((m) => m.id === "core-0017-handoff-turns")), txn);
-    const insert = (id: string, extra: string, values: string): void => {
+    const { sql, txn, remaining } = dbBefore("core-0017-handoff-turns");
+    const insert = (id: string, state: string | null, waitingOn: string | null = null, closedAt: number | null = null) =>
       sql.exec(
-        `INSERT INTO tasks (id, list_id, title, status_id, position, created_by, created_at, updated_at, assignee_id${extra})
-         VALUES ('${id}', 'ls_1', 't', 'st_1', 1, 'us_1', 0, 0, 'us_to'${values})`
+        `INSERT INTO tasks (id, list_id, title, status_id, position, created_by, created_at, updated_at, assignee_id,
+                            handoff_state, handoff_requested_by, handoff_state_changed_at, waiting_on, closed_at)
+         VALUES (?, 'ls_1', 't', 'st_1', 1, 'us_1', 0, 0, 'us_to', ?, ?, ?, ?, ?)`,
+        id,
+        state,
+        state && "us_from",
+        state && 0,
+        waitingOn,
+        closedAt
       );
-    };
-    insert("tk_working", ", handoff_state, handoff_requested_by, handoff_state_changed_at", ", 'working', 'us_from', 0");
-    insert("tk_needs", ", handoff_state, handoff_requested_by, handoff_state_changed_at", ", 'needs_input', 'us_from', 0");
-    insert("tk_kept", ", handoff_state, handoff_requested_by, handoff_state_changed_at, waiting_on", ", 'working', 'us_from', 0, 'us_other'");
-    insert("tk_closed", ", handoff_state, handoff_requested_by, handoff_state_changed_at, closed_at", ", 'done', 'us_from', 0, 5");
-    insert("tk_plain", "", "");
+    insert("tk_working", "working");
+    insert("tk_needs", "needs_input");
+    insert("tk_kept", "working", "us_other");
+    insert("tk_closed", "done", null, 5);
+    insert("tk_plain", null);
 
-    expect(runMigrations(sql, txn)).toEqual(["core-0017-handoff-turns"]);
-    const turn = (id: string): string | null =>
-      sql.exec<{ waiting_on: string | null }>(`SELECT waiting_on FROM tasks WHERE id = '${id}'`).one().waiting_on;
-    expect(turn("tk_working")).toBe("us_to");
-    expect(turn("tk_needs")).toBe("us_from");
-    expect(turn("tk_kept")).toBe("us_other");
-    expect(turn("tk_closed")).toBeNull();
-    expect(turn("tk_plain")).toBeNull();
+    expect(runMigrations(sql, txn)).toEqual(remaining);
+    expect(sql.exec("SELECT id, waiting_on FROM tasks ORDER BY id").toArray()).toEqual([
+      { id: "tk_closed", waiting_on: null },
+      { id: "tk_kept", waiting_on: "us_other" },
+      { id: "tk_needs", waiting_on: "us_from" },
+      { id: "tk_plain", waiting_on: null },
+      { id: "tk_working", waiting_on: "us_to" },
+    ]);
   });
 });

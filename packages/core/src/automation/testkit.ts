@@ -1,18 +1,20 @@
-// Test-only fixtures/fakes. Not exported from
-// ./index.ts and never imported by runtime code.
+// Test-only fixtures/fakes, never imported by runtime code.
 
 import type { Action, AutomationRule, Task } from "@flow/shared";
+import { migratedDb } from "../testkit.js";
+import { buildTaskView } from "./match.js";
 import type {
-  AutomationContext,
+  ActionResult,
   AutomationDelta,
   AutomationScheduleContext,
   SideEffectPayload,
   TaskFacts,
+  TaskView,
 } from "./types.js";
 
 export const HOSTNAME = "flow.example.com";
 
-export const STATUS_NAMES: Record<string, string> = {
+const STATUS_NAMES: Record<string, string> = {
   st_todo: "To Do",
   st_editing: "EDITING",
   st_sent: "SENT TO CLIENT",
@@ -80,6 +82,8 @@ export function taskDelta(
   };
 }
 
+export const createdDelta = (): AutomationDelta => taskDelta(null, null, "create");
+
 export function subtaskDelta(taskId = "tk_1"): AutomationDelta {
   return {
     seq: 2,
@@ -93,6 +97,10 @@ export function subtaskDelta(taskId = "tk_1"): AutomationDelta {
     at: 1_700_000_100_000,
   };
 }
+
+/** The view a rule sees of `facts` when `delta` arrives. */
+export const viewOf = (facts = makeFacts(), delta = taskDelta(null), names = STATUS_NAMES): TaskView =>
+  buildTaskView(facts, delta, HOSTNAME, (id) => names[id] ?? null);
 
 export function makeRule(overrides: Partial<AutomationRule> = {}): AutomationRule {
   return {
@@ -109,98 +117,73 @@ export function makeRule(overrides: Partial<AutomationRule> = {}): AutomationRul
   };
 }
 
-export interface FakeCtx extends AutomationScheduleContext {
+interface FakeCtx extends AutomationScheduleContext {
   applied: { action: Action; taskId: string; depth: number; ruleId?: string }[];
   queued: SideEffectPayload[];
-  runs: { ruleId: string; taskId: string; trigger: string; results: unknown; depth: number }[];
-  dueFires: Set<string>;
+  /** The automation_runs log, oldest first. */
+  readonly runs: { ruleId: string; taskId: string; trigger: string; results: ActionResult[]; depth: number }[];
 }
 
 /**
- * An AutomationContext backed by plain objects: rules come from an array, writes
- * land in in-memory collections. Enough to exercise the engine end to end
- * without a Durable Object.
+ * An AutomationContext over the real schema on an in-memory database: `rules`
+ * are rows, the run log and due-date guards are real tables, and what would go
+ * back through the DO is collected instead.
  */
-export function makeCtx(
-  opts: {
-    rules?: AutomationRule[];
-    facts?: TaskFacts;
-    depth?: number;
-    emailDryRun?: boolean;
-    dueTaskIds?: string[];
-  } = {}
-): FakeCtx {
-  const rules = opts.rules ?? [];
-  const facts = opts.facts ?? makeFacts();
+export function makeCtx({
+  rules = [],
+  facts = makeFacts(),
+  depth = 0,
+  emailDryRun,
+  dueTaskIds = [],
+}: {
+  rules?: AutomationRule[];
+  facts?: TaskFacts;
+  depth?: number;
+  emailDryRun?: boolean;
+  dueTaskIds?: string[];
+} = {}): FakeCtx {
+  const { db, sql } = migratedDb();
+  for (const { id, name, enabled, scope, trigger, conditions, actions, createdAt, updatedAt } of rules) {
+    sql.exec(
+      `INSERT INTO automation_rules
+         (id, name, enabled, scope, scope_kind, scope_id, trigger, trigger_kind,
+          conditions, actions, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      name,
+      Number(enabled),
+      JSON.stringify(scope),
+      scope.kind,
+      scope.kind === "list" ? scope.listId : scope.spaceId,
+      JSON.stringify(trigger),
+      trigger.kind,
+      JSON.stringify(conditions),
+      JSON.stringify(actions),
+      createdAt,
+      updatedAt
+    );
+  }
+
   const applied: FakeCtx["applied"] = [];
   const queued: SideEffectPayload[] = [];
-  const runs: FakeCtx["runs"] = [];
-  const dueFires = new Set<string>();
-
-  const sql = {
-    exec(query: string, ...bindings: unknown[]) {
-      if (query.includes("FROM automation_rules")) {
-        // Mirrors the DO's columnar layout: each sub-object its own JSON blob.
-        return {
-          toArray: () =>
-            rules
-              .filter((r) => r.enabled)
-              .map((r) => ({
-                id: r.id,
-                name: r.name,
-                enabled: r.enabled ? 1 : 0,
-                scope: JSON.stringify(r.scope),
-                trigger: JSON.stringify(r.trigger),
-                conditions: JSON.stringify(r.conditions),
-                actions: JSON.stringify(r.actions),
-                created_at: r.createdAt,
-                updated_at: r.updatedAt,
-              })),
-        };
-      }
-      if (query.startsWith("INSERT INTO automation_runs")) {
-        runs.push({
-          ruleId: String(bindings[0]),
-          taskId: String(bindings[1]),
-          trigger: String(bindings[2]),
-          results: JSON.parse(String(bindings[3])),
-          depth: Number(bindings[4]),
-        });
-        return { toArray: () => [] };
-      }
-      if (query.includes("FROM automation_due_fires")) {
-        const key = `${String(bindings[0])}|${String(bindings[1])}|${String(bindings[2])}`;
-        return { toArray: () => [{ n: dueFires.has(key) ? 1 : 0 }] };
-      }
-      if (query.includes("INTO automation_due_fires")) {
-        dueFires.add(`${String(bindings[0])}|${String(bindings[1])}|${String(bindings[2])}`);
-        return { toArray: () => [] };
-      }
-      return { toArray: () => [] };
-    },
-  } as unknown as SqlStorage;
-
-  const ctx: FakeCtx = {
+  return {
     sql,
     now: 1_700_000_100_000,
     appHostname: HOSTNAME,
-    depth: opts.depth ?? 0,
-    emailDryRun: opts.emailDryRun,
+    depth,
+    emailDryRun,
     loadTaskFacts: () => facts,
     statusNameById: (id) => STATUS_NAMES[id] ?? null,
-    applyAction: (action, taskId, depth, ruleId) =>
-      applied.push({ action, taskId, depth, ruleId }),
+    applyAction: (action, taskId, depth, ruleId) => applied.push({ action, taskId, depth, ruleId }),
     enqueueSideEffect: (payload) => queued.push(payload),
-    listTaskIdsDueBetween: () => opts.dueTaskIds ?? [],
+    listTaskIdsDueBetween: () => dueTaskIds,
     applied,
     queued,
-    runs,
-    dueFires,
+    get runs() {
+      return db
+        .prepare(`SELECT rule_id AS ruleId, task_id AS taskId, "trigger", results, depth FROM automation_runs ORDER BY id`)
+        .all()
+        .map((run) => ({ ...run, results: JSON.parse(String(run["results"])) })) as FakeCtx["runs"];
+    },
   };
-  return ctx;
-}
-
-/** Narrow AutomationContext back to FakeCtx in assertions. */
-export function asCtx(ctx: FakeCtx): AutomationContext {
-  return ctx;
 }

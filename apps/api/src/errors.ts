@@ -1,14 +1,13 @@
 import type { Context } from "hono";
 import { HTTPException } from "hono/http-exception";
 import type { z } from "zod";
+import { Id } from "@flow/shared";
 import type { AppEnv } from "./env.js";
 
 /**
  * Every error the API emits is `{ error: string }` with a meaningful status.
  * Agents read these strings, so they must be self-explanatory on their own.
  */
-export type ErrorBody = { error: string };
-
 export class ApiError extends Error {
   constructor(
     readonly status: 400 | 401 | 403 | 404 | 409 | 413 | 415 | 416 | 422 | 429 | 500 | 501 | 502,
@@ -31,7 +30,7 @@ export const tooLarge = (m: string) => new ApiError(413, m);
  *   `invalid request body: listId: Required; title: String must contain at
  *    least 1 character(s)`
  */
-export function formatZodIssues(err: z.ZodError): string {
+function formatZodIssues(err: z.ZodError): string {
   return err.issues
     .map((issue) => {
       const path = issue.path.length > 0 ? issue.path.join(".") : "(root)";
@@ -50,7 +49,7 @@ export function parseOrThrow<S extends z.ZodTypeAny>(
   if (!result.success) {
     throw new ApiError(422, `invalid ${what}: ${formatZodIssues(result.error)}`);
   }
-  return result.data as z.infer<S>;
+  return result.data;
 }
 
 /** Read a JSON body, mapping malformed JSON to a 400 rather than a 500. */
@@ -64,13 +63,32 @@ export async function readJson(c: Context<AppEnv>): Promise<unknown> {
   }
 }
 
+/**
+ * Read a JSON body and parse it. `pathIds` are the ids the route takes from its
+ * path; they always win over a copy in the body.
+ */
+export async function readInput<S extends z.ZodTypeAny>(
+  c: Context<AppEnv>,
+  schema: S,
+  pathIds?: Record<string, string>
+): Promise<z.infer<S>> {
+  const body = await readJson(c);
+  return parseOrThrow(
+    schema,
+    pathIds ? { ...(typeof body === "object" ? body : {}), ...pathIds } : body
+  );
+}
+
+/** An entity id taken from the route's path. */
+export function idParam(c: Context<AppEnv>, name: string): string {
+  return parseOrThrow(Id, c.req.param(name), name);
+}
+
 /** Terminal error handler: normalises everything to `{ error }`. */
 export function onError(err: Error, c: Context<AppEnv>): Response {
-  if (err instanceof ApiError) {
-    return c.json<ErrorBody>({ error: err.message }, err.status);
-  }
+  if (err instanceof ApiError) return c.json({ error: err.message }, err.status);
   if (err instanceof HTTPException) {
-    return c.json<ErrorBody>({ error: err.message || "request failed" }, err.status);
+    return c.json({ error: err.message || "request failed" }, err.status);
   }
   // Unexpected: log with structure so it is findable in Workers Logs, but never
   // leak internals to the caller.
@@ -84,12 +102,9 @@ export function onError(err: Error, c: Context<AppEnv>): Response {
       stack: err.stack,
     })
   );
-  return c.json<ErrorBody>({ error: "internal error" }, 500);
+  return c.json({ error: "internal error" }, 500);
 }
 
 export function notFoundHandler(c: Context<AppEnv>): Response {
-  return c.json<ErrorBody>(
-    { error: `no route for ${c.req.method} ${new URL(c.req.url).pathname}` },
-    404
-  );
+  return c.json({ error: `no route for ${c.req.method} ${new URL(c.req.url).pathname}` }, 404);
 }

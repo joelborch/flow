@@ -1,27 +1,25 @@
 import { describe, expect, it } from "vitest";
-import { DAY_MS, sweepDueDateAutomations } from "./schedule.js";
+import type { Condition } from "@flow/shared";
+import { DAY_MS } from "../db-helpers.js";
+import { sweepDueDateAutomations } from "./schedule.js";
 import { makeCtx, makeFacts, makeRule, makeTask } from "./testkit.js";
 
 const NOW = 1_700_000_100_000;
 
-const dueRule = (daysBefore: number, extras: Parameters<typeof makeRule>[0] = {}) =>
-  makeRule({
-    id: "ar_due",
-    trigger: { kind: "due_date_approaching", daysBefore },
-    actions: [{ kind: "add_tags", tags: ["due-soon"] }],
-    ...extras,
-  });
-
 const dueFacts = (dueDate: number, statusId = "st_todo") =>
   makeFacts({ task: makeTask({ dueDate, statusId }) });
 
+/** One rule watching `daysBefore` a deadline, and tk_1 with the given due date in its scope. */
+const dueCtx = (daysBefore: number, dueDate: number, conditions: Condition[] = []) =>
+  makeCtx({
+    rules: [makeRule({ id: "ar_due", trigger: { kind: "due_date_approaching", daysBefore }, conditions })],
+    facts: dueFacts(dueDate),
+    dueTaskIds: ["tk_1"],
+  });
+
 describe("sweepDueDateAutomations", () => {
   it("fires once for a task inside the window", () => {
-    const ctx = makeCtx({
-      rules: [dueRule(2)],
-      facts: dueFacts(NOW + DAY_MS),
-      dueTaskIds: ["tk_1"],
-    });
+    const ctx = dueCtx(2, NOW + DAY_MS);
     const result = sweepDueDateAutomations(ctx, NOW);
 
     expect(result.rulesConsidered).toBe(1);
@@ -31,55 +29,34 @@ describe("sweepDueDateAutomations", () => {
   });
 
   it("does not fire twice for the same task + due date", () => {
-    const ctx = makeCtx({
-      rules: [dueRule(2)],
-      facts: dueFacts(NOW + DAY_MS),
-      dueTaskIds: ["tk_1"],
-    });
+    const ctx = dueCtx(2, NOW + DAY_MS);
     sweepDueDateAutomations(ctx, NOW);
-    const second = sweepDueDateAutomations(ctx, NOW + 60_000);
-
-    expect(second.firings).toEqual([]);
+    expect(sweepDueDateAutomations(ctx, NOW + 60_000).firings).toEqual([]);
     expect(ctx.applied).toHaveLength(1);
   });
 
   it("arms again when the due date moves", () => {
-    const ctx = makeCtx({ rules: [dueRule(2)], facts: dueFacts(NOW + DAY_MS), dueTaskIds: ["tk_1"] });
+    const ctx = dueCtx(2, NOW + DAY_MS);
     sweepDueDateAutomations(ctx, NOW);
     // Same task, new deadline -> new guard key.
     ctx.loadTaskFacts = () => dueFacts(NOW + 2 * DAY_MS - 1);
-    const second = sweepDueDateAutomations(ctx, NOW);
-    expect(second.firings).toHaveLength(1);
+    expect(sweepDueDateAutomations(ctx, NOW).firings).toHaveLength(1);
     expect(ctx.applied).toHaveLength(2);
   });
 
-  it("ignores tasks outside the daysBefore window", () => {
-    const ctx = makeCtx({
-      rules: [dueRule(1)],
-      facts: dueFacts(NOW + 5 * DAY_MS),
-      dueTaskIds: ["tk_1"],
-    });
+  it.each([
+    ["outside the daysBefore window", 1, NOW + 5 * DAY_MS],
+    ["already past due", 3, NOW - DAY_MS],
+  ])("ignores tasks %s", (_case, daysBefore, dueDate) => {
+    const ctx = dueCtx(daysBefore, dueDate);
     expect(sweepDueDateAutomations(ctx, NOW).firings).toEqual([]);
     expect(ctx.applied).toEqual([]);
   });
 
-  it("ignores tasks already past due", () => {
-    const ctx = makeCtx({
-      rules: [dueRule(3)],
-      facts: dueFacts(NOW - DAY_MS),
-      dueTaskIds: ["tk_1"],
-    });
-    expect(sweepDueDateAutomations(ctx, NOW).firings).toEqual([]);
-  });
-
   it("respects conditions and leaves the guard unset so it can fire later", () => {
-    const ctx = makeCtx({
-      rules: [dueRule(2, { conditions: [{ kind: "status_is", names: ["IN REVIEW"] }] })],
-      facts: dueFacts(NOW + DAY_MS, "st_todo"),
-      dueTaskIds: ["tk_1"],
-    });
+    const ctx = dueCtx(2, NOW + DAY_MS, [{ kind: "status_is", names: ["IN REVIEW"] }]);
     expect(sweepDueDateAutomations(ctx, NOW).firings).toEqual([]);
-    expect(ctx.dueFires.size).toBe(0);
+    expect(ctx.sql.exec("SELECT * FROM automation_due_fires").toArray()).toEqual([]);
 
     ctx.loadTaskFacts = () => dueFacts(NOW + DAY_MS, "st_review");
     expect(sweepDueDateAutomations(ctx, NOW).firings).toHaveLength(1);
@@ -87,13 +64,12 @@ describe("sweepDueDateAutomations", () => {
 
   it("does nothing when no due_date_approaching rule is enabled", () => {
     const ctx = makeCtx({ rules: [makeRule()], facts: dueFacts(NOW + DAY_MS), dueTaskIds: ["tk_1"] });
-    const result = sweepDueDateAutomations(ctx, NOW);
-    expect(result.rulesConsidered).toBe(0);
+    expect(sweepDueDateAutomations(ctx, NOW).rulesConsidered).toBe(0);
     expect(ctx.applied).toEqual([]);
   });
 
   it("skips a rule whose scope query blows up rather than aborting the sweep", () => {
-    const ctx = makeCtx({ rules: [dueRule(2)], facts: dueFacts(NOW + DAY_MS) });
+    const ctx = dueCtx(2, NOW + DAY_MS);
     ctx.listTaskIdsDueBetween = () => {
       throw new Error("bad scope");
     };

@@ -1,4 +1,4 @@
-export type AlarmLogRecord = {
+type AlarmLogRecord = {
   event: "flow.alarm.start" | "flow.alarm.job" | "flow.alarm.finish";
   [key: string]: string | number | boolean;
 };

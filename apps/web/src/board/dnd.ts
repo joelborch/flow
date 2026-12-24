@@ -22,33 +22,36 @@ const EDGE_SPEED = 14;
 
 type CardRect = { id: string; top: number; bottom: number };
 
-type Drag = {
+/** A pressed card, and where the pointer pressed it. */
+type Press = {
   taskId: string;
-  fromListId: string;
-  source: HTMLElement;
+  listId: string;
+  el: HTMLElement;
+  x: number;
+  y: number;
+  holdTimer?: ReturnType<typeof setTimeout>;
+};
+
+/** Once lifted, `x` and `y` follow the pointer. */
+type Drag = Press & {
   ghost: HTMLElement;
   rule: HTMLElement;
   grabX: number;
   grabY: number;
-  x: number;
-  y: number;
-  frame: number | null;
-  overStatusId: string | null;
-  index: number;
-  cache: { statusId: string; scrollTop: number; rects: CardRect[] } | null;
+  touchAction: string;
+  /** Aborting it removes every listener the drag added. */
+  listeners: AbortController;
+  frame?: number;
+  /** Empty until the pointer has been over a column. */
+  overStatusId: string;
+  cache?: { scrollTop: number; rects: CardRect[] };
+  /** The visible cards either side of the drop rule. */
+  prev?: CardRect;
+  next?: CardRect;
 };
 
 let drag: Drag | null = null;
-let candidate: {
-  taskId: string;
-  listId: string;
-  el: HTMLElement;
-  startX: number;
-  startY: number;
-  pointerId: number;
-  holdTimer: number | null;
-} | null = null;
-
+let candidate: Press | null = null;
 let lastDragEnd = 0;
 
 /** True right after a drag, so the card's click handler can stand down. */
@@ -64,109 +67,76 @@ export function isDragging(): boolean {
 
 export function onCardPointerDown(ev: PointerEvent, taskId: string, listId: string): void {
   if (ev.button !== 0 || drag) return;
-  const el = ev.currentTarget as HTMLElement | null;
-  if (!el) return;
-  const target = ev.target as HTMLElement | null;
-  if (target?.closest("button, a, input, textarea, select, [data-no-drag]")) return;
+  if ((ev.target as Element).closest("button, a, input, textarea, select, [data-no-drag]")) return;
 
-  candidate = {
-    taskId,
-    listId,
-    el,
-    startX: ev.clientX,
-    startY: ev.clientY,
-    pointerId: ev.pointerId,
-    holdTimer: null,
-  };
-
+  const { clientX: x, clientY: y } = ev;
+  candidate = { taskId, listId, el: ev.currentTarget as HTMLElement, x, y };
   if (ev.pointerType === "touch") {
-    const { clientX, clientY } = ev;
-    candidate.holdTimer = window.setTimeout(() => {
-      if (candidate) start(candidate.el, candidate.taskId, candidate.listId, clientX, clientY);
+    candidate.holdTimer = setTimeout(() => {
+      if (candidate) start(candidate, x, y);
     }, TOUCH_HOLD_MS);
   }
 
-  window.addEventListener("pointermove", onCandidateMove, { passive: false });
-  window.addEventListener("pointerup", onCandidateUp, { passive: true });
-  window.addEventListener("pointercancel", onCandidateUp, { passive: true });
+  window.addEventListener("pointermove", onCandidateMove);
+  window.addEventListener("pointerup", clearCandidate);
+  window.addEventListener("pointercancel", clearCandidate);
 }
 
 function clearCandidate(): void {
-  if (candidate?.holdTimer !== null && candidate?.holdTimer !== undefined) {
-    clearTimeout(candidate.holdTimer);
-  }
+  clearTimeout(candidate?.holdTimer);
   candidate = null;
   window.removeEventListener("pointermove", onCandidateMove);
-  window.removeEventListener("pointerup", onCandidateUp);
-  window.removeEventListener("pointercancel", onCandidateUp);
+  window.removeEventListener("pointerup", clearCandidate);
+  window.removeEventListener("pointercancel", clearCandidate);
 }
 
 function onCandidateMove(ev: PointerEvent): void {
-  if (!candidate || drag) return;
-  const dx = ev.clientX - candidate.startX;
-  const dy = ev.clientY - candidate.startY;
-  if (Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
-  if (ev.pointerType === "touch") {
-    // A swipe that never became a hold is a scroll, not a drag.
-    clearCandidate();
-    return;
-  }
-  start(candidate.el, candidate.taskId, candidate.listId, ev.clientX, ev.clientY);
+  if (!candidate) return;
+  if (Math.hypot(ev.clientX - candidate.x, ev.clientY - candidate.y) < DRAG_THRESHOLD) return;
+  // A swipe that never became a hold is a scroll, not a drag.
+  if (ev.pointerType === "touch") clearCandidate();
+  else start(candidate, ev.clientX, ev.clientY);
 }
 
-function onCandidateUp(): void {
-  if (!drag) clearCandidate();
-}
-
-function suppressContextMenu(ev: Event): void {
-  ev.preventDefault();
-}
-
-let prevTouchAction = "";
-
-function start(el: HTMLElement, taskId: string, fromListId: string, x: number, y: number): void {
-  const rect = el.getBoundingClientRect();
-  const ghost = el.cloneNode(true) as HTMLElement;
+function start(press: Press, x: number, y: number): void {
+  const rect = press.el.getBoundingClientRect();
+  const ghost = press.el.cloneNode(true) as HTMLElement;
   ghost.classList.add("drag-ghost");
   ghost.style.width = `${rect.width}px`;
   ghost.style.height = `${rect.height}px`;
-  document.body.appendChild(ghost);
 
   const rule = document.createElement("div");
   rule.className = "drop-rule";
   rule.style.opacity = "0";
-  document.body.appendChild(rule);
-
-  el.classList.add("drag-source");
-  document.body.classList.add("is-dragging");
-  // A touch drag begins mid-gesture, after the hold timer; killing pan on the
-  // body stops the column scrolling out from under the finger, and the
-  // long-press context menu never gets to interrupt.
-  prevTouchAction = document.body.style.touchAction;
-  document.body.style.touchAction = "none";
-  window.addEventListener("contextmenu", suppressContextMenu);
+  document.body.append(ghost, rule);
 
   drag = {
-    taskId,
-    fromListId,
-    source: el,
+    ...press,
+    x,
+    y,
     ghost,
     rule,
     grabX: x - rect.left,
     grabY: y - rect.top,
-    x,
-    y,
-    frame: null,
-    overStatusId: null,
-    index: 0,
-    cache: null,
+    touchAction: document.body.style.touchAction,
+    listeners: new AbortController(),
+    overStatusId: "",
   };
 
+  press.el.classList.add("drag-source");
+  document.body.classList.add("is-dragging");
+  // A touch drag begins mid-gesture, after the hold timer; killing pan on the
+  // body stops the column scrolling out from under the finger, and the
+  // long-press context menu never gets to interrupt.
+  document.body.style.touchAction = "none";
+
   clearCandidate();
-  window.addEventListener("pointermove", onDragMove, { passive: false });
-  window.addEventListener("pointerup", onDragUp, { passive: true });
-  window.addEventListener("pointercancel", cancelDrag, { passive: true });
-  window.addEventListener("keydown", onDragKey);
+  const { signal } = drag.listeners;
+  window.addEventListener("contextmenu", (ev) => ev.preventDefault(), { signal });
+  window.addEventListener("keydown", onDragKey, { signal });
+  window.addEventListener("pointermove", onDragMove, { signal });
+  window.addEventListener("pointerup", onDragUp, { signal });
+  window.addEventListener("pointercancel", teardown, { signal });
   paint();
 }
 
@@ -177,11 +147,12 @@ function onDragMove(ev: PointerEvent): void {
   ev.preventDefault();
   drag.x = ev.clientX;
   drag.y = ev.clientY;
-  if (drag.frame === null) drag.frame = requestAnimationFrame(paint);
+  drag.frame ??= requestAnimationFrame(paint);
 }
 
+/** The column under the pointer, or else the nearest one sideways. */
 function columnAt(x: number, y: number): Column | null {
-  let fallback: Column | null = null;
+  let nearest: Column | null = null;
   let bestDx = Infinity;
   for (const col of columns.values()) {
     const r = col.el.getBoundingClientRect();
@@ -189,32 +160,36 @@ function columnAt(x: number, y: number): Column | null {
     const dx = Math.abs(x - (r.left + r.width / 2));
     if (dx < bestDx) {
       bestDx = dx;
-      fallback = col;
+      nearest = col;
     }
   }
-  return fallback;
+  return nearest;
 }
 
-function cardRects(col: Column): CardRect[] {
-  const scrollTop = col.el.scrollTop;
-  const cache = drag?.cache;
-  if (cache && cache.statusId === col.statusId && cache.scrollTop === scrollTop) return cache.rects;
-  const nodes = col.el.querySelectorAll<HTMLElement>("[data-task-id]");
-  const rects: CardRect[] = [];
-  for (const node of nodes) {
-    const id = node.dataset.taskId;
-    if (!id || id === drag?.taskId) continue;
-    const r = node.getBoundingClientRect();
-    rects.push({ id, top: r.top, bottom: r.bottom });
+/** Where a column's other cards sit, measured once per scroll position. */
+function cardRects(d: Drag, col: Column): CardRect[] {
+  const { scrollTop } = col.el;
+  if (d.cache?.scrollTop !== scrollTop) {
+    const cards = [...col.el.querySelectorAll<HTMLElement>("[data-task-id]")];
+    const others = cards.filter((card) => card.dataset.taskId !== d.taskId);
+    const rects = others.map((card) => {
+      const { top, bottom } = card.getBoundingClientRect();
+      return { id: card.dataset.taskId!, top, bottom };
+    });
+    d.cache = { scrollTop, rects };
   }
-  if (drag) drag.cache = { statusId: col.statusId, scrollTop, rects };
-  return rects;
+  return d.cache.rects;
+}
+
+/** Drop the highlight from the column the drag was last over. */
+function leaveColumn(d: Drag): void {
+  columns.get(d.overStatusId)?.el.parentElement?.classList.remove("is-over");
 }
 
 function paint(): void {
   const d = drag;
   if (!d) return;
-  d.frame = null;
+  d.frame = undefined;
 
   d.ghost.style.transform = `translate3d(${d.x - d.grabX}px, ${d.y - d.grabY}px, 0) rotate(1deg) scale(1.02)`;
 
@@ -225,10 +200,10 @@ function paint(): void {
   }
 
   if (d.overStatusId !== col.statusId) {
-    if (d.overStatusId) columns.get(d.overStatusId)?.el.parentElement?.classList.remove("is-over");
+    leaveColumn(d);
     col.el.parentElement?.classList.add("is-over");
     d.overStatusId = col.statusId;
-    d.cache = null;
+    d.cache = undefined;
   }
 
   // Auto-scroll when hovering near a column's ends.
@@ -236,24 +211,16 @@ function paint(): void {
   if (d.y < r.top + EDGE) col.el.scrollTop -= EDGE_SPEED;
   else if (d.y > r.bottom - EDGE) col.el.scrollTop += EDGE_SPEED;
 
-  const rects = cardRects(col);
-  let index = rects.length;
-  for (let i = 0; i < rects.length; i++) {
-    const c = rects[i]!;
-    if (d.y < c.top + (c.bottom - c.top) / 2) {
-      index = i;
-      break;
-    }
-  }
-  d.index = index;
-
-  const prev = index > 0 ? rects[index - 1] : undefined;
+  const rects = cardRects(d, col);
+  const below = rects.findIndex((c) => d.y < c.top + (c.bottom - c.top) / 2);
+  const index = below === -1 ? rects.length : below;
+  const prev = rects[index - 1];
   const next = rects[index];
-  let ruleY: number;
+  Object.assign(d, { prev, next });
+  let ruleY = r.top + 8;
   if (prev && next) ruleY = (prev.bottom + next.top) / 2;
   else if (prev) ruleY = prev.bottom + 3;
   else if (next) ruleY = next.top - 4;
-  else ruleY = r.top + 8;
   ruleY = Math.min(Math.max(ruleY, r.top + 2), r.bottom - 4);
 
   d.rule.style.opacity = "1";
@@ -262,32 +229,23 @@ function paint(): void {
 }
 
 function onDragKey(ev: KeyboardEvent): void {
-  if (ev.key === "Escape") cancelDrag();
+  if (ev.key === "Escape") teardown();
 }
 
 // --- end -------------------------------------------------------------------
 
 function teardown(): void {
-  const d = drag;
-  if (!d) return;
-  if (d.frame !== null) cancelAnimationFrame(d.frame);
-  d.ghost.remove();
-  d.rule.remove();
-  d.source.classList.remove("drag-source");
+  if (!drag) return;
+  if (drag.frame !== undefined) cancelAnimationFrame(drag.frame);
+  drag.listeners.abort();
+  drag.ghost.remove();
+  drag.rule.remove();
+  drag.el.classList.remove("drag-source");
   document.body.classList.remove("is-dragging");
-  document.body.style.touchAction = prevTouchAction;
-  window.removeEventListener("contextmenu", suppressContextMenu);
-  if (d.overStatusId) columns.get(d.overStatusId)?.el.parentElement?.classList.remove("is-over");
+  document.body.style.touchAction = drag.touchAction;
+  leaveColumn(drag);
   drag = null;
   lastDragEnd = Date.now();
-  window.removeEventListener("pointermove", onDragMove);
-  window.removeEventListener("pointerup", onDragUp);
-  window.removeEventListener("pointercancel", cancelDrag);
-  window.removeEventListener("keydown", onDragKey);
-}
-
-function cancelDrag(): void {
-  teardown();
 }
 
 // Prefer the gap just before the next visible card, or just after the last
@@ -307,37 +265,26 @@ function dropPosition(column: readonly StoreTask[], left: number, right: number)
 }
 
 function onDragUp(): void {
-  const d = drag;
-  if (!d) return;
-  const statusId = d.overStatusId;
-  const col = statusId ? columns.get(statusId) : null;
-  const rects = d.cache?.rects;
-  const taskId = d.taskId;
+  if (!drag) return;
+  const { taskId, listId, overStatusId, prev, next } = drag;
   teardown();
-  if (!col || !statusId || !rects) return;
-
-  const status = statusById.value.get(statusId);
-  if (!status) return;
+  const col = columns.get(overStatusId);
+  const status = statusById.value.get(overStatusId);
+  if (!col || !status) return;
 
   // The drop rule counts visible cards only. Locate its two anchors in the
   // full column so filtered and snoozed cards keep their positions.
-  const column = tasksByListAndStatus(col.listId).peek().get(statusId) ?? [];
-  const prev = rects[d.index - 1];
-  const next = rects[d.index];
-  const left = prev ? column.findIndex((t) => t.id === prev.id) : -1;
-  const right = next ? column.findIndex((t) => t.id === next.id) : column.length;
+  const column = tasksByListAndStatus(col.listId).peek().get(overStatusId) ?? [];
+  const indexOf = (id: string): number => column.findIndex((t) => t.id === id);
+  const left = prev ? indexOf(prev.id) : -1;
+  const right = next ? indexOf(next.id) : column.length;
   if ((prev && left < 0) || left >= right) return; // Anchors vanished or crossed.
 
   // A drop in the original visible gap is a no-op even with hidden neighbours.
-  const origIndex = column.findIndex((t) => t.id === taskId);
-  if (col.listId === d.fromListId && left < origIndex && origIndex < right) return;
+  const origIndex = indexOf(taskId);
+  if (col.listId === listId && left < origIndex && origIndex < right) return;
 
   const position = dropPosition(column, left, right);
   if (position === null) return; // Omitting position would append outside the drop interval.
-  void moveTask({
-    taskId,
-    listId: col.listId,
-    status: status.name,
-    position,
-  });
+  void moveTask({ taskId, listId: col.listId, status: status.name, position });
 }

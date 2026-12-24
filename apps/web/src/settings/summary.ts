@@ -3,21 +3,27 @@
 // Rules are authored by agents and by the API, never in this UI, so the whole
 // job here is legibility: someone glancing at the table should be able to say
 // "that one moves QA bugs to the on-call owner" without reading JSON.
+//
+// Names come from the store's lookup maps, so call these during render: the
+// signal reads register as dependencies there.
 import type { Action, AutomationRule, Condition, Trigger } from "@flow/shared";
+import { listById, spaceById, userById } from "../shell/data.js";
+import { plural } from "../shell/format.js";
 
-/** Id -> display name, supplied by the caller from the store's lookup maps. */
-export type Names = {
-  user: (id: string | null | undefined) => string;
-  list: (id: string) => string;
-  space: (id: string) => string;
-};
+function userName(id: string): string {
+  return userById(id)?.name ?? id;
+}
+
+function listName(id: string): string {
+  return listById(id)?.name ?? id;
+}
 
 function quoteList(values: readonly string[]): string {
   return values.map((v) => `'${v}'`).join(", ");
 }
 
 /** "Status → 'needs review'", "Tag added: qa". */
-export function triggerSummary(trigger: Trigger, names: Names): string {
+export function triggerSummary(trigger: Trigger): string {
   switch (trigger.kind) {
     case "task_created":
       return "Task created";
@@ -33,37 +39,37 @@ export function triggerSummary(trigger: Trigger, names: Names): string {
       return `Tag added: ${trigger.tags.join(", ")}`;
     case "assignee_changed":
       return trigger.toUserId
-        ? `Assignee → ${names.user(trigger.toUserId)}`
+        ? `Assignee → ${userName(trigger.toUserId)}`
         : "Assignee changed";
     case "all_subtasks_done":
       return "All subtasks done";
     case "due_date_approaching":
       return trigger.daysBefore === 0
         ? "Due today"
-        : `Due in ${trigger.daysBefore} day${trigger.daysBefore === 1 ? "" : "s"}`;
+        : `Due in ${plural(trigger.daysBefore, "day")}`;
   }
 }
 
-export function conditionSummary(condition: Condition, names: Names): string {
+export function conditionSummary(condition: Condition): string {
   switch (condition.kind) {
     case "status_is":
       return `Status is ${quoteList(condition.names)}`;
     case "has_tag":
       return `Has tag ${quoteList(condition.tags)}`;
     case "assignee_is":
-      return `Assignee is ${condition.userIds.map((id) => names.user(id)).join(", ")}`;
+      return `Assignee is ${condition.userIds.map(userName).join(", ")}`;
     case "priority_is":
       return `Priority is ${condition.priorities.join(", ")}`;
   }
 }
 
 /** Short enough for a chip in the table row. */
-export function actionChip(action: Action, names: Names): string {
+export function actionChip(action: Action): string {
   switch (action.kind) {
     case "set_status":
       return `→ ${action.statusName}`;
     case "set_assignee":
-      return action.userId ? `assign ${names.user(action.userId)}` : "unassign";
+      return action.userId ? `assign ${userName(action.userId)}` : "unassign";
     case "set_priority":
       return action.priority ? `priority ${action.priority}` : "clear priority";
     case "set_due_date":
@@ -75,11 +81,11 @@ export function actionChip(action: Action, names: Names): string {
     case "create_next_recurring_task":
       return `next ${action.recurrence.kind}`;
     case "create_task":
-      return `task → ${names.list(action.listId)}`;
+      return `task → ${listName(action.listId)}`;
     case "create_subtask":
       return "subtask";
     case "move_to_list":
-      return `move → ${names.list(action.listId)}`;
+      return `move → ${listName(action.listId)}`;
     case "call_webhook":
       return "webhook";
     case "send_email":
@@ -88,12 +94,12 @@ export function actionChip(action: Action, names: Names): string {
 }
 
 /** The full sentence, for the expanded breakdown. */
-export function actionSummary(action: Action, names: Names): string {
+export function actionSummary(action: Action): string {
   switch (action.kind) {
     case "set_status":
       return `Set status to '${action.statusName}'`;
     case "set_assignee":
-      return action.userId ? `Assign to ${names.user(action.userId)}` : "Clear the assignee";
+      return action.userId ? `Assign to ${userName(action.userId)}` : "Clear the assignee";
     case "set_priority":
       return action.priority ? `Set priority to ${action.priority}` : "Clear the priority";
     case "set_due_date": {
@@ -112,16 +118,15 @@ export function actionSummary(action: Action, names: Names): string {
     }
     case "create_task": {
       const status = action.statusName ? ` with status '${action.statusName}'` : "";
-      return `Create task '${action.title}' in ${names.list(action.listId)}${status}`;
+      return `Create task '${action.title}' in ${listName(action.listId)}${status}`;
     }
     case "create_subtask": {
-      const who = action.assigneeId ? `, assigned to ${names.user(action.assigneeId)}` : "";
-      const when =
-        action.dueInDays === null ? "" : `, due in ${action.dueInDays} day${action.dueInDays === 1 ? "" : "s"}`;
+      const who = action.assigneeId ? `, assigned to ${userName(action.assigneeId)}` : "";
+      const when = action.dueInDays === null ? "" : `, due in ${plural(action.dueInDays, "day")}`;
       return `Create subtask '${action.title}'${who}${when}`;
     }
     case "move_to_list":
-      return `Move the task to ${names.list(action.listId)}`;
+      return `Move the task to ${listName(action.listId)}`;
     case "call_webhook":
       return `POST the event envelope to ${hostOf(action.url)}${action.secret ? " (HMAC signed)" : ""}`;
     case "send_email":
@@ -138,10 +143,10 @@ function hostOf(url: string): string {
 }
 
 /** "Client intake" for a list rule, "Operations (whole space)" for a space one. */
-export function scopeSummary(rule: AutomationRule, names: Names): string {
+export function scopeSummary(rule: AutomationRule): string {
   return rule.scope.kind === "list"
-    ? names.list(rule.scope.listId)
-    : `${names.space(rule.scope.spaceId)} — whole space`;
+    ? listName(rule.scope.listId)
+    : `${spaceById(rule.scope.spaceId)?.name ?? rule.scope.spaceId} — whole space`;
 }
 
 /** The action kind as it appears in a run-log row, humanised. */

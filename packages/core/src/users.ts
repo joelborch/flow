@@ -1,3 +1,6 @@
+import type { UserRow } from "./rows.js";
+import { findAll, firstRow, scalar } from "./sql.js";
+
 // ---------------------------------------------------------------------------
 // Assignee resolution.
 //
@@ -60,18 +63,14 @@ export function requireAssignee(
   field: string = "assigneeId"
 ): void {
   if (userId === null || userId === undefined) return;
-  const hit = sql
-    .exec<{ id: string }>("SELECT id FROM users WHERE id = ?", userId)
-    .toArray()[0];
-  if (hit) return;
+  if (firstRow(sql, "SELECT id FROM users WHERE id = ?", userId)) return;
   // Active users first: they are what a caller almost always meant.
-  const known = sql
-    .exec<{ id: string; name: string; deactivated: number }>(
-      `SELECT id, name, deactivated FROM users ORDER BY deactivated, name LIMIT ?`,
-      ASSIGNEE_HINT_LIMIT
-    )
-    .toArray()
-    .map((r) => ({ id: r.id, name: r.name, deactivated: r.deactivated !== 0 }));
-  const { n } = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM users").one();
-  throw new Error(unknownAssigneeMessage(userId, known, n, field));
+  const known = findAll(
+    sql,
+    (r: Pick<UserRow, "id" | "name" | "deactivated">) => ({ ...r, deactivated: r.deactivated !== 0 }),
+    "SELECT id, name, deactivated FROM users ORDER BY deactivated, name LIMIT ?",
+    ASSIGNEE_HINT_LIMIT
+  );
+  const total = scalar(sql, "SELECT COUNT(*) AS n FROM users");
+  throw new Error(unknownAssigneeMessage(userId, known, total, field));
 }

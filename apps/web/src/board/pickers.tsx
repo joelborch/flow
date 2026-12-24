@@ -8,18 +8,17 @@
 // lives in shell/ui.js, so nothing had to be lifted out of the panel to reuse
 // it here.
 import type { ComponentChildren } from "preact";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import type { Priority } from "@flow/shared";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { me, users } from "../store/index.js";
 import { statusesOf } from "../shell/data.js";
-import { cn, fromDateInput, toDateInput } from "../shell/format.js";
+import { cn, fromDateInput } from "../shell/format.js";
 import { canUseQuickAdd } from "../shell/quick-add.js";
 import {
   Avatar, PRIORITIES, PRIORITY_LABEL, PriorityFlag, Search, StatusDot,
 } from "../shell/ui.js";
 import {
   addTagsToTargets, applyToTargets, cheatSheetOpen, clearSelection, focusedTaskId, openPicker,
-  selectedIds, targetIds, type PickerKind,
+  selectedIds, targetIds, type PickerKind, type TargetPatch,
 } from "./keyboard.js";
 
 const PANEL_W = 248;
@@ -28,16 +27,10 @@ const PANEL_H = 300;
 /** Open under the focused card, clamped into the viewport. */
 function anchorPosition(): { top: number; left: number } {
   const id = focusedTaskId.peek();
-  let top = innerHeight / 3;
-  let left = (innerWidth - PANEL_W) / 2;
-  if (id !== null && typeof document !== "undefined") {
-    const el = document.querySelector<HTMLElement>(`[data-task-id="${CSS.escape(id)}"]`);
-    if (el) {
-      const r = el.getBoundingClientRect();
-      top = r.bottom + 6;
-      left = r.left;
-    }
-  }
+  const card = id === null ? null : document.querySelector(`[data-task-id="${CSS.escape(id)}"]`);
+  const r = card?.getBoundingClientRect();
+  const top = r ? r.bottom + 6 : innerHeight / 3;
+  const left = r ? r.left : (innerWidth - PANEL_W) / 2;
   return {
     top: Math.min(Math.max(top, 8), Math.max(8, innerHeight - PANEL_H - 8)),
     left: Math.min(Math.max(left, 8), Math.max(8, innerWidth - PANEL_W - 8)),
@@ -46,6 +39,17 @@ function anchorPosition(): { top: number; left: number } {
 
 function closePicker(): void {
   openPicker.value = null;
+}
+
+function choose(patch: TargetPatch): void {
+  closePicker();
+  applyToTargets(patch);
+}
+
+function useFocusOnMount() {
+  const ref = useRef<HTMLInputElement>(null);
+  useLayoutEffect(() => ref.current?.focus(), []);
+  return ref;
 }
 
 function Popover({ label, children }: { label: string; children: ComponentChildren }) {
@@ -92,40 +96,27 @@ function TargetNote() {
   );
 }
 
-type Option = { key: string; label: string; icon?: ComponentChildren; note?: string; run: () => void };
+type Option = { key: string; label: string; icon?: ComponentChildren; patch: TargetPatch };
 
 /**
- * The one list body every picker uses: optional filter box, arrow keys, Enter.
- * The cursor is an index into the filtered array, so it never has to know which
- * options a query removed.
+ * The one list body every picker uses: arrow keys, Enter, and a filter box when
+ * there is a `placeholder` to put in it. The cursor is an index into the
+ * filtered array, so it never has to know which options a query removed.
  */
-function OptionList({
-  options,
-  filter,
-  placeholder,
-}: {
-  options: Option[];
-  filter?: boolean;
-  placeholder?: string;
-}) {
+function OptionList({ options, placeholder }: { options: Option[]; placeholder?: string }) {
   const [q, setQ] = useState("");
   const [cursor, setCursor] = useState(0);
   const boxRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const inputRef = useFocusOnMount();
 
-  const shown = useMemo(() => {
-    const needle = q.trim().toLowerCase();
-    if (!needle) return options;
-    return options.filter((o) => o.label.toLowerCase().includes(needle));
-  }, [q, options]);
-
-  const max = shown.length - 1;
-  const active = Math.min(Math.max(cursor, 0), Math.max(max, 0));
+  const needle = q.trim().toLowerCase();
+  const shown = options.filter((o) => o.label.toLowerCase().includes(needle));
+  const count = Math.max(shown.length, 1);
+  const active = Math.min(cursor, count - 1);
 
   useLayoutEffect(() => {
-    if (filter) inputRef.current?.focus();
-    else boxRef.current?.focus();
-  }, [filter]);
+    if (!inputRef.current) boxRef.current?.focus();
+  }, []);
 
   useEffect(() => {
     boxRef.current?.querySelector<HTMLElement>("[data-active='true']")?.scrollIntoView({ block: "nearest" });
@@ -135,28 +126,21 @@ function OptionList({
   // own handler is on the window, and by the time Enter bubbles up the picker
   // has already closed — it would read as "open the focused task".
   const onKeyDown = (e: KeyboardEvent): void => {
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      e.stopPropagation();
-      setCursor((c) => (max < 0 ? 0 : (Math.min(Math.max(c, 0), max) + 1) % (max + 1)));
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      e.stopPropagation();
-      setCursor((c) => (max < 0 ? 0 : (Math.min(Math.max(c, 0), max) + max) % (max + 1)));
-    } else if (e.key === "Enter") {
-      e.preventDefault();
-      e.stopPropagation();
-      const item = shown[active];
-      if (item) {
-        closePicker();
-        item.run();
-      }
+    if (!["ArrowDown", "ArrowUp", "Enter"].includes(e.key)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === "Enter") {
+      const option = shown[active];
+      if (option) choose(option.patch);
+      return;
     }
+    const step = e.key === "ArrowDown" ? 1 : -1;
+    setCursor((c) => (Math.min(c, count - 1) + step + count) % count);
   };
 
   return (
     <div>
-      {filter && (
+      {placeholder && (
         <div class="flex items-center gap-1.5 border-b border-line px-2 pb-1.5 text-faint">
           <Search class="h-3.5 w-3.5" />
           <input
@@ -165,7 +149,7 @@ function OptionList({
             placeholder={placeholder}
             spellcheck={false}
             onInput={(e) => {
-              setQ((e.currentTarget as HTMLInputElement).value);
+              setQ(e.currentTarget.value);
               setCursor(0);
             }}
             onKeyDown={onKeyDown}
@@ -175,8 +159,8 @@ function OptionList({
       )}
       <div
         ref={boxRef}
-        tabIndex={filter ? -1 : 0}
-        onKeyDown={filter ? undefined : onKeyDown}
+        tabIndex={placeholder ? -1 : 0}
+        onKeyDown={placeholder ? undefined : onKeyDown}
         class="scroll-y max-h-64 overflow-y-auto pt-1 focus:outline-none"
       >
         {shown.map((o, i) => {
@@ -186,14 +170,11 @@ function OptionList({
               key={o.key}
               type="button"
               role="menuitem"
-              data-active={on ? "true" : "false"}
+              data-active={on}
               onMouseMove={() => {
                 if (!on) setCursor(i);
               }}
-              onClick={() => {
-                closePicker();
-                o.run();
-              }}
+              onClick={() => choose(o.patch)}
               class={cn(
                 "flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] text-text",
                 on ? "bg-accent-soft" : "hover:bg-bg"
@@ -201,7 +182,6 @@ function OptionList({
             >
               {o.icon && <span class="flex h-4 w-4 shrink-0 items-center justify-center">{o.icon}</span>}
               <span class="min-w-0 flex-1 truncate">{o.label}</span>
-              {o.note && <span class="shrink-0 text-[11px] text-faint">{o.note}</span>}
             </button>
           );
         })}
@@ -214,81 +194,70 @@ function OptionList({
 // --- the five pickers ------------------------------------------------------
 
 function StatusBody({ listId }: { listId: string }) {
-  const options: Option[] = statusesOf(listId).map((s) => ({
+  const options = statusesOf(listId).map((s) => ({
     key: s.id,
     label: s.name,
     icon: <StatusDot color={s.color} />,
-    run: () => applyToTargets({ status: s.name }),
+    patch: { status: s.name },
   }));
   return <OptionList options={options} />;
 }
 
 function AssigneeBody() {
-  const all = users.value;
-  const options: Option[] = [
-    { key: "none", label: "Unassigned", run: () => applyToTargets({ assigneeId: null }) },
-    ...all
-      .filter((u) => !u.deactivated)
-      .map((u) => ({
-        key: u.id,
-        label: u.name,
-        icon: <Avatar user={u} size="xs" />,
-        run: () => applyToTargets({ assigneeId: u.id }),
-      })),
+  const roster = users.value.filter((u) => !u.deactivated);
+  const options = [
+    { key: "none", label: "Unassigned", patch: { assigneeId: null } },
+    ...roster.map((u) => ({
+      key: u.id,
+      label: u.name,
+      icon: <Avatar user={u} size="xs" />,
+      patch: { assigneeId: u.id },
+    })),
   ];
-  return <OptionList options={options} filter placeholder="Assign to…" />;
+  return <OptionList options={options} placeholder="Assign to…" />;
 }
 
 function PriorityBody() {
-  const options: Option[] = [
-    ...PRIORITIES.map((p: Priority) => ({
-      key: p,
-      label: PRIORITY_LABEL[p],
-      icon: <PriorityFlag priority={p} />,
-      run: () => applyToTargets({ priority: p }),
+  const options = [
+    ...PRIORITIES.map((priority) => ({
+      key: priority,
+      label: PRIORITY_LABEL[priority],
+      icon: <PriorityFlag priority={priority} />,
+      patch: { priority },
     })),
-    { key: "none", label: "Clear priority", run: () => applyToTargets({ priority: null }) },
+    { key: "none", label: "Clear priority", patch: { priority: null } },
   ];
   return <OptionList options={options} />;
 }
 
 const DAY = 86_400_000;
 
+function noonInDays(days: number): number {
+  return new Date(Date.now() + days * DAY).setHours(12, 0, 0, 0);
+}
+
 /** Relative offsets cover most of it; the date field is there for the rest. */
 function DueBody() {
-  const ref = useRef<HTMLInputElement>(null);
-  useLayoutEffect(() => {
-    ref.current?.focus();
-  }, []);
-
-  const at = (days: number): number => {
-    const d = new Date(Date.now() + days * DAY);
-    d.setHours(12, 0, 0, 0);
-    return d.getTime();
-  };
-
-  const quick: Array<{ label: string; value: number | null }> = [
-    { label: "Today", value: at(0) },
-    { label: "Tomorrow", value: at(1) },
-    { label: "Next week", value: at(7) },
-    { label: "No due date", value: null },
+  const ref = useFocusOnMount();
+  const quick = [
+    { label: "Today", dueDate: noonInDays(0) },
+    { label: "Tomorrow", dueDate: noonInDays(1) },
+    { label: "Next week", dueDate: noonInDays(7) },
+    { label: "No due date", dueDate: null },
   ];
 
   return (
     <div>
       <div class="pt-1">
-        {quick.map((o) => (
+        {quick.map(({ label, dueDate }) => (
           <button
-            key={o.label}
+            key={label}
             type="button"
             role="menuitem"
-            onClick={() => {
-              closePicker();
-              applyToTargets({ dueDate: o.value });
-            }}
+            onClick={() => choose({ dueDate })}
             class="flex w-full items-center rounded-lg px-2 py-1.5 text-left text-[13px] text-text hover:bg-bg"
           >
-            {o.label}
+            {label}
           </button>
         ))}
       </div>
@@ -297,12 +266,8 @@ function DueBody() {
           ref={ref}
           type="date"
           aria-label="Due date"
-          value={toDateInput(null)}
-          onChange={(e) => {
-            const v = (e.currentTarget as HTMLInputElement).value;
-            closePicker();
-            applyToTargets({ dueDate: v ? fromDateInput(v) : null });
-          }}
+          value=""
+          onChange={(e) => choose({ dueDate: fromDateInput(e.currentTarget.value) })}
           class="w-full rounded-lg border border-line bg-surface px-2 py-1 text-[13px] text-text focus:border-accent/50 focus:outline-none"
         />
       </div>
@@ -313,10 +278,7 @@ function DueBody() {
 /** Tags add rather than replace, so the field is a comma list, not an editor. */
 function TagsBody() {
   const [draft, setDraft] = useState("");
-  const ref = useRef<HTMLInputElement>(null);
-  useLayoutEffect(() => {
-    ref.current?.focus();
-  }, []);
+  const ref = useFocusOnMount();
 
   return (
     <div class="px-2 py-1.5">
@@ -325,7 +287,7 @@ function TagsBody() {
         value={draft}
         placeholder="Add tags, comma separated"
         spellcheck={false}
-        onInput={(e) => setDraft((e.currentTarget as HTMLInputElement).value)}
+        onInput={(e) => setDraft(e.currentTarget.value)}
         onKeyDown={(e) => {
           if (e.key === "Enter") {
             e.preventDefault();
@@ -341,23 +303,20 @@ function TagsBody() {
   );
 }
 
-const PICKER_LABEL: Record<PickerKind, string> = {
-  status: "Set status",
-  assignee: "Set assignee",
-  priority: "Set priority",
-  due: "Set due date",
-  tags: "Add tags",
+const PICKERS = {
+  status: { label: "Set status", Body: StatusBody },
+  assignee: { label: "Set assignee", Body: AssigneeBody },
+  priority: { label: "Set priority", Body: PriorityBody },
+  due: { label: "Set due date", Body: DueBody },
+  tags: { label: "Add tags", Body: TagsBody },
 };
 
 function Picker({ kind, listId }: { kind: PickerKind; listId: string }) {
+  const { label, Body } = PICKERS[kind];
   return (
-    <Popover label={PICKER_LABEL[kind]}>
+    <Popover label={label}>
       <TargetNote />
-      {kind === "status" && <StatusBody listId={listId} />}
-      {kind === "assignee" && <AssigneeBody />}
-      {kind === "priority" && <PriorityBody />}
-      {kind === "due" && <DueBody />}
-      {kind === "tags" && <TagsBody />}
+      <Body listId={listId} />
     </Popover>
   );
 }
@@ -400,47 +359,35 @@ function SelectionBar() {
 
 // --- cheat sheet -----------------------------------------------------------
 
-const KEYMAP: Array<{ group: string; rows: Array<[string, string]> }> = [
-  {
-    group: "Move",
-    rows: [
-      ["J / ↓", "Next card"],
-      ["K / ↑", "Previous card"],
-      ["H / ←", "Column left"],
-      ["L / →", "Column right"],
-      ["↵", "Open the task"],
-    ],
-  },
-  {
-    group: "Select",
-    rows: [
-      ["X", "Toggle this card"],
-      ["⇧X / ⇧click", "Extend down the column"],
-      ["Esc", "Clear selection, then focus"],
-      ["S A P D T", "Apply to all selected"],
-    ],
-  },
-  {
-    group: "Edit",
-    rows: [
-      ["S", "Status"],
-      ["A", "Assignee"],
-      ["P", "Priority"],
-      ["D", "Due date"],
-      ["T", "Add tags"],
-      ["I", "Assign to me"],
-      ["C", "Comment"],
-    ],
-  },
-  {
-    group: "Board",
-    rows: [
-      ["N", "New task"],
-      ["Q", "Quick add to Work Inbox"],
-      ["?", "This sheet"],
-    ],
-  },
-];
+const KEYMAP: Record<string, [keys: string, what: string][]> = {
+  Move: [
+    ["J / ↓", "Next card"],
+    ["K / ↑", "Previous card"],
+    ["H / ←", "Column left"],
+    ["L / →", "Column right"],
+    ["↵", "Open the task"],
+  ],
+  Select: [
+    ["X", "Toggle this card"],
+    ["⇧X / ⇧click", "Extend down the column"],
+    ["Esc", "Clear selection, then focus"],
+    ["S A P D T", "Apply to all selected"],
+  ],
+  Edit: [
+    ["S", "Status"],
+    ["A", "Assignee"],
+    ["P", "Priority"],
+    ["D", "Due date"],
+    ["T", "Add tags"],
+    ["I", "Assign to me"],
+    ["C", "Comment"],
+  ],
+  Board: [
+    ["N", "New task"],
+    ["Q", "Quick add to Work Inbox"],
+    ["?", "This sheet"],
+  ],
+};
 
 function CheatSheet() {
   if (!cheatSheetOpen.value) return null;
@@ -463,13 +410,13 @@ function CheatSheet() {
           <span class="text-[11px] text-faint">esc to close</span>
         </div>
         <div class="grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2">
-          {KEYMAP.map((g) => (
-            <section key={g.group}>
+          {Object.entries(KEYMAP).map(([group, rows]) => (
+            <section key={group}>
               <h3 class="mb-1 text-[11px] font-semibold uppercase tracking-[0.07em] text-faint">
-                {g.group}
+                {group}
               </h3>
               <ul class="space-y-1">
-                {g.rows
+                {rows
                   .filter(([keys]) => keys !== "Q" || canUseQuickAdd(me.value))
                   .map(([keys, what]) => (
                   <li key={keys} class="flex items-baseline gap-2 text-[13px]">

@@ -1,8 +1,14 @@
-import { DatabaseSync } from "node:sqlite";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { CreateListInput, CreateSpaceInput, CreateTaskInput } from "@flow/shared";
-import type { BulkUpdateInput } from "@flow/shared";
-import { fakeCtx } from "./testkit.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Action } from "@flow/shared";
+import {
+  SIDE_EFFECTS_BATCH_BYTES,
+  SIDE_EFFECTS_MESSAGE_BYTES,
+  TRUNCATION_MARKER,
+  chunkSideEffects,
+  fitSideEffect,
+  sideEffectBytes,
+} from "./side-effect-size.js";
+import { OWNER, seedWorkspace } from "./testkit.js";
 
 // ---------------------------------------------------------------------------
 // Delivery-failure visibility (hardening-round-2):
@@ -17,15 +23,15 @@ import { fakeCtx } from "./testkit.js";
 //
 // The queue mock enforces the real limits (strictSendBatch below) instead of
 // accepting anything, so a chunking regression fails here rather than in prod.
-//
-// Same real-Workspace-over-node:sqlite harness as import-batch.test.ts /
-// visibility-storage.test.ts.
 // ---------------------------------------------------------------------------
 
 /** Cloudflare Queues' real limits, as documented. */
 const QUEUE_MESSAGE_LIMIT = 128 * 1024;
 const QUEUE_BATCH_LIMIT = 256 * 1024;
 const QUEUE_BATCH_MESSAGES = 100;
+
+const HOOK_URL = "https://example.com/hook";
+const BLAKE = "us_blake";
 
 const utf8Bytes = (value: unknown): number =>
   new TextEncoder().encode(JSON.stringify(value)).byteLength;
@@ -54,69 +60,60 @@ function strictSendBatch() {
   });
 }
 
-async function freshWorkspace(
-  sendBatch: ReturnType<typeof strictSendBatch> = strictSendBatch()
-) {
-  const { Workspace } = await import("./index.js");
-  const db = new DatabaseSync(":memory:");
+const mute = (method: "error" | "warn") => vi.spyOn(console, method).mockImplementation(() => undefined);
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+/** All copies are the same prefix of `original` plus the marker, never cut inside a surrogate pair. */
+function expectTruncated(copies: string[], original: string): void {
+  for (const copy of copies) {
+    expect(copy.endsWith(TRUNCATION_MARKER)).toBe(true);
+    const kept = copy.slice(0, -TRUNCATION_MARKER.length);
+    expect(original.startsWith(kept)).toBe(true);
+    expect(kept).not.toMatch(/[\uD800-\uDBFF]$/);
+  }
+  expect(new Set(copies).size).toBe(1);
+}
+
+function freshWorkspace(sendBatch = strictSendBatch()) {
   const pending: Promise<unknown>[] = [];
-  const ctx = fakeCtx(db, { pending });
-  const env = { SIDE_EFFECTS: { sendBatch } } as never;
-  const ws = new Workspace(ctx, env);
+  const h = seedWorkspace({ sendBatch, pending, users: { [BLAKE]: "admin" } });
+  const list = h.list(h.space("Space").id, "List");
+  const scope = { kind: "list" as const, listId: list.id };
   /** Wait for every waitUntil'd sendBatch (and its failure handling). */
   const settle = async (): Promise<void> => {
     while (pending.length > 0) await Promise.all(pending.splice(0));
   };
-  return { ws, db, sendBatch, settle };
+  return { ...h, list, scope, settle };
 }
 
-const OWNER = "us_owner";
-
 describe("flush: chunked sendBatch", () => {
+  it("never calls sendBatch for a turn with no side effects", async () => {
+    const { list, task, sendBatch, settle } = freshWorkspace();
+    task(list.id, "Quiet");
+    await settle();
+    expect(sendBatch).not.toHaveBeenCalled();
+  });
+
   it("splits a turn that enqueues 250 side effects into 3 sendBatch calls", async () => {
-    const { ws, sendBatch, settle } = await freshWorkspace();
-
-    const space = ws.createSpace(CreateSpaceInput.parse({ name: "Space" }), OWNER);
-    const list = ws.createList(
-      CreateListInput.parse({ spaceId: space.id, name: "List" }),
-      OWNER
-    );
-
-    // Fires a webhook on every status_changed -> "In Progress".
-    ws.upsertAutomation(
-      {
-        name: "notify vendor",
-        enabled: true,
-        scope: { kind: "list", listId: list.id },
-        trigger: { kind: "status_changed", to: ["In Progress"] },
-        conditions: [],
-        actions: [{ kind: "call_webhook", url: "https://example.com/hook", secret: null }],
-      },
-      OWNER
-    );
-
-    const taskIds: string[] = [];
-    for (let i = 0; i < 250; i++) {
-      const task = ws.createTask(
-        CreateTaskInput.parse({ listId: list.id, title: `Task ${i}` }),
-        OWNER
-      );
-      taskIds.push(task.id);
-    }
+    const { ws, list, scope, task, rule, sendBatch, settle } = freshWorkspace();
+    rule({
+      scope,
+      trigger: { kind: "status_changed", to: ["In Progress"] },
+      actions: [{ kind: "call_webhook", url: HOOK_URL, secret: null }],
+    });
+    const taskIds = Array.from({ length: 250 }, (_, i) => task(list.id, `Task ${i}`).id);
     sendBatch.mockClear();
 
     // Bypasses the route-level BulkUpdateInput.max(200) — the DO method
     // itself has no such cap, and the point here is one runTurn/flush cycle
     // enqueueing more than Queues' 100-message sendBatch limit.
-    const input = {
-      updates: taskIds.map((taskId) => ({ taskId, status: "In Progress" })),
-    } as unknown as BulkUpdateInput;
-    ws.bulkUpdate(input, OWNER);
+    ws.bulkUpdate({ updates: taskIds.map((taskId) => ({ taskId, status: "In Progress" })) }, OWNER);
     await settle();
 
-    expect(sendBatch).toHaveBeenCalledTimes(3);
-    const sizes = sendBatch.mock.calls.map(([batch]) => batch.length);
-    expect(sizes).toEqual([100, 100, 50]);
+    expect(sendBatch.mock.calls.map(([batch]) => batch.length)).toEqual([100, 100, 50]);
     // The strict mock rejects anything the real queue would; none were.
     for (const result of sendBatch.mock.results) {
       await expect(result.value).resolves.toBeUndefined();
@@ -133,61 +130,45 @@ describe("flush: Queues' 128KB per-message cap", () => {
     return line.repeat(Math.ceil(minChars / line.length));
   };
 
-  async function assigneeChangeSetup(sendBatch?: ReturnType<typeof strictSendBatch>) {
-    const h = await freshWorkspace(sendBatch);
-    const avery = h.ws.listUsers().find((u) => u.role === "owner");
-    if (!avery) throw new Error("expected the seeded owner");
-    // Only the placeholder owner is seeded; the assignee is an admin made here.
-    const blake = h.ws.upsertUser({ id: "us_blake", email: "blake@example.com", name: "Blake", role: "admin" }, avery.id);
-    const space = h.ws.createSpace(CreateSpaceInput.parse({ name: "Space" }), avery.id);
-    const list = h.ws.createList(CreateListInput.parse({ spaceId: space.id, name: "List" }), avery.id);
-    const scope = { kind: "list" as const, listId: list.id };
-    const trigger = { kind: "assignee_changed" as const };
-    const webhookRule = h.ws.upsertAutomation(
-      {
-        name: "tell the vendor",
-        enabled: true,
-        scope,
-        trigger,
-        conditions: [],
-        actions: [{ kind: "call_webhook", url: "https://example.com/hook", secret: "s3cret" }],
-      },
-      avery.id
-    );
-    const emailRule = h.ws.upsertAutomation(
-      {
-        name: "tell ops",
-        enabled: true,
-        scope,
-        trigger,
-        conditions: [],
-        actions: [
-          {
-            kind: "send_email",
-            to: ["ops@example.com"],
-            subject: "Reassigned: {{task.title}}",
-            body: "{{task.title}} changed hands.",
-          },
-        ],
-      },
-      avery.id
-    );
-    const task = h.ws.createTask(
-      CreateTaskInput.parse({ listId: list.id, title: "Gleap #4521" }),
-      avery.id
-    );
+  /** A task with a webhook rule and an email rule on reassignment; `reassign` hands it to Blake. */
+  async function assigneeChangeSetup({
+    url = HOOK_URL,
+    sendBatch,
+  }: { url?: string; sendBatch?: ReturnType<typeof strictSendBatch> } = {}) {
+    const h = freshWorkspace(sendBatch);
+    const onReassign = (action: Action) =>
+      h.rule({ scope: h.scope, trigger: { kind: "assignee_changed" }, actions: [action] });
+    const webhookRule = onReassign({ kind: "call_webhook", url, secret: "s3cret" });
+    const emailRule = onReassign({
+      kind: "send_email",
+      to: ["ops@example.com"],
+      subject: "Reassigned: {{task.title}}",
+      body: "{{task.title}} changed hands.",
+    });
+    const task = h.task(h.list.id, "Gleap #4521");
     await h.settle();
     h.sendBatch.mockClear();
-    return { ...h, avery, blake, task, webhookRule, emailRule };
+
+    const reassign = async (description?: string) => {
+      h.ws.updateTask({ taskId: task.id, assigneeId: BLAKE, description }, OWNER);
+      await h.settle();
+    };
+    /** Rule ids of the one batch the reassignment sent, which the queue accepted. */
+    const sentRuleIds = async () => {
+      expect(h.sendBatch).toHaveBeenCalledTimes(1);
+      await expect(h.sendBatch.mock.results[0]?.value).resolves.toBeUndefined();
+      return h.sendBatch.mock.calls[0]![0].map((m) => (m.body as { ruleId: string }).ruleId).sort();
+    };
+    const deliveryFailures = () =>
+      h
+        .rows<{ rule_id: string; results: string }>(
+          "SELECT rule_id, results FROM automation_runs WHERE trigger = 'delivery_failure'"
+        )
+        .map((r) => ({ ruleId: r.rule_id, results: JSON.parse(r.results) as unknown }));
+    return { ...h, task, webhookRule, emailRule, reassign, sentRuleIds, deliveryFailures };
   }
 
-  const deliveryFailures = (db: DatabaseSync) =>
-    db
-      .prepare("SELECT rule_id, results FROM automation_runs WHERE trigger = 'delivery_failure'")
-      .all() as Array<{ rule_id: string; results: string }>;
-
   it("truncates a webhook that carries a ~36KB description 4 times, so the emails batched with it still go out", async () => {
-    const { SIDE_EFFECTS_MESSAGE_BYTES, TRUNCATION_MARKER } = await import("./index.js");
     const s = await assigneeChangeSetup();
     const description = gleapDescription(36_000);
     // Four copies of this are well over 128KB, but far under the old 200KB
@@ -195,127 +176,81 @@ describe("flush: Queues' 128KB per-message cap", () => {
     // notification emails in the same sendBatch.
     expect(4 * utf8Bytes(description)).toBeGreaterThan(QUEUE_MESSAGE_LIMIT);
 
-    s.ws.updateTask({ taskId: s.task.id, description, assigneeId: s.blake.id }, s.avery.id);
-    await s.settle();
+    await s.reassign(description);
 
-    expect(s.sendBatch).toHaveBeenCalledTimes(1);
-    await expect(s.sendBatch.mock.results[0]?.value).resolves.toBeUndefined();
-    const bodies = (s.sendBatch.mock.calls[0]?.[0] ?? []).map((m) => m.body) as Array<
-      Record<string, unknown>
-    >;
     // The rule webhook, the rule email and Blake's "assigned to you" email.
-    expect(bodies.map((b) => `${String(b.kind)}:${String(b.ruleId)}`).sort()).toEqual(
-      [
-        `email:${s.emailRule.id}`,
-        "email:notify:assigned_to_me",
-        `webhook:${s.webhookRule.id}`,
-      ].sort()
-    );
+    expect(await s.sentRuleIds()).toEqual([s.webhookRule.id, s.emailRule.id, "notify:assigned_to_me"].sort());
+    expect(s.queued("email").map((p) => p.ruleId).sort()).toEqual([s.emailRule.id, "notify:assigned_to_me"].sort());
 
-    const hook = bodies.find((b) => b.kind === "webhook");
+    const [hook] = s.queued("webhook");
     if (!hook) throw new Error("expected the webhook message");
     expect(utf8Bytes(hook)).toBeLessThanOrEqual(SIDE_EFFECTS_MESSAGE_BYTES);
     // Routing is untouched; the envelope keeps every key receivers read.
-    expect(hook.url).toBe("https://example.com/hook");
-    expect(hook.secret).toBe("s3cret");
-    expect(hook.taskId).toBe(s.task.id);
-    const envelope = hook.body as {
-      event: string;
-      truncated?: boolean;
-      delta: { data: Record<string, unknown> };
-      task: { id: string; title: string; description: string };
-      payload: { name: string; description: string; text_content: string };
-      workspace: string;
+    expect(hook).toMatchObject({ ruleId: s.webhookRule.id, url: HOOK_URL, secret: "s3cret", taskId: s.task.id });
+    expect(Object.keys(hook.body).sort()).toEqual(["delta", "event", "payload", "task", "truncated", "workspace"]);
+    expect(hook.body).toMatchObject({
+      truncated: true,
+      task: { id: s.task.id, title: "Gleap #4521" },
+      payload: { name: "Gleap #4521" },
+      delta: { data: { assigneeId: BLAKE } },
+    });
+    const envelope = hook.body as unknown as {
+      delta: { data: { description: string } };
+      task: { description: string };
+      payload: { description: string; text_content: string };
     };
-    expect(Object.keys(envelope).sort()).toEqual(
-      ["delta", "event", "payload", "task", "truncated", "workspace"].sort()
+    expectTruncated(
+      [
+        envelope.delta.data.description,
+        envelope.task.description,
+        envelope.payload.description,
+        envelope.payload.text_content,
+      ],
+      description
     );
-    expect(envelope.truncated).toBe(true);
-    expect(envelope.task.id).toBe(s.task.id);
-    expect(envelope.task.title).toBe("Gleap #4521");
-    expect(envelope.payload.name).toBe("Gleap #4521");
-    expect(envelope.delta.data.assigneeId).toBe(s.blake.id);
-    // All four copies are cut to the same visible prefix plus the marker.
-    const copies = [
-      envelope.delta.data.description as string,
-      envelope.task.description,
-      envelope.payload.description,
-      envelope.payload.text_content,
-    ];
-    for (const copy of copies) {
-      expect(copy.endsWith(TRUNCATION_MARKER)).toBe(true);
-      const kept = copy.slice(0, -TRUNCATION_MARKER.length);
-      expect(kept.length).toBeGreaterThan(20_000);
-      expect(description.startsWith(kept)).toBe(true);
-    }
-    expect(deliveryFailures(s.db)).toEqual([]);
+    expect(envelope.task.description.length - TRUNCATION_MARKER.length).toBeGreaterThan(20_000);
+    expect(s.deliveryFailures()).toEqual([]);
   });
 
   it("records an ok:false run for a payload that cannot fit even after truncation, and sends the rest", async () => {
-    const s = await assigneeChangeSetup();
+    mute("error");
     // The url is routing, never truncated; a 130KB one can't be made to fit.
-    const hugeUrl = `https://example.com/${"a".repeat(130 * 1024)}`;
-    s.ws.upsertAutomation(
+    const s = await assigneeChangeSetup({ url: `https://example.com/${"a".repeat(130 * 1024)}` });
+    await s.reassign();
+
+    expect(await s.sentRuleIds()).toEqual([s.emailRule.id, "notify:assigned_to_me"].sort());
+    expect(s.deliveryFailures()).toEqual([
       {
-        id: s.webhookRule.id,
-        name: "tell the vendor",
-        enabled: true,
-        scope: s.webhookRule.scope,
-        trigger: { kind: "assignee_changed" },
-        conditions: [],
-        actions: [{ kind: "call_webhook", url: hugeUrl, secret: null }],
+        ruleId: s.webhookRule.id,
+        results: [
+          expect.objectContaining({
+            action: "call_webhook",
+            ok: false,
+            detail: expect.stringMatching(/not sent: payload is \d+ bytes even after truncation/),
+          }),
+        ],
       },
-      s.avery.id
-    );
-    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    try {
-      s.ws.updateTask({ taskId: s.task.id, assigneeId: s.blake.id }, s.avery.id);
-      await s.settle();
-    } finally {
-      errorSpy.mockRestore();
-    }
-
-    expect(s.sendBatch).toHaveBeenCalledTimes(1);
-    await expect(s.sendBatch.mock.results[0]?.value).resolves.toBeUndefined();
-    const kinds = (s.sendBatch.mock.calls[0]?.[0] ?? []).map(
-      (m) => (m.body as { ruleId: string }).ruleId
-    );
-    expect(kinds.sort()).toEqual([s.emailRule.id, "notify:assigned_to_me"].sort());
-
-    const failures = deliveryFailures(s.db);
-    expect(failures.map((f) => f.rule_id)).toEqual([s.webhookRule.id]);
-    const [result] = JSON.parse(failures[0]?.results ?? "[]") as Array<{
-      action: string;
-      ok: boolean;
-      detail: string;
-    }>;
-    expect(result?.action).toBe("call_webhook");
-    expect(result?.ok).toBe(false);
-    expect(result?.detail).toMatch(/not sent: payload is \d+ bytes even after truncation/);
+    ]);
   });
 
   it("records ok:false runs for the automation messages in a chunk sendBatch rejects, not for notifications", async () => {
-    const rejecting = strictSendBatch().mockRejectedValue(new Error("Queue sendBatch failed: 500"));
-    const s = await assigneeChangeSetup(rejecting);
-    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    try {
-      s.ws.updateTask({ taskId: s.task.id, assigneeId: s.blake.id }, s.avery.id);
-      await s.settle();
-    } finally {
-      errorSpy.mockRestore();
-    }
+    mute("error");
+    const s = await assigneeChangeSetup({
+      sendBatch: strictSendBatch().mockRejectedValue(new Error("Queue sendBatch failed: 500")),
+    });
+    await s.reassign();
 
-    const failures = deliveryFailures(s.db);
-    expect(failures.map((f) => f.rule_id).sort()).toEqual(
-      [s.webhookRule.id, s.emailRule.id].sort()
-    );
-    for (const f of failures) {
-      const [result] = JSON.parse(f.results) as Array<{ ok: boolean; detail: string }>;
-      expect(result?.ok).toBe(false);
-      expect(result?.detail).toContain("queue rejected the batch (Queue sendBatch failed: 500)");
-    }
+    const failures = s.deliveryFailures();
     // The notification has no rule to log against.
-    expect(failures.some((f) => f.rule_id.startsWith("notify:"))).toBe(false);
+    expect(failures.map((f) => f.ruleId).sort()).toEqual([s.webhookRule.id, s.emailRule.id].sort());
+    for (const { results } of failures) {
+      expect(results).toEqual([
+        expect.objectContaining({
+          ok: false,
+          detail: expect.stringContaining("queue rejected the batch (Queue sendBatch failed: 500)"),
+        }),
+      ]);
+    }
   });
 });
 
@@ -340,72 +275,51 @@ describe("chunkSideEffects: byte-aware chunking", () => {
   }
 
   it("splits 250 small messages at the 100-message cap", async () => {
-    const { chunkSideEffects } = await import("./index.js");
     const chunks = chunkSideEffects(Array.from({ length: 250 }, (_, i) => email(`m${i}`)));
     expect(chunks.map((c) => c.length)).toEqual([100, 100, 50]);
     await expectQueueAccepts(chunks);
   });
 
   it("budgets batches in UTF-8 bytes, not UTF-16 length", async () => {
-    const { SIDE_EFFECTS_BATCH_BYTES, chunkSideEffects } = await import("./index.js");
     // 35k "é" is 35k UTF-16 units but 70k UTF-8 bytes: only 2 fit per 200KB
     // chunk. Measured by .length, 5 would have been packed into one 350KB call.
-    const big = email("é".repeat(35_000));
-    const chunks = chunkSideEffects(Array.from({ length: 10 }, () => ({ ...big })));
+    const chunks = chunkSideEffects(Array.from({ length: 10 }, () => email("é".repeat(35_000))));
     expect(chunks.map((c) => c.length)).toEqual([2, 2, 2, 2, 2]);
     for (const chunk of chunks) {
-      expect(chunk.reduce((n, m) => n + utf8Bytes(m), 0)).toBeLessThanOrEqual(
-        SIDE_EFFECTS_BATCH_BYTES
-      );
+      expect(chunk.reduce((n, m) => n + utf8Bytes(m), 0)).toBeLessThanOrEqual(SIDE_EFFECTS_BATCH_BYTES);
     }
     await expectQueueAccepts(chunks);
   });
 
   it("truncates an oversized email body to fit instead of attempting it whole", async () => {
-    const { SIDE_EFFECTS_MESSAGE_BYTES, TRUNCATION_MARKER, chunkSideEffects } = await import(
-      "./index.js"
-    );
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
-    try {
-      const oversize = email("x".repeat(200 * 1024));
-      const chunks = chunkSideEffects([email("small-1"), oversize, email("small-2")]);
-      const flat = chunks.flat();
-      // Nothing dropped, order preserved, the big one shrunk to fit.
-      expect(flat.map((m) => m.body.slice(0, 7))).toEqual(["small-1", "xxxxxxx", "small-2"]);
-      const shrunk = flat[1];
-      if (!shrunk) throw new Error("expected the shrunk message");
-      expect(shrunk).not.toBe(oversize);
-      expect(shrunk.body.endsWith(TRUNCATION_MARKER)).toBe(true);
-      expect(shrunk.to).toEqual(["a@example.com"]);
-      expect(utf8Bytes(shrunk)).toBeLessThanOrEqual(SIDE_EFFECTS_MESSAGE_BYTES);
-      expect(warnSpy).toHaveBeenCalledTimes(1);
-      await expectQueueAccepts(chunks);
-    } finally {
-      warnSpy.mockRestore();
-    }
+    const warn = mute("warn");
+    const oversize = email("x".repeat(200 * 1024));
+    const chunks = chunkSideEffects([email("small-1"), oversize, email("small-2")]);
+    const flat = chunks.flat();
+    // Nothing dropped, order preserved, the big one shrunk to fit.
+    expect(flat.map((m) => m.body.slice(0, 7))).toEqual(["small-1", "xxxxxxx", "small-2"]);
+    const shrunk = flat[1]!;
+    expect(shrunk).not.toBe(oversize);
+    expect(shrunk.body.endsWith(TRUNCATION_MARKER)).toBe(true);
+    expect(shrunk.to).toEqual(["a@example.com"]);
+    expect(utf8Bytes(shrunk)).toBeLessThanOrEqual(SIDE_EFFECTS_MESSAGE_BYTES);
+    expect(warn).toHaveBeenCalledTimes(1);
+    await expectQueueAccepts(chunks);
   });
 
   it("leaves out a payload that can't be fitted and reports it to onUndeliverable", async () => {
-    const { chunkSideEffects } = await import("./index.js");
-    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    try {
-      // Recipients are routing and never truncated: 6,000 of them can't fit.
-      const recipients = Array.from({ length: 6_000 }, (_, i) => `person-${i}@example.com`);
-      const unfittable = email("hi", recipients);
-      const undeliverable: Array<{ payload: unknown; bytes: number }> = [];
-      const chunks = chunkSideEffects(
-        [email("small-1"), unfittable, email("small-2")],
-        (payload, bytes) => undeliverable.push({ payload, bytes })
-      );
-      expect(chunks.flat().map((m) => m.body)).toEqual(["small-1", "small-2"]);
-      expect(undeliverable).toHaveLength(1);
-      expect(undeliverable[0]?.payload).toBe(unfittable);
-      expect(undeliverable[0]?.bytes).toBeGreaterThan(QUEUE_MESSAGE_LIMIT);
-      expect(errorSpy).toHaveBeenCalledTimes(1);
-      await expectQueueAccepts(chunks);
-    } finally {
-      errorSpy.mockRestore();
-    }
+    const error = mute("error");
+    // Recipients are routing and never truncated: 6,000 of them can't fit.
+    const unfittable = email("hi", Array.from({ length: 6_000 }, (_, i) => `person-${i}@example.com`));
+    const onUndeliverable = vi.fn();
+    const chunks = chunkSideEffects([email("small-1"), unfittable, email("small-2")], onUndeliverable);
+    expect(chunks.flat().map((m) => m.body)).toEqual(["small-1", "small-2"]);
+    expect(onUndeliverable).toHaveBeenCalledTimes(1);
+    const [payload, bytes] = onUndeliverable.mock.calls[0]!;
+    expect(payload).toBe(unfittable);
+    expect(bytes).toBeGreaterThan(QUEUE_MESSAGE_LIMIT);
+    expect(error).toHaveBeenCalledTimes(1);
+    await expectQueueAccepts(chunks);
   });
 });
 
@@ -414,10 +328,9 @@ describe("fitSideEffect", () => {
   // (2 bytes), newlines/tabs (2), other control chars (6), 2- and 3-byte
   // UTF-8, and astral-plane emoji (4).
   const nasty = 'a"b\\c\nd\te\u0001fé→🐛 ';
-  const description = nasty.repeat(Math.ceil(40_000 / nasty.length));
-  const webhook = {
+  const webhook = (description: string) => ({
     kind: "webhook" as const,
-    url: "https://example.com/hook",
+    url: HOOK_URL,
     secret: "s3cret",
     ruleId: "ar_1",
     taskId: "tk_1",
@@ -436,22 +349,20 @@ describe("fitSideEffect", () => {
       payload: { id: "tk_1", name: "Bug", description, text_content: description },
       workspace: "flow.example.com",
     },
-  };
-
-  it("returns a payload under the budget unchanged", async () => {
-    const { fitSideEffect } = await import("./index.js");
-    const small = { ...webhook, body: { ...webhook.body, task: null, payload: null } };
-    const fitted = fitSideEffect({ ...small, body: { ...small.body, delta: { ...small.body.delta, data: null } } });
-    expect(fitted.payload).not.toBeNull();
-    expect(fitted.payload?.body).not.toHaveProperty("truncated");
   });
 
-  it("cuts every copy to one shared cap that fills the budget, and the result round-trips as JSON", async () => {
-    const { SIDE_EFFECTS_MESSAGE_BYTES, TRUNCATION_MARKER, fitSideEffect, sideEffectBytes } =
-      await import("./index.js");
-    expect(sideEffectBytes(webhook)).toBeGreaterThan(QUEUE_MESSAGE_LIMIT);
+  it("returns a payload under the budget unchanged", () => {
+    const small = webhook("short");
+    expect(fitSideEffect(small).payload).toBe(small);
+    expect(small).toEqual(webhook("short"));
+  });
 
-    const { payload, bytes } = fitSideEffect(webhook);
+  it("cuts every copy to one shared cap that fills the budget, and the result round-trips as JSON", () => {
+    const description = nasty.repeat(Math.ceil(40_000 / nasty.length));
+    const original = webhook(description);
+    expect(sideEffectBytes(original)).toBeGreaterThan(QUEUE_MESSAGE_LIMIT);
+
+    const { payload, bytes } = fitSideEffect(original);
     if (payload === null) throw new Error("expected the webhook to be fitted");
     expect(bytes).toBe(utf8Bytes(payload));
     expect(bytes).toBeLessThanOrEqual(SIDE_EFFECTS_MESSAGE_BYTES);
@@ -459,68 +370,38 @@ describe("fitSideEffect", () => {
     expect(bytes).toBeGreaterThan(SIDE_EFFECTS_MESSAGE_BYTES - 64);
     expect(JSON.parse(JSON.stringify(payload))).toEqual(payload);
 
-    const body = payload.body as typeof webhook.body & { truncated?: boolean };
-    expect(body.truncated).toBe(true);
-    const copies = [
-      body.delta.data.description,
-      body.task.description,
-      body.payload.description,
-      body.payload.text_content,
-    ];
-    for (const copy of copies) {
-      expect(copy.endsWith(TRUNCATION_MARKER)).toBe(true);
-      expect(description.startsWith(copy.slice(0, -TRUNCATION_MARKER.length))).toBe(true);
-      // Never split inside a surrogate pair.
-      expect(/[\uD800-\uDBFF]$/.test(copy.slice(0, -TRUNCATION_MARKER.length))).toBe(false);
-    }
-    expect(new Set(copies).size).toBe(1);
+    const { delta, task, payload: legacy } = payload.body;
+    expectTruncated([delta.data.description, task.description, legacy.description, legacy.text_content], description);
     // Short fields and routing survive intact; the original is not mutated.
-    expect(body.task.title).toBe("Bug");
-    expect(body.task.tags).toEqual(["gleap"]);
-    expect(payload.url).toBe(webhook.url);
-    expect(payload.secret).toBe(webhook.secret);
-    expect(webhook.body.task.description).toBe(description);
+    expect(payload).toMatchObject({
+      url: HOOK_URL,
+      secret: "s3cret",
+      body: { truncated: true, task: { title: "Bug", tags: ["gleap"] } },
+    });
+    expect(original).toEqual(webhook(description));
   });
 });
 
 describe("recordDeliveryFailure", () => {
-  let ws: Awaited<ReturnType<typeof freshWorkspace>>["ws"];
+  let ws: ReturnType<typeof freshWorkspace>["ws"];
 
-  beforeEach(async () => {
-    ({ ws } = await freshWorkspace());
+  beforeEach(() => {
+    ({ ws } = freshWorkspace());
   });
 
-  it("appends an ok:false automation_runs row", () => {
-    const result = ws.recordDeliveryFailure({
-      ruleId: "ar_1",
-      taskId: "tk_1",
-      kind: "webhook",
-      detail: "webhook https://example.com returned 410: gone",
-    });
-    expect(result).toEqual({ ok: true });
-
-    const runs = ws.listAutomationRuns({ ruleId: "ar_1", taskId: "tk_1" });
-    expect(runs).toHaveLength(1);
-    expect(runs[0]?.trigger).toBe("delivery_failure");
-    expect(runs[0]?.results).toEqual([
-      {
-        action: "call_webhook",
-        ok: false,
-        dryRun: false,
-        detail: "webhook https://example.com returned 410: gone",
-      },
+  it.each([
+    ["webhook", "call_webhook"],
+    ["email", "send_email"],
+  ] as const)("appends an ok:false automation_runs row for a failed %s, recorded as %s", (kind, action) => {
+    const subject = { ruleId: "ar_1", taskId: "tk_1" };
+    const detail = "https://example.com returned 410: gone";
+    expect(ws.recordDeliveryFailure({ ...subject, kind, detail })).toEqual({ ok: true });
+    expect(ws.listAutomationRuns(subject)).toEqual([
+      expect.objectContaining({
+        trigger: "delivery_failure",
+        results: [{ action, ok: false, dryRun: false, detail }],
+      }),
     ]);
-  });
-
-  it("distinguishes email failures in the recorded action name", () => {
-    ws.recordDeliveryFailure({
-      ruleId: "ar_2",
-      taskId: "tk_2",
-      kind: "email",
-      detail: "SEND_EMAIL binding missing",
-    });
-    const runs = ws.listAutomationRuns({ ruleId: "ar_2", taskId: "tk_2" });
-    expect(runs[0]?.results[0]?.action).toBe("send_email");
   });
 
   it("never throws even if the underlying write fails", () => {

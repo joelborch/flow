@@ -1,40 +1,32 @@
 // @vitest-environment happy-dom
-import { render } from "preact";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { Markdown, inline, safeUrl } from "./markdown.js";
+import { describe, expect, it } from "vitest";
+import { mountEach, root, show } from "../shell/testkit.js";
+import { Markdown, safeUrl } from "./markdown.js";
 
-let root: HTMLDivElement;
+mountEach();
 
-beforeEach(() => {
-  root = document.createElement("div");
-  document.body.append(root);
-});
-
-afterEach(() => {
-  render(null, root);
-  root.remove();
-});
-
-describe("safeUrl", () => {
-  it("allows http(s), mailto, relative paths, and normalizes bare emails", () => {
-    expect(safeUrl("https://example.com/a?b=1")).toBe("https://example.com/a?b=1");
-    expect(safeUrl("mailto:team@example.com")).toBe("mailto:team@example.com");
-    expect(safeUrl("/tasks/123")).toBe("/tasks/123");
-    expect(safeUrl("#section")).toBe("#section");
-    expect(safeUrl("./guide")).toBe("./guide");
-    expect(safeUrl("user+tag@example.co")).toBe("mailto:user+tag@example.co");
-  });
-
-  it("blocks javascript, control-character obfuscation, data, and vbscript schemes", () => {
-    expect(safeUrl(undefined)).toBeUndefined();
-    expect(safeUrl("javascript:alert(1)")).toBeUndefined();
-    expect(safeUrl("java\nscript:alert(1)")).toBeUndefined();
-    expect(safeUrl("data:text/html,<script>alert(1)</script>")).toBeUndefined();
-    expect(safeUrl("vbscript:msgbox(1)")).toBeUndefined();
-  });
+it.each([
+  ["https://example.com/a?b=1", "https://example.com/a?b=1"],
+  ["mailto:team@example.com", "mailto:team@example.com"],
+  ["/tasks/123", "/tasks/123"],
+  ["#section", "#section"],
+  ["./guide", "./guide"],
+  // A bare email is normalized.
+  ["user+tag@example.co", "mailto:user+tag@example.co"],
+  // Everything else is blocked, control-character obfuscation included.
+  [undefined, undefined],
+  ["javascript:alert(1)", undefined],
+  ["java\nscript:alert(1)", undefined],
+  ["data:text/html,<script>alert(1)</script>", undefined],
+  ["vbscript:msgbox(1)", undefined],
+])("safeUrl(%j) is %j", (raw, url) => {
+  expect(safeUrl(raw)).toBe(url);
 });
 
 describe("Markdown renderer", () => {
+  const text = (selector: string) => root.querySelector(selector)?.textContent;
+  const texts = (selector: string) => Array.from(root.querySelectorAll(selector), (el) => el.textContent);
+
   it("renders headings h1-h4, horizontal rules, fences, and blockquotes with lazy continuation", () => {
     const src = [
       "# Heading One",
@@ -52,16 +44,16 @@ describe("Markdown renderer", () => {
       "lazy continuation",
     ].join("\n");
 
-    render(<Markdown source={src} />, root);
+    show(<Markdown source={src} />);
 
-    expect(root.querySelector("h1")?.textContent).toBe("Heading One");
-    expect(root.querySelector("h2")?.textContent).toBe("Heading Two");
-    expect(root.querySelector("h3")?.textContent).toBe("Heading Three");
-    expect(root.querySelector("h4 strong")?.textContent).toBe("Four");
+    expect(text("h1")).toBe("Heading One");
+    expect(text("h2")).toBe("Heading Two");
+    expect(text("h3")).toBe("Heading Three");
+    expect(text("h4 strong")).toBe("Four");
     expect(root.querySelector("hr")).not.toBeNull();
-    expect(root.querySelector("pre span")?.textContent).toBe("ts");
-    expect(root.querySelector("pre code")?.textContent).toBe("const x = 1;");
-    expect(root.querySelector("blockquote p")?.textContent).toBe("First line lazy continuation");
+    expect(text("pre span")).toBe("ts");
+    expect(text("pre code")).toBe("const x = 1;");
+    expect(text("blockquote p")).toBe("First line lazy continuation");
   });
 
   it("renders tables padded/truncated to header width and distinguishes list types", () => {
@@ -83,39 +75,33 @@ describe("Markdown renderer", () => {
       "- [ ] Open item",
     ].join("\n");
 
-    render(<Markdown source={src} />, root);
+    show(<Markdown source={src} />);
 
-    const rows = root.querySelectorAll("tbody tr");
-    expect(rows.length).toBe(2);
-    expect(Array.from(rows[0]!.querySelectorAll("td")).map((td) => td.textContent)).toEqual(["1", ""]);
-    expect(Array.from(rows[1]!.querySelectorAll("td")).map((td) => td.textContent)).toEqual(["2", "3"]);
+    expect(root.querySelectorAll("tbody tr").length).toBe(2);
+    expect(texts("tbody tr:first-child td")).toEqual(["1", ""]);
+    expect(texts("tbody tr:last-child td")).toEqual(["2", "3"]);
 
-    const ol = root.querySelector("ol");
-    expect(ol?.getAttribute("start")).toBe("3");
+    expect(root.querySelector("ol")?.getAttribute("start")).toBe("3");
     expect(root.querySelectorAll("ul").length).toBe(3);
     expect(root.querySelectorAll("ul li span.line-through").length).toBe(1);
   });
 
-  it("handles inline formatting, escapes, hard breaks, bare URL punctuation, and noLinks", () => {
+  it("handles inline formatting, escapes, hard breaks, bare URL punctuation, and links in link labels", () => {
     const src = "See ` code ` **b** *i* ~~s~~ foo\\_bar https://example.com/a, then  \nnext line and [bad](javascript:x)";
-    render(<Markdown source={src} />, root);
+    show(<Markdown source={src} />);
 
-    expect(root.querySelector("code")?.textContent).toBe("code");
-    expect(root.querySelector("strong")?.textContent).toBe("b");
-    expect(root.querySelector("em")?.textContent).toBe("i");
-    expect(root.querySelector("s")?.textContent).toBe("s");
+    expect(text("code")).toBe("code");
+    expect(text("strong")).toBe("b");
+    expect(text("em")).toBe("i");
+    expect(text("s")).toBe("s");
     expect(root.querySelector("br")).not.toBeNull();
     expect(root.textContent).toContain("foo_bar");
 
-    const anchors = root.querySelectorAll("a");
-    expect(anchors.length).toBe(1);
-    expect(anchors[0]?.getAttribute("href")).toBe("https://example.com/a");
+    const links = () => Array.from(root.querySelectorAll("a"), (a) => [a.getAttribute("href"), a.textContent]);
+    expect(links()).toEqual([["https://example.com/a", "https://example.com/a"]]);
     expect(root.textContent).toContain(", then");
 
-    render(<div>{inline("[https://inner.test](https://outer.test)", "k")}</div>, root);
-    const links = root.querySelectorAll("a");
-    expect(links.length).toBe(1);
-    expect(links[0]?.getAttribute("href")).toBe("https://outer.test");
-    expect(links[0]?.textContent).toBe("https://inner.test");
+    show(<Markdown source="[https://inner.test](https://outer.test)" />);
+    expect(links()).toEqual([["https://outer.test", "https://inner.test"]]);
   });
 });

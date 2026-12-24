@@ -7,7 +7,7 @@ import { contentDisposition, mimeEssence, sanitizeFilename } from "../routes/att
 import { clip, MAX_ATTACHMENTS } from "./content.js";
 
 /** Inline images the HTML references by `cid:` and smaller than this are signature logos, not files. */
-export const INLINE_IMAGE_SKIP_BYTES = 15 * 1024;
+const INLINE_IMAGE_SKIP_BYTES = 15 * 1024;
 
 const UPLOAD_CONCURRENCY = 4;
 /** R2's `delete(keys[])` takes at most 1,000 keys per call. */
@@ -39,22 +39,12 @@ export function attachmentFilename(raw: string | null | undefined, n: number, mi
   return `attachment-${n}${MIME_EXTENSIONS.get(mimeType) ?? ".bin"}`;
 }
 
-/**
- * The task id isn't known until the DO routes the message, so email uploads
- * live under their own namespace keyed by the message instead of `at/<taskId>/`.
- * Nothing reads the key's shape: every consumer uses the exact `r2Key` stored
- * on the attachment row.
- */
-export function emailAttachmentKey(messageHash: string, attachmentId: string, filename: string): string {
-  return `email/${messageHash}/${attachmentId}/${sanitizeFilename(filename)}`;
-}
-
 function contentBytes(content: ArrayBuffer | Uint8Array | string): Uint8Array {
   if (typeof content === "string") return new TextEncoder().encode(content);
   return content instanceof Uint8Array ? content : new Uint8Array(content);
 }
 
-export type PlannedUpload = EmailIngestAttachment & { bytes: Uint8Array };
+type PlannedUpload = EmailIngestAttachment & { bytes: Uint8Array };
 type MailPart = Email["attachments"][number];
 
 export interface AttachmentPlan {
@@ -103,7 +93,11 @@ export function planAttachments(parsed: Pick<Email, "attachments" | "html">, mes
     const attachmentId = id(ID_PREFIX.attachment);
     return {
       id: attachmentId,
-      r2Key: emailAttachmentKey(messageHash, attachmentId, filename),
+      // The task id isn't known until the DO routes the message, so email uploads
+      // live under their own namespace keyed by the message instead of
+      // `at/<taskId>/`. Nothing reads the key's shape: every consumer uses the
+      // exact `r2Key` stored on the attachment row.
+      r2Key: `email/${messageHash}/${attachmentId}/${sanitizeFilename(filename)}`,
       filename,
       size: bytes.byteLength,
       mimeType,

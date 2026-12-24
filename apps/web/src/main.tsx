@@ -7,11 +7,11 @@ import { DEMO, DEMO_EMBED, DEPLOY_URL, REPO_URL } from "./lib/demo.js";
 import { setupNeeded } from "./lib/setup.js";
 import { dismissToast, toasts, undoLast } from "./lib/toast.js";
 import { settingsOpen } from "./settings/route.js";
-import Shell, { activeListId } from "./shell/index.js";
+import { listById, taskById } from "./shell/data.js";
+import Shell from "./shell/index.js";
+import { isTypingElement } from "./shell/quick-add.js";
 import { SetupScreen } from "./shell/SetupScreen.js";
-import {
-  bootDemo, connect, firstList, hydrate, hydrated, listById, me, tasks,
-} from "./store/index.js";
+import { bootDemo, connect, firstList, hydrate, hydrated, me } from "./store/index.js";
 import "./styles.css";
 
 // --- cached boot -----------------------------------------------------------
@@ -43,9 +43,7 @@ export function Toasts() {
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key.toLowerCase() !== "z" || !(ev.metaKey || ev.ctrlKey) || ev.shiftKey || ev.altKey) return;
-      const el = ev.target as HTMLElement | null;
-      const tag = el?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el?.isContentEditable === true) return;
+      if (isTypingElement(ev.target)) return;
       if (undoLast()) ev.preventDefault();
     };
     window.addEventListener("keydown", onKey);
@@ -117,9 +115,6 @@ function App() {
 
   const fallbackList = firstList.value;
   const routed = routeListId.value;
-  // The shell's view signal wins: it returns null while My Work is up, and
-  // the URL's list id otherwise.
-  const shellList = activeListId.value;
 
   // Default route: My Work. /settings and /my-work carry no list id and are
   // legitimate destinations, so they opt out of the redirect — otherwise a
@@ -131,10 +126,8 @@ function App() {
   // snapshot we land on its own board rather than an arbitrary first list.
   const inSettings = settingsOpen.value;
   const deepTaskId = routeTaskId.value;
-  const deepTaskListId = deepTaskId ? (tasks.value.get(deepTaskId)?.listId ?? null) : null;
-  const deepTaskSpaceId = deepTaskListId
-    ? (listById.value.get(deepTaskListId)?.spaceId ?? null)
-    : null;
+  const deepTaskListId = taskById(deepTaskId)?.listId;
+  const deepTaskSpaceId = listById(deepTaskListId)?.spaceId;
   const onMyWork = route.value.myWork;
   useEffect(() => {
     if (routed || inSettings || onMyWork) return;
@@ -152,7 +145,7 @@ function App() {
   // A fresh deploy with no sign-in configured: the steps, not an empty board.
   if (setupNeeded.value) return <SetupScreen />;
 
-  const listId = shellList ?? routed ?? fallbackList?.id ?? null;
+  const listId = routed ?? fallbackList?.id ?? null;
 
   const content = listId ? (
     <Board listId={listId} />

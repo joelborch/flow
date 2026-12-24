@@ -10,11 +10,12 @@
 // index.html sets the attribute from localStorage before the first paint, so a
 // dark-mode reload never flashes white. This module is the same logic in the
 // app, plus a signal so the toggle and the settings strip stay in sync.
-import { computed, signal, type ReadonlySignal, type Signal } from "@preact/signals";
+import { computed, signal } from "@preact/signals";
+import { readStored, writeStored } from "./storage.js";
 
-export type ThemePref = "system" | "light" | "dark";
+type ThemePref = "system" | "light" | "dark";
 
-export const THEME_KEY = "flow.theme";
+const THEME_KEY = "flow.theme";
 export const THEME_PREFS: ThemePref[] = ["system", "light", "dark"];
 
 export const THEME_LABEL: Record<ThemePref, string> = {
@@ -23,43 +24,25 @@ export const THEME_LABEL: Record<ThemePref, string> = {
   dark: "Dark",
 };
 
-function isPref(v: unknown): v is ThemePref {
-  return v === "system" || v === "light" || v === "dark";
-}
-
-function stored(): ThemePref {
-  try {
-    const raw = localStorage.getItem(THEME_KEY);
-    return isPref(raw) ? raw : "system";
-  } catch {
-    return "system";
-  }
-}
-
 /** The OS preference, kept live so "System" relabels when the OS flips. */
-const osDark: Signal<boolean> = signal(
-  typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches
+const osQuery = matchMedia("(prefers-color-scheme: dark)");
+const osDark = signal(osQuery.matches);
+osQuery.addEventListener("change", () => {
+  osDark.value = osQuery.matches;
+});
+
+export const themePref = signal<ThemePref>(
+  THEME_PREFS.find((pref) => pref === readStored("localStorage", THEME_KEY)) ?? "system"
 );
 
-if (typeof matchMedia === "function") {
-  const mq = matchMedia("(prefers-color-scheme: dark)");
-  const sync = (): void => {
-    osDark.value = mq.matches;
-  };
-  // Safari <14 only has the deprecated form; both are cheap to try.
-  if (typeof mq.addEventListener === "function") mq.addEventListener("change", sync);
-  else mq.addListener(sync);
-}
-
-export const themePref: Signal<ThemePref> = signal(stored());
-
 /** What is actually on screen right now. */
-export const isDark: ReadonlySignal<boolean> = computed(() =>
+export const isDark = computed(() =>
   themePref.value === "system" ? osDark.value : themePref.value === "dark"
 );
 
-function paint(pref: ThemePref): void {
-  if (typeof document === "undefined") return;
+/** Assert the preference on <html>, in case the inline script was skipped. */
+export function initTheme(): void {
+  const pref = themePref.value;
   const root = document.documentElement;
   if (pref === "system") root.removeAttribute("data-theme");
   else root.setAttribute("data-theme", pref);
@@ -67,13 +50,8 @@ function paint(pref: ThemePref): void {
 
 export function setTheme(pref: ThemePref): void {
   themePref.value = pref;
-  paint(pref);
-  try {
-    if (pref === "system") localStorage.removeItem(THEME_KEY);
-    else localStorage.setItem(THEME_KEY, pref);
-  } catch {
-    /* private mode — the choice still holds for this page */
-  }
+  initTheme();
+  writeStored("localStorage", THEME_KEY, pref === "system" ? null : pref);
 }
 
 /**
@@ -83,9 +61,4 @@ export function setTheme(pref: ThemePref): void {
  */
 export function toggleDark(): void {
   setTheme(isDark.value ? "light" : "dark");
-}
-
-/** Re-assert the stored preference in case the inline script was skipped. */
-export function initTheme(): void {
-  paint(themePref.value);
 }

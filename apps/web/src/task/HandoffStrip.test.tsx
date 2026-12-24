@@ -1,8 +1,7 @@
 // @vitest-environment happy-dom
 import { act } from "preact/test-utils";
-import { render } from "preact";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Handoff, List, Task, User } from "@flow/shared";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { Handoff, Task, User } from "@flow/shared";
 
 vi.mock("../lib/api.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../lib/api.js")>();
@@ -16,32 +15,16 @@ vi.mock("../shell/nav.js", async (importOriginal) => {
 import { api, ApiError } from "../lib/api.js";
 import { toasts } from "../lib/toast.js";
 import { openTask } from "../shell/nav.js";
-import { flush, lists, me, putTask, resetIndexes, tasks, users, type StoreTask } from "../store/state.js";
+import { BLAKE, fakeList, fakeTask, fakeUser, mountEach, root, show } from "../shell/testkit.js";
+import { flush, lists, me, putTask, tasks, users, type StoreTask } from "../store/state.js";
 import { HandoffStrip, handoffStatesFor } from "./HandoffStrip.js";
 
 const DAY = 86_400_000;
 
-function user(id: string, name: string, role: User["role"] = "member"): User {
-  return { id, email: `${id}@example.com`, name, role, deactivated: false, createdAt: 0 };
-}
-const MARA = user("us_mara", "Mara Whitfield"); // requester
-const BLAKE = user("us_blake", "Blake Rivers"); // recipient
-const ANA = user("us_ana", "Ana Prieto", "admin");
-const DEVON = user("us_dev", "Devon Cruz");
-
-const LIST: List = {
-  id: "ls_1",
-  spaceId: "sp_1",
-  name: "Website",
-  position: 0,
-  archived: false,
-  inboundToken: null,
-  createdAt: 0,
-  statuses: [
-    { id: "st_open", name: "To Do", color: "#777", type: "open", position: 0 },
-    { id: "st_done", name: "Done", color: "#0a0", type: "closed", position: 1 },
-  ],
-};
+// Blake is the recipient: `fakeTask` is assigned to them.
+const MARA = fakeUser("us_mara", "Mara Whitfield", "member"); // requester
+const ANA = fakeUser("us_ana", "Ana Prieto", "admin");
+const DEVON = fakeUser("us_dev", "Devon Cruz", "member");
 
 const HANDOFF: Handoff = {
   requestedBy: MARA.id,
@@ -51,27 +34,8 @@ const HANDOFF: Handoff = {
   stateChangedAt: 1,
 };
 
-function task(id: string, patch: Partial<StoreTask> = {}): StoreTask {
-  return {
-    id,
-    listId: LIST.id,
-    title: `Task ${id}`,
-    statusId: "st_open",
-    assigneeId: BLAKE.id,
-    assignedBy: MARA.id,
-    assignedAt: 1,
-    waitingOn: null,
-    priority: null,
-    dueDate: null,
-    snoozedUntil: null,
-    blockedNote: null,
-    tags: ["handoff"],
-    position: 0,
-    createdAt: 1,
-    updatedAt: 1,
-    handoff: null,
-    ...patch,
-  };
+function task(over: Partial<StoreTask> = {}): StoreTask {
+  return fakeTask({ id: "tk_h", title: "Task tk_h", handoff: HANDOFF, ...over });
 }
 
 /** Reads the task from the store, as the panel does, so optimistic edits show. */
@@ -80,60 +44,48 @@ function Harness({ id }: { id: string }) {
   return t ? <HandoffStrip task={t} /> : null;
 }
 
-let root: HTMLDivElement;
-
 function mount(t: StoreTask, viewer: User): void {
   putTask(t);
   flush();
   me.value = viewer;
-  act(() => render(<Harness id={t.id} />, root));
+  show(<Harness id={t.id} />);
 }
 
 function trigger(): HTMLButtonElement | null {
   return root.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]');
 }
 
-function menuLabels(): string[] {
+function openMenu(): HTMLButtonElement[] {
   act(() => trigger()!.click());
-  return Array.from(root.querySelectorAll('[role="menuitem"]')).map((el) => el.textContent?.trim() ?? "");
+  return Array.from(root.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
 }
 
+const label = (el: Element) => el.textContent?.trim();
+
+mountEach();
+
 beforeEach(() => {
-  root = document.createElement("div");
-  document.body.append(root);
-  resetIndexes();
-  lists.value = [LIST];
+  lists.value = [fakeList()];
   users.value = [MARA, BLAKE, ANA, DEVON];
-  putTask(task("tk_ctx", { title: "Homepage redesign brief", handoff: null }));
+  putTask(fakeTask({ id: "tk_ctx", title: "Homepage redesign brief" }));
   flush();
   vi.mocked(api.replyHandoff).mockReset();
   vi.mocked(openTask).mockReset();
   toasts.value = [];
 });
 
-afterEach(() => {
-  act(() => render(null, root));
-  root.remove();
-  resetIndexes();
-  flush();
-  lists.value = [];
-  users.value = [];
-  me.value = null;
-});
-
 describe("HandoffStrip", () => {
   it("renders nothing for an ordinary task, or one from a pre-handoff boot cache", () => {
-    mount(task("tk_plain"), BLAKE);
+    mount(task({ handoff: null }), BLAKE);
     expect(root.innerHTML).toBe("");
 
-    const cached = task("tk_cached");
-    delete (cached as Partial<StoreTask>).handoff;
-    mount(cached, BLAKE);
+    const { handoff: _handoff, ...cached } = task({ id: "tk_cached" });
+    mount(cached as StoreTask, BLAKE);
     expect(root.innerHTML).toBe("");
   });
 
   it("shows who asked, who it's for, when it's needed, the state, return and context", () => {
-    mount(task("tk_h", { handoff: HANDOFF, dueDate: Date.now() + DAY }), DEVON);
+    mount(task({ dueDate: Date.now() + DAY }), DEVON);
     const text = root.textContent ?? "";
     expect(text).toContain("From Mara Whitfield (via agent)");
     expect(text).toContain("Blake Rivers");
@@ -148,10 +100,7 @@ describe("HandoffStrip", () => {
   });
 
   it("says Unassigned and leaves out what the handoff doesn't carry", () => {
-    mount(
-      task("tk_h", { assigneeId: null, handoff: { ...HANDOFF, returnFormat: null, contextTaskIds: [] } }),
-      DEVON
-    );
+    mount(task({ assigneeId: null, handoff: { ...HANDOFF, returnFormat: null, contextTaskIds: [] } }), DEVON);
     const text = root.textContent ?? "";
     expect(text).toContain("Unassigned");
     expect(text).not.toContain("needs by");
@@ -159,48 +108,36 @@ describe("HandoffStrip", () => {
     expect(text).not.toContain("Context:");
   });
 
-  it("offers every state to the recipient", () => {
-    mount(task("tk_h", { handoff: HANDOFF }), BLAKE);
+  it.each([
+    { who: "the recipient", viewer: BLAKE, moves: ["Requested", "Working", "Needs input", "Done", "Declined"] },
+    { who: "an admin who is neither party", viewer: ANA, moves: ["Requested", "Working", "Needs input", "Done", "Declined"] },
+    { who: "the requester", viewer: MARA, moves: ["Decline"] },
+  ])("offers $who $moves", ({ viewer, moves }) => {
+    mount(task(), viewer);
     expect(trigger()?.getAttribute("aria-label")).toBe("Handoff state: Working");
-    expect(menuLabels()).toEqual(["Requested", "Working", "Needs input", "Done", "Declined"]);
-  });
-
-  it("offers every state to an admin who is neither party", () => {
-    mount(task("tk_h", { handoff: HANDOFF }), ANA);
-    expect(menuLabels()).toEqual(["Requested", "Working", "Needs input", "Done", "Declined"]);
-  });
-
-  it("offers the requester only Decline", () => {
-    mount(task("tk_h", { handoff: HANDOFF }), MARA);
-    expect(menuLabels()).toEqual(["Decline"]);
+    expect(openMenu().map(label)).toEqual(moves);
   });
 
   it("shows everyone else a read-only pill", () => {
-    mount(task("tk_h", { handoff: HANDOFF }), DEVON);
+    mount(task(), DEVON);
     expect(trigger()).toBeNull();
     expect(root.textContent).toContain("Handoff state: Working");
   });
 
   it("gives a requester nothing to do once the handoff is finished", () => {
-    const declined = task("tk_h", { handoff: { ...HANDOFF, state: "declined" } });
-    const done = task("tk_h", { handoff: { ...HANDOFF, state: "done" } });
+    const declined = task({ handoff: { ...HANDOFF, state: "declined" } });
+    const done = task({ handoff: { ...HANDOFF, state: "done" } });
     expect(handoffStatesFor(declined, MARA)).toEqual([]);
     expect(handoffStatesFor(done, MARA)).toEqual([]);
     expect(handoffStatesFor(declined, BLAKE)).toHaveLength(5);
-    expect(handoffStatesFor(task("tk_plain"), BLAKE)).toEqual([]);
+    expect(handoffStatesFor(task({ handoff: null }), BLAKE)).toEqual([]);
   });
 
   it("sends the chosen state and keeps the server's answer", async () => {
-    const answer = { ...task("tk_h"), handoff: { ...HANDOFF, state: "done" as const, stateChangedAt: 2 } };
-    vi.mocked(api.replyHandoff).mockResolvedValue({
-      task: { ...answer, statusId: "st_done" } as unknown as Task,
-      comment: null,
-    });
-    mount(task("tk_h", { handoff: HANDOFF }), BLAKE);
-    menuLabels();
-    const done = Array.from(root.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find(
-      (b) => b.textContent?.trim() === "Done"
-    )!;
+    const answer = task({ statusId: "st_done", handoff: { ...HANDOFF, state: "done", stateChangedAt: 2 } });
+    vi.mocked(api.replyHandoff).mockResolvedValue({ task: answer as Task, comment: null });
+    mount(task(), BLAKE);
+    const done = openMenu().find((item) => label(item) === "Done")!;
     await act(async () => done.click());
 
     expect(api.replyHandoff).toHaveBeenCalledWith("tk_h", { state: "done" });
@@ -210,9 +147,9 @@ describe("HandoffStrip", () => {
 
   it("rolls back and toasts when the server refuses", async () => {
     vi.mocked(api.replyHandoff).mockRejectedValue(new ApiError(403, "Only the recipient can do that"));
-    mount(task("tk_h", { handoff: HANDOFF }), MARA);
-    menuLabels();
-    await act(async () => root.querySelector<HTMLButtonElement>('[role="menuitem"]')!.click());
+    mount(task(), MARA);
+    const [decline] = openMenu();
+    await act(async () => decline!.click());
 
     expect(api.replyHandoff).toHaveBeenCalledWith("tk_h", { state: "declined" });
     await vi.waitFor(() => expect(toasts.value.map((t) => t.kind)).toEqual(["error"]));

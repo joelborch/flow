@@ -1,10 +1,10 @@
 import { Hono } from "hono";
 import { z } from "zod";
-import { CreateListInput, Id } from "@flow/shared";
-import { requireAdmin, requireAuth } from "../auth.js";
-import { workspace } from "../do.js";
+import { CreateListInput, Id, type List } from "@flow/shared";
+import { isAdminRole, requireAdmin, requireAuth } from "../auth.js";
+import { workspace, type WorkspaceApi } from "../do.js";
 import type { AppEnv } from "../env.js";
-import { notFound, parseOrThrow, readJson } from "../errors.js";
+import { idParam, notFound, readInput } from "../errors.js";
 
 export const listRoutes = new Hono<AppEnv>();
 
@@ -23,6 +23,22 @@ const UpdateListBody = z.object({
   inboundToken: z.union([z.literal("rotate"), z.null()]).optional(),
 });
 
+/**
+ * The DO already nulls inboundToken on every snapshot list; dropping the key
+ * outright keeps the response free of a credential-named field.
+ */
+export function withoutInboundToken({ inboundToken: _, ...list }: List): Omit<List, "inboundToken"> {
+  return list;
+}
+
+/**
+ * The list's intake token, null when intake is off. Snapshots never carry it,
+ * so this is the dedicated secret read.
+ */
+async function readInboundToken(ws: WorkspaceApi, listId: string): Promise<string | null> {
+  return (await ws.getListWithSecrets(listId))?.inboundToken ?? null;
+}
+
 listRoutes.get("/lists", async (c) => {
   const auth = requireAuth(c);
   const spaceId = c.req.query("spaceId");
@@ -30,34 +46,30 @@ listRoutes.get("/lists", async (c) => {
   // never appear, so no extra check is needed here.
   const snapshot = await workspace(c.env).getSnapshot(auth.user.id);
   const lists = spaceId ? snapshot.lists.filter((l) => l.spaceId === spaceId) : snapshot.lists;
-  // The DO already nulls inboundToken on every snapshot list; dropping the key
-  // outright keeps the collection shape free of a credential-named field.
-  return c.json({ lists: lists.map(({ inboundToken, ...rest }) => rest) });
+  return c.json({ lists: lists.map(withoutInboundToken) });
 });
 
 listRoutes.get("/lists/:listId", async (c) => {
   const auth = requireAuth(c);
-  const listId = parseOrThrow(Id, c.req.param("listId"), "listId");
+  const listId = idParam(c, "listId");
   const ws = workspace(c.env);
   const snapshot = await ws.getSnapshot(auth.user.id);
   const list = snapshot.lists.find((l) => l.id === listId);
   if (!list) throw notFound(`no list ${listId}`);
 
-  // The snapshot's inboundToken is always null now, so both "is intake on?" and
-  // the admin-only plaintext come from the dedicated secret read.
-  const isAdmin = auth.user.role === "owner" || auth.user.role === "admin";
-  const secret = (await ws.getListWithSecrets(listId))?.inboundToken ?? null;
-  const { inboundToken: _null, ...safe } = list;
+  const inboundToken = await readInboundToken(ws, listId);
+  const safe = withoutInboundToken(list);
   return c.json({
-    list: isAdmin ? { ...safe, inboundToken: secret } : safe,
-    inboundEnabled: secret !== null,
+    // The plaintext token is for admins only.
+    list: isAdminRole(auth.user.role) ? { ...safe, inboundToken } : safe,
+    inboundEnabled: inboundToken !== null,
     tasks: snapshot.tasks.filter((t) => t.listId === listId),
   });
 });
 
 listRoutes.post("/lists", async (c) => {
   const auth = requireAdmin(c);
-  const input = parseOrThrow(CreateListInput, await readJson(c));
+  const input = await readInput(c, CreateListInput);
   const list = await workspace(c.env).createList(input, auth.actor);
   // A fresh list has no intake token; say so explicitly rather than letting the
   // field's absence be read as "unknown".
@@ -66,54 +78,30 @@ listRoutes.post("/lists", async (c) => {
 
 listRoutes.patch("/lists/:listId", async (c) => {
   const auth = requireAdmin(c);
-  const listId = parseOrThrow(Id, c.req.param("listId"), "listId");
-  const patch = parseOrThrow(UpdateListBody, await readJson(c));
-
+  const listId = idParam(c, "listId");
+  const { inboundToken, ...patch } = await readInput(c, UpdateListBody);
   const ws = workspace(c.env);
 
   // Intake is a separate DO mutation from the list's own fields, because it
   // mints a credential and audits differently.
   let minted: string | null = null;
-  if (patch.inboundToken !== undefined) {
-    const result = await ws.setListInboundToken(
-      { listId, enabled: patch.inboundToken === "rotate" },
-      auth.actor
-    );
-    minted = result.inboundToken;
+  if (inboundToken !== undefined) {
+    const enabled = inboundToken === "rotate";
+    minted = (await ws.setListInboundToken({ listId, enabled }, auth.actor)).inboundToken;
   }
 
-  const hasFieldUpdates =
-    patch.name !== undefined ||
-    patch.position !== undefined ||
-    patch.archived !== undefined ||
-    patch.spaceId !== undefined;
-
-  const list = hasFieldUpdates
-    ? await ws.updateList(
-        {
-          listId,
-          ...(patch.name !== undefined ? { name: patch.name } : {}),
-          ...(patch.position !== undefined ? { position: patch.position } : {}),
-          ...(patch.archived !== undefined ? { archived: patch.archived } : {}),
-          ...(patch.spaceId !== undefined ? { spaceId: patch.spaceId } : {}),
-        },
-        auth.actor
-      )
-    : (await ws.getSnapshot(auth.user.id)).lists.find((l) => l.id === listId);
+  const list =
+    Object.keys(patch).length > 0
+      ? await ws.updateList({ listId, ...patch }, auth.actor)
+      : (await ws.getSnapshot(auth.user.id)).lists.find((l) => l.id === listId);
   if (!list) throw notFound(`no list ${listId}`);
 
-  // `list` here came from a snapshot/updateList read, so its inboundToken is
-  // already null. Intake state comes from what this request just did, or from
-  // the dedicated secret read when it left intake alone.
-  const inboundEnabled =
-    patch.inboundToken !== undefined
-      ? minted !== null
-      : ((await ws.getListWithSecrets(listId))?.inboundToken ?? null) !== null;
-
-  const { inboundToken: _secret, ...safeList } = list;
+  // Intake state comes from what this request just did, or from the secret
+  // read when it left intake alone.
+  const current = inboundToken !== undefined ? minted : await readInboundToken(ws, listId);
   return c.json({
-    list: safeList,
-    inboundEnabled,
+    list: withoutInboundToken(list),
+    inboundEnabled: current !== null,
     // Shown exactly once, on rotation, so it can be pasted into Gleap.
     ...(minted !== null
       ? {
@@ -127,7 +115,7 @@ listRoutes.patch("/lists/:listId", async (c) => {
 
 listRoutes.delete("/lists/:listId", async (c) => {
   const auth = requireAdmin(c);
-  const listId = parseOrThrow(Id, c.req.param("listId"), "listId");
+  const listId = idParam(c, "listId");
   await workspace(c.env).deleteList(listId, auth.actor);
   return c.json({ ok: true, deleted: listId });
 });

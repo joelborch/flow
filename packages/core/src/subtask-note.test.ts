@@ -1,80 +1,47 @@
-import { DatabaseSync } from "node:sqlite";
-import { describe, expect, it, vi } from "vitest";
-import {
-  CreateListInput,
-  CreateSpaceInput,
-  CreateSubtaskInput,
-  CreateTaskInput,
-  UpdateSubtaskInput,
-} from "@flow/shared";
-import { fakeCtx } from "./testkit.js";
+import { describe, expect, it } from "vitest";
+import { CreateSubtaskInput, UpdateSubtaskInput } from "@flow/shared";
+import { OWNER, seedWorkspace } from "./testkit.js";
 
 // ---------------------------------------------------------------------------
 // The subtask `note` column (core-0009) round-tripped through the real
 // Workspace class: create carries it, update sets and clears it, and both the
-// snapshot and the per-task listing read it back. Same harness as
-// visibility-storage.test.ts: `cloudflare:workers` is mocked so the real
-// Workspace runs against node:sqlite.
+// snapshot and the per-task listing read it back.
 // ---------------------------------------------------------------------------
 
-const OWNER = "us_owner";
-
-async function seeded() {
-  const { Workspace } = await import("./index.js");
-  const db = new DatabaseSync(":memory:");
-  const env = { SIDE_EFFECTS: { sendBatch: vi.fn(async () => undefined) } } as never;
-  const ws = new Workspace(fakeCtx(db), env);
-  ws.upsertUser({ id: OWNER, email: "owner@example.com", name: "Owner", role: "owner" }, OWNER);
-  const space = ws.createSpace(
-    CreateSpaceInput.parse({ name: "Ops", visibility: "workspace" }),
-    OWNER
-  );
-  const list = ws.createList(CreateListInput.parse({ spaceId: space.id, name: "Inbox" }), OWNER);
-  const task = ws.createTask(CreateTaskInput.parse({ listId: list.id, title: "Parent" }), OWNER);
-  return { ws, task };
+function seeded() {
+  const { ws, space, list, task } = seedWorkspace();
+  const taskId = task(list(space("Ops").id, "Inbox").id, "Parent").id;
+  return {
+    create: (over: Partial<CreateSubtaskInput> = {}) =>
+      ws.createSubtask(CreateSubtaskInput.parse({ taskId, title: "Step", ...over }), OWNER),
+    update: (subtaskId: string, change: Omit<UpdateSubtaskInput, "subtaskId">) =>
+      ws.updateSubtask(UpdateSubtaskInput.parse({ subtaskId, ...change }), OWNER),
+    /** The one subtask's note, as the task's listing and the snapshot each read it back. */
+    readBack: () => [ws.listSubtasks(taskId)[0]?.note, ws.getSnapshot(OWNER).subtasks[0]?.note],
+  };
 }
 
 describe("subtask notes", () => {
-  it("carries a note through create and reads it back everywhere", async () => {
-    const { ws, task } = await seeded();
-    const created = ws.createSubtask(
-      CreateSubtaskInput.parse({ taskId: task.id, title: "Step", note: "Use the March numbers." }),
-      OWNER
-    );
-    expect(created.note).toBe("Use the March numbers.");
-    expect(ws.listSubtasks(task.id)[0]?.note).toBe("Use the March numbers.");
-    expect(ws.getSnapshot(OWNER).subtasks[0]?.note).toBe("Use the March numbers.");
+  it("carries a note through create and reads it back everywhere", () => {
+    const { create, readBack } = seeded();
+    const note = "Use the March numbers.";
+    expect(create({ note }).note).toBe(note);
+    expect(readBack()).toEqual([note, note]);
   });
 
-  it("defaults to null and survives unrelated updates", async () => {
-    const { ws, task } = await seeded();
-    const created = ws.createSubtask(
-      CreateSubtaskInput.parse({ taskId: task.id, title: "Step" }),
-      OWNER
-    );
+  it("defaults to null and survives unrelated updates", () => {
+    const { create, update } = seeded();
+    const created = create();
     expect(created.note).toBeNull();
-    const retitled = ws.updateSubtask({ subtaskId: created.id, title: "Renamed" }, OWNER);
-    expect(retitled.note).toBeNull();
+    expect(update(created.id, { title: "Renamed" }).note).toBeNull();
   });
 
-  it("updateSubtask sets and clears the note", async () => {
-    const { ws, task } = await seeded();
-    const created = ws.createSubtask(
-      CreateSubtaskInput.parse({ taskId: task.id, title: "Step" }),
-      OWNER
-    );
-    const withNote = ws.updateSubtask(
-      UpdateSubtaskInput.parse({ subtaskId: created.id, note: "Check the shared sheet first." }),
-      OWNER
-    );
-    expect(withNote.note).toBe("Check the shared sheet first.");
-    expect(withNote.title).toBe("Step");
-
-    const cleared = ws.updateSubtask(
-      UpdateSubtaskInput.parse({ subtaskId: created.id, note: null }),
-      OWNER
-    );
-    expect(cleared.note).toBeNull();
-    expect(ws.listSubtasks(task.id)[0]?.note).toBeNull();
+  it("updateSubtask sets and clears the note", () => {
+    const { create, update, readBack } = seeded();
+    const { id } = create();
+    const note = "Check the shared sheet first.";
+    expect(update(id, { note })).toMatchObject({ note, title: "Step" });
+    expect(update(id, { note: null }).note).toBeNull();
+    expect(readBack()).toEqual([null, null]);
   });
 });

@@ -22,6 +22,7 @@
  */
 import { z } from "zod";
 import { AutomationRule, HandoffState } from "@flow/shared";
+import { eachDueBucket } from "./work.js";
 
 // ---------------------------------------------------------------------------
 // Rows
@@ -194,8 +195,6 @@ export const WorkspaceMapView = z.object({
 });
 export type WorkspaceMapView = z.infer<typeof WorkspaceMapView>;
 
-export const GetWorkspaceMapOut = WorkspaceMapView;
-
 // ---------------------------------------------------------------------------
 // Reads
 // ---------------------------------------------------------------------------
@@ -218,14 +217,7 @@ export const GetTaskOut = z.object({
 });
 
 /** The five due buckets, always all present — see `work.ts`. */
-const byBucket = <T extends z.ZodTypeAny>(value: T) =>
-  z.object({
-    overdue: value,
-    today: value,
-    thisWeek: value,
-    later: value,
-    noDate: value,
-  });
+const byBucket = <T extends z.ZodTypeAny>(value: T) => z.object(eachDueBucket(() => value));
 
 export const ListMyWorkOut = z.object({
   assignee: z.object({ id: z.string(), name: z.string().nullable() }),
@@ -242,7 +234,7 @@ export const ListAutomationsOut = z.object({
   total: z.number(),
 });
 
-export const AuditEntryView = z.object({
+const AuditEntryView = z.object({
   id: z.number(),
   at: z.number(),
   action: z.string(),

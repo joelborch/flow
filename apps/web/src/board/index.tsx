@@ -2,28 +2,19 @@
 // order; cards are dragged between them with pointer events (see dnd.ts).
 import type { ComponentChildren } from "preact";
 import { useEffect, useState } from "preact/hooks";
-import type { Status, Task } from "@flow/shared";
+import type { Status } from "@flow/shared";
 import { hydrated, listById, tasksByListAndStatus, type StoreTask } from "../store/index.js";
+import { statusesOf } from "../shell/data.js";
 import { BoardHeader } from "./BoardHeader.js";
 import { Column } from "./Column.js";
 import { cardFilter, clearFilters, hiddenBySnooze, statusFilter } from "./filters.js";
 import { composeRequest } from "./compose.js";
 import { isDragging } from "./dnd.js";
-import { handleBoardKey, modalUp, resetBoardKeyboard, setBoardLayout } from "./keyboard.js";
+import { handleBoardKey, modalUp, resetBoardKeyboard, setBoardLayout, typing } from "./keyboard.js";
 import { BoardOverlays } from "./pickers.js";
-
-function typingInField(target: EventTarget | null): boolean {
-  const el = target as HTMLElement | null;
-  if (!el) return false;
-  const tag = el.tagName;
-  return (
-    tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable === true
-  );
-}
 
 export function Board({ listId }: { listId: string }) {
   const [composing, setComposing] = useState<string | null>(null);
-  const list = listById.value.get(listId);
 
   // Status ids are per list, so a list switch invalidates the filter set.
   useEffect(() => {
@@ -34,7 +25,7 @@ export function Board({ listId }: { listId: string }) {
     resetBoardKeyboard();
   }, [listId]);
 
-  const statuses = list ? [...list.statuses].sort((a, b) => a.position - b.position) : [];
+  const statuses = statusesOf(listId);
   const selected = statusFilter.value;
   const visibleStatuses = selected.size > 0 ? statuses.filter((s) => selected.has(s.id)) : statuses;
   const firstVisible = visibleStatuses[0]?.id ?? null;
@@ -54,7 +45,7 @@ export function Board({ listId }: { listId: string }) {
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
       if (ev.metaKey || ev.ctrlKey || ev.altKey || isDragging()) return;
-      if (typingInField(ev.target)) return;
+      if (typing(ev.target)) return;
       // Focus, selection and the property pickers get first refusal; only the
       // keys they leave alone fall through to the composer.
       if (handleBoardKey(ev)) return;
@@ -74,7 +65,7 @@ export function Board({ listId }: { listId: string }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [firstVisible]);
 
-  if (!list) {
+  if (!listById.value.has(listId)) {
     return (
       <div class="grid h-full place-items-center text-[13px] text-faint">
         {hydrated.value ? "That list no longer exists." : "Loading…"}
@@ -89,12 +80,10 @@ export function Board({ listId }: { listId: string }) {
   // filters" is something you did to the board, "snoozed" is something the task
   // did on its own, and a footer that merged them would send you hunting
   // through the filter row for cards no filter is holding back.
-  let total = 0;
   const perColumn = visibleStatuses.map((status) => {
     const all = columns.get(status.id) ?? [];
     const matching = all.filter(passes);
     const tasks = matching.filter((t) => !hiddenBySnooze(t));
-    total += tasks.length;
     return {
       status,
       tasks,
@@ -105,21 +94,18 @@ export function Board({ listId }: { listId: string }) {
 
   return (
     <BoardFrame listId={listId} columns={perColumn}>
-      <BoardHeader list={list} total={total} />
+      <BoardHeader statuses={statuses} />
       {/* Narrow screens page through columns one at a time; wide ones scroll
           freely. scroll-px keeps a snapped column clear of the gutter. */}
       <div class="min-h-0 flex-1 snap-x snap-mandatory overflow-x-auto overflow-y-hidden overscroll-x-contain scroll-px-2 px-2 py-2.5 sm:snap-none sm:py-3">
         <div class="flex h-full gap-1.5">
-          {perColumn.map(({ status, tasks, hiddenCount, snoozedCount }) => (
+          {perColumn.map((column) => (
             <Column
-              key={status.id}
-              status={status}
+              key={column.status.id}
+              {...column}
               listId={listId}
-              tasks={tasks}
-              hiddenCount={hiddenCount}
-              snoozedCount={snoozedCount}
-              composing={composing === status.id}
-              onCompose={() => setComposing(status.id)}
+              composing={composing === column.status.id}
+              onCompose={() => setComposing(column.status.id)}
               onCloseCompose={() => setComposing(null)}
             />
           ))}
@@ -146,7 +132,7 @@ function BoardFrame({
   const signature = columns.map((c) => `${c.status.id}:${c.tasks.map((t) => t.id).join(",")}`).join("|");
 
   useEffect(() => {
-    setBoardLayout(columns.map((c) => ({ statusId: c.status.id, taskIds: c.tasks.map((t) => t.id) })));
+    setBoardLayout(columns.map((c) => c.tasks.map((t) => t.id)));
   }, [signature]);
 
   return (
@@ -156,5 +142,3 @@ function BoardFrame({
     </div>
   );
 }
-
-export default Board;

@@ -1,28 +1,19 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Role } from "@flow/shared";
 import { queryRoutes } from "./query.js";
-import { authedApp, workspaceEnv } from "./testkit.js";
+import { apiClient, errorOf } from "./testkit.js";
 
 // POST /api/query is open to every signed-in user and passes the caller's id to
 // the DO, which scopes the views and rate-limits members. The SQL gate and the
 // scoping are tested in packages/core/src/query.test.ts; here the DO is a stub.
 
-function setup(role: Role, runQuery = vi.fn(async () => ({ columns: ["n"], rows: [[2]], truncated: false }))) {
-  const env = workspaceEnv({ runQuery });
-  const app = authedApp(role, queryRoutes);
-  const post = (body: unknown) =>
-    app.request(
-      "/api/query",
-      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) },
-      env
-    );
-  return { post, runQuery };
-}
+const post = (role: Role, runQuery: () => Promise<unknown>, body: unknown) =>
+  apiClient(role, queryRoutes, { runQuery })("POST", "/api/query", body);
 
 describe("POST /api/query", () => {
   it.each<Role>(["owner", "admin", "member"])("runs for an %s as that user, defaulting maxRows to 200", async (role) => {
-    const { post, runQuery } = setup(role);
-    const res = await post({ sql: "SELECT count(*) AS n FROM tasks_v" });
+    const runQuery = vi.fn(async () => ({ columns: ["n"], rows: [[2]], truncated: false }));
+    const res = await post(role, runQuery, { sql: "SELECT count(*) AS n FROM tasks_v" });
     expect(res.status).toBe(200);
     expect(runQuery).toHaveBeenCalledWith("SELECT count(*) AS n FROM tasks_v", 200, `us_${role}`);
     const body = (await res.json()) as Record<string, unknown>;
@@ -30,33 +21,20 @@ describe("POST /api/query", () => {
     expect(typeof body.ms).toBe("number");
   });
 
-  it("422s a missing sql or an out-of-range maxRows", async () => {
-    const { post } = setup("owner");
-    expect((await post({})).status).toBe(422);
-    expect((await post({ sql: "SELECT 1", maxRows: 5000 })).status).toBe(422);
+  it.each([
+    ["a missing sql", {}],
+    ["an out-of-range maxRows", { sql: "SELECT 1", maxRows: 5000 }],
+  ])("422s %s", async (_what, body) => {
+    expect((await post("owner", vi.fn(), body)).status).toBe(422);
   });
 
-  it("passes a member's spent budget through as a 429", async () => {
-    const { post } = setup(
-      "member",
-      vi.fn(async () => {
-        throw new Error("too many queries: members may run 30 a minute; try again in 12s");
-      })
-    );
-    const res = await post({ sql: "SELECT 1" });
-    expect(res.status).toBe(429);
-    expect(((await res.json()) as { error: string }).error).toContain("try again in 12s");
-  });
-
-  it("passes a refusal from the DO through as a readable 422", async () => {
-    const { post } = setup(
-      "owner",
-      vi.fn(async () => {
-        throw new Error(`"tasks" is a base table and isn't queryable; use the views (tasks_v)`);
-      })
-    );
-    const res = await post({ sql: "SELECT * FROM tasks" });
-    expect(res.status).toBe(422);
-    expect(((await res.json()) as { error: string }).error).toContain("base table");
+  it.each([
+    ["a member's spent budget", 429, "too many queries: members may run 30 a minute; try again in 12s"],
+    ["a refusal", 422, `"tasks" is a base table and isn't queryable; use the views (tasks_v)`],
+  ])("passes %s through as a readable %i", async (_what, status, message) => {
+    const runQuery = vi.fn().mockRejectedValue(new Error(message));
+    const res = await post("member", runQuery, { sql: "SELECT * FROM tasks" });
+    expect(res.status).toBe(status);
+    expect(await errorOf(res)).toContain(message);
   });
 });

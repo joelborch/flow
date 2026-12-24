@@ -5,11 +5,9 @@
 // requester is mounted in a different subtree, so the request travels as a
 // nonce: the board reacts to the counter changing rather than to a boolean it
 // would then have to reset.
-import { signal, type Signal } from "@preact/signals";
+import { signal } from "@preact/signals";
 
-export type ComposeRequest = { listId: string | null; nonce: number };
-
-export const composeRequest: Signal<ComposeRequest> = signal({ listId: null, nonce: 0 });
+export const composeRequest = signal<{ listId: string | null; nonce: number }>({ listId: null, nonce: 0 });
 
 /** Ask the board for `listId` (or whichever board is mounted) to start a task. */
 export function requestNewTask(listId: string | null): void {

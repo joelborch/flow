@@ -1,4 +1,4 @@
-import type { List } from "@flow/shared";
+import type { Status } from "@flow/shared";
 import { users } from "../store/index.js";
 import { initials } from "../lib/fmt.js";
 import { ChevronDown, Menu, MenuItem } from "../shell/ui.js";
@@ -15,11 +15,10 @@ const PILL_OFF = "border-line bg-surface text-muted hover:border-line-strong";
 /** The assignee menu's value for "my tasks", which is its own filter flag. */
 const MINE = "__mine";
 
-export function BoardHeader({ list }: { list: List; total?: number }) {
+/** `statuses` come in the board's column order, or the filter row would read as
+ *  a different pipeline than the one below it. */
+export function BoardHeader({ statuses }: { statuses: Status[] }) {
   const active = statusFilter.value;
-  // The board draws its columns in position order; the chips have to agree, or
-  // the filter row reads as a different pipeline than the one below it.
-  const statuses = [...list.statuses].sort((a, b) => a.position - b.position);
   const roster = users.value.filter((u) => !u.deactivated);
 
   return (
@@ -59,7 +58,7 @@ export function BoardHeader({ list }: { list: List; total?: number }) {
           <select
             value={mineOnly.value ? MINE : (assigneeFilter.value ?? "")}
             onChange={(ev) => {
-              const v = (ev.currentTarget as HTMLSelectElement).value;
+              const v = ev.currentTarget.value;
               mineOnly.value = v === MINE;
               assigneeFilter.value = v === "" || v === MINE ? null : v;
             }}
@@ -106,7 +105,7 @@ export function BoardHeader({ list }: { list: List; total?: number }) {
             placeholder="Search this list"
             aria-label="Search tasks in this list"
             onInput={(ev) => {
-              search.value = (ev.currentTarget as HTMLInputElement).value;
+              search.value = ev.currentTarget.value;
             }}
             class="w-full min-w-0 rounded-full border border-line bg-surface px-3 py-1.5 text-[16px] text-text placeholder:text-faint hover:border-line-strong focus:border-accent focus:outline-none sm:w-48 sm:px-2.5 sm:py-[3px] sm:text-[12px]"
           />

@@ -1,4 +1,3 @@
-import { DatabaseSync } from "node:sqlite";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   prepareQuery,
@@ -9,8 +8,7 @@ import {
   QueryRejected,
   runReadOnlyQuery,
 } from "./query.js";
-import { runMigrations } from "./schema.js";
-import { sqliteStorage } from "./testkit.js";
+import { migratedDb } from "./testkit.js";
 
 // The read-only query gate (POST /api/query, MCP flow_query). prepareQuery is
 // the security boundary, so most of these are refusals; the runReadOnlyQuery
@@ -18,9 +16,11 @@ import { sqliteStorage } from "./testkit.js";
 
 const TABLES = new Set(["tasks", "lists", "spaces", "users", "api_keys", "audit", "email_messages"]);
 
+const prepare = (text: string) => prepareQuery(text, TABLES);
+
 function refused(text: string): string {
   try {
-    prepareQuery(text, TABLES);
+    prepare(text);
   } catch (err) {
     expect(err).toBeInstanceOf(QueryRejected);
     return (err as Error).message;
@@ -48,34 +48,30 @@ describe("prepareQuery: what it refuses", () => {
   it("a second statement, but not a trailing semicolon", () => {
     expect(refused("SELECT 1; SELECT 2")).toContain("only one statement");
     expect(refused("SELECT 1; DROP TABLE tasks")).toContain("only one statement");
-    expect(() => prepareQuery("SELECT 1;  -- done\n", TABLES)).not.toThrow();
+    expect(() => prepare("SELECT 1;  -- done\n")).not.toThrow();
   });
 
-  it("base tables, however they're quoted", () => {
-    for (const text of [
-      "SELECT * FROM tasks",
-      'SELECT * FROM "tasks"',
-      "SELECT * FROM `api_keys`",
-      "SELECT * FROM [audit]",
-      "SELECT * FROM Tasks_v JOIN users ON 1",
-      "SELECT (SELECT token_hash FROM api_keys LIMIT 1)",
-      "SELECT * FROM tasks_v WHERE id IN (SELECT entity FROM audit)",
-    ]) {
-      expect(refused(text)).toContain("base table");
-    }
+  it.each([
+    "SELECT * FROM tasks",
+    'SELECT * FROM "tasks"',
+    "SELECT * FROM `api_keys`",
+    "SELECT * FROM [audit]",
+    "SELECT * FROM Tasks_v JOIN users ON 1",
+    "SELECT (SELECT token_hash FROM api_keys LIMIT 1)",
+    "SELECT * FROM tasks_v WHERE id IN (SELECT entity FROM audit)",
+  ])("base tables, however they're quoted: %s", (text) => {
+    expect(refused(text)).toContain("base table");
   });
 
-  it("sqlite internals and pragma functions", () => {
-    for (const text of [
-      "SELECT sql FROM sqlite_master",
-      "SELECT * FROM sqlite_schema",
-      "SELECT * FROM pragma_table_info('tasks_v')",
-    ]) {
-      const message = refused(text);
-      expect(message).toContain("aren't queryable");
-      // The Worker hides any DO error matching /SQLITE_/i behind a 500.
-      expect(message).not.toMatch(/SQLITE_/i);
-    }
+  it.each([
+    "SELECT sql FROM sqlite_master",
+    "SELECT * FROM sqlite_schema",
+    "SELECT * FROM pragma_table_info('tasks_v')",
+  ])("sqlite internals and pragma functions: %s", (text) => {
+    const message = refused(text);
+    expect(message).toContain("aren't queryable");
+    // The Worker hides any DO error matching /SQLITE_/i behind a 500.
+    expect(message).not.toMatch(/SQLITE_/i);
   });
 
   it("unterminated quotes and comments", () => {
@@ -87,15 +83,17 @@ describe("prepareQuery: what it refuses", () => {
 describe("prepareQuery: what it allows", () => {
   it("table and keyword names inside string literals and comments", () => {
     const text = "SELECT title FROM tasks_v WHERE title LIKE '%delete tasks%' -- update users\n";
-    expect(prepareQuery(text, TABLES)).toContain("'%delete tasks%'");
+    expect(prepare(text)).toContain("'%delete tasks%'");
   });
 
   it("doubled quotes inside a literal", () => {
-    expect(() => prepareQuery("SELECT 'it''s; DROP TABLE tasks' AS x", TABLES)).not.toThrow();
+    expect(() => prepare("SELECT 'it''s; DROP TABLE tasks' AS x")).not.toThrow();
   });
 
   it("a table name used as an alias after AS, but nowhere else", () => {
-    expect(() => prepareQuery("SELECT count(*) AS tasks, list_name AS lists FROM tasks_v GROUP BY list_name", TABLES)).not.toThrow();
+    expect(() =>
+      prepare("SELECT count(*) AS tasks, list_name AS lists FROM tasks_v GROUP BY list_name")
+    ).not.toThrow();
     expect(refused("SELECT count(*) tasks FROM tasks_v")).toContain("rename it (e.g. n_tasks)");
     expect(refused("SELECT count(*) AS tasks FROM tasks_v ORDER BY tasks")).toContain("rename it");
     expect(refused("SELECT 1 AS api_keys, (SELECT token_hash FROM api_keys)")).toContain("base table");
@@ -103,41 +101,30 @@ describe("prepareQuery: what it allows", () => {
   });
 
   it("column names that merely contain a keyword", () => {
-    expect(() => prepareQuery("SELECT updated_at, created_by FROM tasks_v", TABLES)).not.toThrow();
+    expect(() => prepare("SELECT updated_at, created_by FROM tasks_v")).not.toThrow();
   });
 
   it("prepends every view, and merges the caller's own WITH into one clause", () => {
-    const plain = prepareQuery("SELECT 1", TABLES);
+    const plain = prepare("SELECT 1");
     for (const name of Object.keys(QUERY_VIEWS)) expect(plain).toContain(`${name} AS (`);
     expect(plain.match(/\bWITH\b/g)).toHaveLength(1);
 
-    const merged = prepareQuery("with recursive n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3) SELECT * FROM n", TABLES);
+    const merged = prepare(
+      "with recursive n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3) SELECT * FROM n"
+    );
     expect(merged.match(/\bWITH RECURSIVE\b/gi)).toHaveLength(1);
     expect(merged).toContain("n(i) AS (SELECT 1");
   });
 });
 
 describe("runReadOnlyQuery against the real schema", () => {
-  let db: DatabaseSync;
-  let sql: SqlStorage;
-  const transaction = (fn: () => void): void => {
-    db.prepare("SAVEPOINT q").run();
-    try {
-      fn();
-      db.prepare("RELEASE q").run();
-    } catch (err) {
-      db.prepare("ROLLBACK TO q").run();
-      db.prepare("RELEASE q").run();
-      throw err;
-    }
-  };
+  let h: ReturnType<typeof migratedDb>;
+  const run = (text: string, maxRows?: number) => runReadOnlyQuery(h.sql, h.txn, text, maxRows);
 
   beforeEach(() => {
-    db = new DatabaseSync(":memory:");
-    sql = sqliteStorage(db);
-    runMigrations(sql, (fn) => transaction(fn));
+    h = migratedDb();
     const now = Date.UTC(2026, 10, 2, 17);
-    db.exec(`
+    h.db.exec(`
       INSERT INTO users (id, email, name, role, created_at) VALUES ('us_a', 'avery@example.com', 'Avery', 'owner', ${now});
       INSERT INTO spaces (id, name, position, created_at) VALUES ('sp_1', 'Acme', 1, ${now});
       INSERT INTO lists (id, space_id, name, position, inbound_token, created_at) VALUES ('ls_1', 'sp_1', 'Ongoing', 1, 'secret-token', ${now});
@@ -150,9 +137,7 @@ describe("runReadOnlyQuery against the real schema", () => {
   });
 
   it("joins names onto tasks and counts subtasks", () => {
-    const result = runReadOnlyQuery(
-      sql,
-      transaction,
+    const result = run(
       "SELECT id, list_name, space_name, status, assignee_name, due_on, subtask_count, subtasks_done FROM tasks_v WHERE tags_text LIKE '%|web|%'"
     );
     expect(result.columns).toEqual([
@@ -163,35 +148,32 @@ describe("runReadOnlyQuery against the real schema", () => {
   });
 
   it("keeps secrets out of the views", () => {
-    const lists = runReadOnlyQuery(sql, transaction, "SELECT * FROM lists_v");
+    const lists = run("SELECT * FROM lists_v");
     expect(lists.columns).not.toContain("inbound_token");
     expect(JSON.stringify(lists.rows)).not.toContain("secret-token");
-    const attachments = runReadOnlyQuery(sql, transaction, "SELECT * FROM attachments_v");
-    expect(attachments.columns).not.toContain("r2_key");
+    expect(run("SELECT * FROM attachments_v").columns).not.toContain("r2_key");
   });
 
   it("caps rows and says so", () => {
-    const result = runReadOnlyQuery(sql, transaction, "SELECT id FROM tasks_v ORDER BY id", 1);
+    const result = run("SELECT id FROM tasks_v ORDER BY id", 1);
     expect(result.rows).toEqual([["tk_1"]]);
     expect(result.truncated).toBe(true);
   });
 
   it("refuses every real table in the database, not just a fixed list", () => {
-    expect(() => runReadOnlyQuery(sql, transaction, "SELECT * FROM scheduled_jobs")).toThrow(/base table/);
-    expect(() => runReadOnlyQuery(sql, transaction, "SELECT * FROM tasks_fts")).toThrow(/base table/);
+    expect(() => run("SELECT * FROM scheduled_jobs")).toThrow(/base table/);
+    expect(() => run("SELECT * FROM tasks_fts")).toThrow(/base table/);
   });
 
   it("reports SQLite's own error without its result code", () => {
-    expect(() => runReadOnlyQuery(sql, transaction, "SELECT nope FROM tasks_v")).toThrow(
-      /^query failed: no such column: nope/
-    );
+    expect(() => run("SELECT nope FROM tasks_v")).toThrow(/^query failed: no such column: nope/);
   });
 
   it("always rolls back", () => {
-    const spy = vi.fn(transaction);
-    runReadOnlyQuery(sql, spy, "SELECT count(*) FROM tasks_v");
+    const spy = vi.fn(h.txn);
+    runReadOnlyQuery(h.sql, spy, "SELECT count(*) FROM tasks_v");
     expect(spy).toHaveBeenCalledTimes(1);
-    expect(db.prepare("SELECT count(*) AS n FROM tasks").get()).toEqual({ n: 2 });
+    expect(h.db.prepare("SELECT count(*) AS n FROM tasks").get()).toEqual({ n: 2 });
   });
 });
 
@@ -200,27 +182,13 @@ describe("runReadOnlyQuery for a member", () => {
   // in it) and sp_hidden (private, they aren't). Every hidden row carries the
   // word "hidden" somewhere, so a leak through any column shows up in a plain
   // string search of the result.
-  let db: DatabaseSync;
-  let sql: SqlStorage;
+  let h: ReturnType<typeof migratedDb>;
   const VISIBLE: ReadonlySet<string> = new Set(["sp_pub", "sp_mine"]);
-  const transaction = (fn: () => void): void => {
-    db.prepare("SAVEPOINT q").run();
-    try {
-      fn();
-      db.prepare("RELEASE q").run();
-    } catch (err) {
-      db.prepare("ROLLBACK TO q").run();
-      db.prepare("RELEASE q").run();
-      throw err;
-    }
-  };
-  const run = (text: string, maxRows?: number, visible: ReadonlySet<string> | null = VISIBLE) =>
-    runReadOnlyQuery(sql, transaction, text, maxRows, visible);
+  const run = (text: string, visible: ReadonlySet<string> | null = VISIBLE, maxRows?: number) =>
+    runReadOnlyQuery(h.sql, h.txn, text, maxRows, visible);
 
   beforeEach(() => {
-    db = new DatabaseSync(":memory:");
-    sql = sqliteStorage(db);
-    runMigrations(sql, (fn) => transaction(fn));
+    h = migratedDb();
     const now = Date.UTC(2026, 10, 3, 17);
     const seed = (key: string, visibility: string) => `
       INSERT INTO spaces (id, name, visibility, position, created_at) VALUES ('sp_${key}', '${key} space', '${visibility}', 1, ${now});
@@ -232,7 +200,7 @@ describe("runReadOnlyQuery for a member", () => {
       INSERT INTO comments (id, task_id, author_id, body, created_at) VALUES ('cm_${key}', 'tk_${key}', 'us_owner', '${key} comment', ${now});
       INSERT INTO attachments (id, task_id, filename, r2_key, size, mime_type, created_at)
         VALUES ('at_${key}', 'tk_${key}', '${key}.pdf', 'r2/${key}', 1, 'application/pdf', ${now});`;
-    db.exec(`
+    h.db.exec(`
       INSERT INTO users (id, email, name, role, created_at) VALUES ('us_owner', 'owner@example.com', 'Owner', 'owner', ${now});
       INSERT INTO users (id, email, name, role, created_at) VALUES ('us_member', 'member@example.com', 'Member', 'member', ${now});
       ${seed("pub", "workspace")}
@@ -246,30 +214,28 @@ describe("runReadOnlyQuery for a member", () => {
   it.each(Object.keys(QUERY_VIEWS).filter((name) => name !== "users_v"))(
     "%s holds no row from a space the member can't see",
     (view) => {
-      const result = run(`SELECT * FROM ${view}`);
-      expect(result.rows.length).toBeGreaterThan(0);
-      expect(JSON.stringify(result.rows)).not.toContain("hidden");
+      const { rows } = run(`SELECT * FROM ${view}`);
+      expect(rows.length).toBeGreaterThan(0);
+      expect(JSON.stringify(rows)).not.toContain("hidden");
     }
   );
 
   it("gives an owner/admin every space through the same views", () => {
-    const result = run("SELECT id FROM tasks_v ORDER BY id", undefined, null);
-    expect(result.rows).toEqual([["tk_hidden"], ["tk_mine"], ["tk_pub"]]);
+    expect(run("SELECT id FROM tasks_v ORDER BY id", null).rows).toEqual([["tk_hidden"], ["tk_mine"], ["tk_pub"]]);
   });
 
-  it("can't reach a hidden space through a join, subquery or the caller's own CTE", () => {
-    const attempts = [
-      "SELECT t.id, s.title FROM tasks_v t LEFT JOIN subtasks_v s ON s.task_id = t.id",
-      "SELECT (SELECT group_concat(title) FROM tasks_v) AS titles",
-      "SELECT count(*) AS n FROM tasks_v WHERE title LIKE '%hidden%'",
-      "WITH mine AS (SELECT * FROM comments_v) SELECT body FROM mine",
-      "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3) SELECT title FROM tasks_v, n",
-      "SELECT c.body, a.filename FROM comments_v c JOIN attachments_v a ON a.task_id = c.task_id",
-      "SELECT s.name FROM spaces_v s JOIN space_members_v m ON m.space_id = s.id",
-    ];
-    for (const text of attempts) {
-      expect(JSON.stringify(run(text).rows), text).not.toContain("hidden");
-    }
+  it.each([
+    "SELECT t.id, s.title FROM tasks_v t LEFT JOIN subtasks_v s ON s.task_id = t.id",
+    "SELECT (SELECT group_concat(title) FROM tasks_v) AS titles",
+    "WITH mine AS (SELECT * FROM comments_v) SELECT body FROM mine",
+    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3) SELECT title FROM tasks_v, n",
+    "SELECT c.body, a.filename FROM comments_v c JOIN attachments_v a ON a.task_id = c.task_id",
+    "SELECT s.name FROM spaces_v s JOIN space_members_v m ON m.space_id = s.id",
+  ])("can't reach a hidden space through a join, subquery or the caller's own CTE: %s", (text) => {
+    expect(JSON.stringify(run(text).rows)).not.toContain("hidden");
+  });
+
+  it("counts nothing from a hidden space", () => {
     expect(run("SELECT count(*) AS n FROM tasks_v WHERE title LIKE '%hidden%'").rows).toEqual([[0]]);
   });
 
@@ -279,22 +245,19 @@ describe("runReadOnlyQuery for a member", () => {
   });
 
   it("returns nothing, rather than failing, for a member who sees no space", () => {
-    expect(run("SELECT count(*) AS n FROM tasks_v", undefined, new Set()).rows).toEqual([[0]]);
+    expect(run("SELECT count(*) AS n FROM tasks_v", new Set()).rows).toEqual([[0]]);
   });
 
   it("quotes space ids safely", () => {
-    const result = run("SELECT count(*) AS n FROM tasks_v", undefined, new Set(["sp_pub", "x') OR 1=1 --"]));
-    expect(result.rows).toEqual([[1]]);
+    expect(run("SELECT count(*) AS n FROM tasks_v", new Set(["sp_pub", "x') OR 1=1 --"])).rows).toEqual([[1]]);
   });
 
   it("caps a member at QUERY_MEMBER_MAX_ROWS whatever maxRows asks for", () => {
-    const result = run(
-      "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500) SELECT i FROM n",
-      1000
-    );
+    const text = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500) SELECT i FROM n";
+    const result = run(text, VISIBLE, 1000);
     expect(result.rows).toHaveLength(QUERY_MEMBER_MAX_ROWS);
     expect(result.truncated).toBe(true);
-    expect(run("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500) SELECT i FROM n", 1000, null).rows).toHaveLength(500);
+    expect(run(text, null, 1000).rows).toHaveLength(500);
   });
 });
 

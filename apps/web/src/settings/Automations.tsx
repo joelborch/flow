@@ -10,40 +10,24 @@ import type { AutomationRule, AutomationRunLog } from "@flow/shared";
 import { useState } from "preact/hooks";
 import { settingsApi } from "../lib/api.js";
 import { toast } from "../lib/toast.js";
-import { cn, relativeTime } from "../shell/format.js";
+import { taskById } from "../shell/data.js";
+import { cn, plural, relativeTime } from "../shell/format.js";
 import { openTask } from "../shell/nav.js";
-import {
-  automationRules, listById, spaceById, tasks, userById,
-} from "../store/index.js";
+import { automationRules } from "../store/index.js";
 import { closeSettings } from "./route.js";
 import {
-  actionChip, actionKindLabel, actionSummary, conditionSummary, scopeSummary,
-  triggerSummary, type Names,
+  actionChip, actionKindLabel, actionSummary, conditionSummary, scopeSummary, triggerSummary,
 } from "./summary.js";
 import {
-  Button, ChevronDown, ChevronRight, Confirm, Empty, ErrorNote, Loading, Panel,
-  Switch, Tag, useAsync, errorMessage,
+  AsyncBody, Button, Confirm, Empty, ExpandButton, Panel, Switch, Tag, saveOptimistically, useAsync, useSubmit,
 } from "./ui.js";
-
-/** Display names pulled from the store's computed lookup maps. Called during
- *  render so the signal reads register as dependencies. */
-function useNames(): Names {
-  const users = userById.value;
-  const lists = listById.value;
-  const spaces = spaceById.value;
-  return {
-    user: (id) => (id ? (users.get(id)?.name ?? id) : "nobody"),
-    list: (id) => lists.get(id)?.name ?? id,
-    space: (id) => spaces.get(id)?.name ?? id,
-  };
-}
 
 /** A run row names a task; clicking it should land on the board with the panel
  *  open, so settings closes first and the deep link is written after. The log
  *  outlives the things it mentions, so a task that has since been deleted reads
  *  as deleted rather than as an opaque id wearing a link's clothes. */
 function TaskLink({ taskId }: { taskId: string }) {
-  const task = tasks.value.get(taskId);
+  const task = taskById(taskId);
   if (!task) {
     return (
       <span class="min-w-0 truncate text-[13px] text-faint italic" title={taskId}>
@@ -108,38 +92,56 @@ function RunRow({ run, ruleName }: { run: AutomationRunLog; ruleName?: string })
   );
 }
 
+/** A run log once it has loaded, or `empty` when nothing has fired. */
+function RunList({
+  runs,
+  empty,
+  ruleName,
+}: {
+  runs: AutomationRunLog[];
+  empty: string;
+  ruleName?: (ruleId: string) => string | undefined;
+}) {
+  if (runs.length === 0) return <Empty>{empty}</Empty>;
+  return (
+    <div class="divide-y divide-line">
+      {runs.map((run) => (
+        <RunRow key={run.id} run={run} ruleName={ruleName?.(run.ruleId)} />
+      ))}
+    </div>
+  );
+}
+
 /** Newest firings across every rule — the "are the automations behaving?" view. */
 function RecentActivity() {
-  const { status, data, error, reload } = useAsync(() => settingsApi.automationRuns(20), []);
-  const byId = new Map(automationRules.value.map((r) => [r.id, r.name]));
+  const result = useAsync(() => settingsApi.automationRuns(20), []);
 
   return (
     <Panel
       title="Recent activity"
       description="The last 20 firings across every rule. A failed action never fails the mutation that triggered it, so this log is the only place it shows up."
       right={
-        <Button size="xs" onClick={reload}>
+        <Button size="xs" onClick={result.reload}>
           Refresh
         </Button>
       }
     >
-      {status === "loading" && <Loading />}
-      {status === "error" && error && <ErrorNote message={error} onRetry={reload} />}
-      {status === "ok" && data && data.runs.length === 0 && <Empty>No automation has fired yet.</Empty>}
-      {status === "ok" && data && data.runs.length > 0 && (
-        <div class="divide-y divide-line">
-          {data.runs.map((run) => (
-            <RunRow key={run.id} run={run} ruleName={byId.get(run.ruleId)} />
-          ))}
-        </div>
-      )}
+      <AsyncBody result={result}>
+        {({ runs }) => (
+          <RunList
+            runs={runs}
+            empty="No automation has fired yet."
+            ruleName={(id) => automationRules.value.find((rule) => rule.id === id)?.name}
+          />
+        )}
+      </AsyncBody>
     </Panel>
   );
 }
 
 /** The expanded body of one rule: the readable breakdown plus its last 10 runs. */
-function RuleDetail({ rule, names }: { rule: AutomationRule; names: Names }) {
-  const { status, data, error, reload } = useAsync(() => settingsApi.ruleRuns(rule.id, 10), [rule.id]);
+function RuleDetail({ rule }: { rule: AutomationRule }) {
+  const result = useAsync(() => settingsApi.ruleRuns(rule.id, 10), [rule.id]);
 
   return (
     <div class="border-t border-line bg-raised/60 px-4 py-3">
@@ -148,7 +150,7 @@ function RuleDetail({ rule, names }: { rule: AutomationRule; names: Names }) {
           <h4 class="mb-1.5 text-[11px] font-semibold uppercase tracking-[0.07em] text-faint">
             When
           </h4>
-          <p class="text-[13px] text-text">{triggerSummary(rule.trigger, names)}</p>
+          <p class="text-[13px] text-text">{triggerSummary(rule.trigger)}</p>
 
           <h4 class="mb-1.5 mt-3 text-[11px] font-semibold uppercase tracking-[0.07em] text-faint">
             And all of
@@ -159,7 +161,7 @@ function RuleDetail({ rule, names }: { rule: AutomationRule; names: Names }) {
             <ul class="space-y-0.5">
               {rule.conditions.map((c, i) => (
                 <li key={i} class="text-[13px] text-text">
-                  {conditionSummary(c, names)}
+                  {conditionSummary(c)}
                 </li>
               ))}
             </ul>
@@ -174,12 +176,12 @@ function RuleDetail({ rule, names }: { rule: AutomationRule; names: Names }) {
             {rule.actions.map((a, i) => (
               <li key={i} class="flex gap-2 text-[13px] text-text">
                 <span class="w-3 shrink-0 text-right tabular-nums text-faint">{i + 1}</span>
-                <span class="min-w-0">{actionSummary(a, names)}</span>
+                <span class="min-w-0">{actionSummary(a)}</span>
               </li>
             ))}
           </ol>
           <p class="mt-3 text-[12px] text-faint">
-            Scope: {scopeSummary(rule, names)} · Rule {rule.id} · updated{" "}
+            Scope: {scopeSummary(rule)} · Rule {rule.id} · updated{" "}
             {relativeTime(rule.updatedAt)}
           </p>
         </div>
@@ -189,18 +191,9 @@ function RuleDetail({ rule, names }: { rule: AutomationRule; names: Names }) {
         Last 10 runs
       </h4>
       <div class="-mx-4 border-t border-line">
-        {status === "loading" && <Loading />}
-        {status === "error" && error && <ErrorNote message={error} onRetry={reload} />}
-        {status === "ok" && data && data.runs.length === 0 && (
-          <Empty>This rule has never fired.</Empty>
-        )}
-        {status === "ok" && data && data.runs.length > 0 && (
-          <div class="divide-y divide-line">
-            {data.runs.map((run) => (
-              <RunRow key={run.id} run={run} />
-            ))}
-          </div>
-        )}
+        <AsyncBody result={result}>
+          {({ runs }) => <RunList runs={runs} empty="This rule has never fired." />}
+        </AsyncBody>
       </div>
     </div>
   );
@@ -208,50 +201,32 @@ function RuleDetail({ rule, names }: { rule: AutomationRule; names: Names }) {
 
 function RuleRow({
   rule,
-  names,
   expanded,
   onToggleExpand,
 }: {
   rule: AutomationRule;
-  names: Names;
   expanded: boolean;
   onToggleExpand: () => void;
 }) {
   const [confirming, setConfirming] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busy, submit] = useSubmit();
 
   // Optimistic: the switch answers immediately, and the DO's own delta (or a
   // rollback on failure) is what finally settles the value.
-  async function apply(enabled: boolean): Promise<void> {
-    setConfirming(false);
-    setBusy(true);
-    const before = automationRules.value;
-    automationRules.value = before.map((r) => (r.id === rule.id ? { ...r, enabled } : r));
-    try {
-      const saved = await settingsApi.setAutomationEnabled(rule, enabled);
-      automationRules.value = automationRules.value.map((r) => (r.id === saved.id ? saved : r));
-    } catch (err) {
-      automationRules.value = before;
-      toast(`Could not ${enabled ? "enable" : "disable"} "${rule.name}": ${errorMessage(err)}`, "error");
-    } finally {
-      setBusy(false);
-    }
+  function apply(enabled: boolean): void {
+    void submit(
+      () =>
+        saveOptimistically(automationRules, rule.id, { enabled }, () =>
+          settingsApi.setAutomationEnabled(rule, enabled)
+        ),
+      (why) => toast(`Could not ${enabled ? "enable" : "disable"} "${rule.name}": ${why}`, "error")
+    );
   }
-
-  const Chevron = expanded ? ChevronDown : ChevronRight;
 
   return (
     <div class={cn("border-b border-line last:border-b-0", expanded && "bg-raised/40")}>
       <div class="flex items-start gap-3 px-4 py-2.5">
-        <button
-          type="button"
-          onClick={onToggleExpand}
-          aria-expanded={expanded}
-          aria-label={expanded ? `Collapse ${rule.name}` : `Expand ${rule.name}`}
-          class="mt-0.5 shrink-0 rounded p-0.5 text-faint hover:bg-bg hover:text-text"
-        >
-          <Chevron class="h-3.5 w-3.5" />
-        </button>
+        <ExpandButton name={rule.name} expanded={expanded} onToggle={onToggleExpand} class="mt-0.5" />
 
         <div class="min-w-0 flex-1">
           <button
@@ -262,23 +237,22 @@ function RuleRow({
             {rule.name}
           </button>
           <p class="mt-0.5 truncate text-[12px] text-muted">
-            {triggerSummary(rule.trigger, names)}
+            {triggerSummary(rule.trigger)}
             {rule.conditions.length > 0 && (
-              <span class="text-faint"> · {rule.conditions.length} condition
-                {rule.conditions.length === 1 ? "" : "s"}</span>
+              <span class="text-faint"> · {plural(rule.conditions.length, "condition")}</span>
             )}
           </p>
           <div class="mt-1.5 flex flex-wrap items-center gap-1">
             {rule.actions.map((a, i) => (
               <Tag key={i} tone="accent">
-                {actionChip(a, names)}
+                {actionChip(a)}
               </Tag>
             ))}
           </div>
         </div>
 
         <span class="hidden w-[160px] shrink-0 truncate text-[12px] text-muted sm:block">
-          {scopeSummary(rule, names)}
+          {scopeSummary(rule)}
         </span>
 
         <span class="flex shrink-0 items-center gap-2">
@@ -292,8 +266,8 @@ function RuleRow({
             onChange={(next) => {
               // Turning a rule off is safe and immediate. Turning one on points
               // it at live tasks, so it asks first.
-              if (next) setConfirming(true);
-              else void apply(false);
+              setConfirming(next);
+              if (!next) apply(false);
             }}
           />
         </span>
@@ -304,19 +278,18 @@ function RuleRow({
           <Confirm
             message={`Enable "${rule.name}"? This rule will act on real tasks.`}
             confirmLabel="Enable"
-            onConfirm={() => void apply(true)}
-            onCancel={() => setConfirming(false)}
+            onConfirm={() => apply(true)}
+            onClose={() => setConfirming(false)}
           />
         </div>
       )}
 
-      {expanded && <RuleDetail rule={rule} names={names} />}
+      {expanded && <RuleDetail rule={rule} />}
     </div>
   );
 }
 
 export function AutomationsTab() {
-  const names = useNames();
   const rules = automationRules.value;
   const [expanded, setExpanded] = useState<string | null>(null);
 
@@ -335,7 +308,6 @@ export function AutomationsTab() {
             <RuleRow
               key={rule.id}
               rule={rule}
-              names={names}
               expanded={expanded === rule.id}
               onToggleExpand={() => setExpanded(expanded === rule.id ? null : rule.id)}
             />

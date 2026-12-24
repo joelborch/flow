@@ -1,12 +1,12 @@
 /// <reference types="@cloudflare/workers-types" />
 import { appHostname, isEmailDryRun } from "@flow/core/env";
 import type { SideEffectPayload } from "@flow/core/automation";
-import { sendWithHeaders, threadingHeaders } from "../email-thread.js";
+import { sendToRequester, threadingHeaders } from "../email-thread.js";
 import {
   assertLiveEmailSender,
   emailBrandName,
   emailFrom,
-  requesterFromName,
+  requesterFrom,
   type SideEffectEnv,
 } from "./email-config.js";
 import { renderEmailHtml } from "./email-html.js";
@@ -74,8 +74,7 @@ export async function deliverEmailReply(
   const domain = env.EMAIL_INTAKE_DOMAIN;
   if (!domain) throw new Error("EMAIL_INTAKE_DOMAIN is not set, so a reply would have no address to come back to");
   const replyTo = `${payload.alias}@${domain}`;
-  const baseFrom = emailFrom(env);
-  const from = { email: baseFrom.email, name: requesterFromName(env) };
+  const from = requesterFrom(env);
   const html = renderEmailHtml(payload.body, {
     audience: "external",
     appHostname: appHostname(env, "flow.example.com"),
@@ -103,32 +102,11 @@ export async function deliverEmailReply(
     return;
   }
 
-  assertLiveEmailSender(env);
-  const binding = env.SEND_EMAIL;
-  if (!binding) {
-    throw new Error('EMAIL_DRY_RUN is off but the SEND_EMAIL binding is missing from wrangler.jsonc');
-  }
-  const base: EmailMessageBuilder = {
-    from,
-    to: payload.to,
-    replyTo,
-    subject: payload.subject,
-    text: payload.body,
-    html,
-  };
-  if (headers === null) {
-    await binding.send(base);
-    return;
-  }
-  await sendWithHeaders(binding, base, headers, (code) => {
-    console.warn(
-      JSON.stringify({
-        level: "warn",
-        msg: "email reply: threading headers were refused; resending without them",
-        taskId: payload.taskId,
-        commentId: payload.commentId,
-        code,
-      })
-    );
-  });
+  await sendToRequester(
+    env,
+    { from, to: payload.to, replyTo, subject: payload.subject, text: payload.body, html },
+    headers,
+    "email reply",
+    { taskId: payload.taskId, commentId: payload.commentId }
+  );
 }

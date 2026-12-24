@@ -1,16 +1,17 @@
 // Formatting helpers. Date/priority/initials formatting
 // is shared with the board through lib/fmt so a chip reads the same everywhere;
 // what's here is what only the shell and the task panel need.
-import { dueLabel, startOfDay } from "../lib/fmt.js";
+import { dueLabel } from "../lib/fmt.js";
 
-export { initials, dueLabel as formatDue, isOverdue, startOfDay } from "../lib/fmt.js";
+export { dueLabel as formatDue, isOverdue } from "../lib/fmt.js";
 
 export function cn(...parts: (string | false | null | undefined)[]): string {
   return parts.filter(Boolean).join(" ");
 }
 
-export function today(): number {
-  return startOfDay(Date.now());
+/** "1 task", "2 tasks". */
+export function plural(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
 }
 
 /** "just now", "4m ago", "3h ago", "2d ago", then a date. */

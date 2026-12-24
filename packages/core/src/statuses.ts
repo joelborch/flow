@@ -1,6 +1,7 @@
 import { findOpenStatus, type Status, type StatusType } from "@flow/shared";
 import { id } from "./id.js";
-import { type StatusRow, toStatus } from "./rows.js";
+import { toStatus } from "./rows.js";
+import { findAll, findOne } from "./sql.js";
 
 // ---------------------------------------------------------------------------
 // Status semantics: statuses are per-list and ordered. Exactly one "open"
@@ -15,8 +16,6 @@ export interface StatusSpec {
   name: string;
   color: string;
   type: StatusType;
-  /** Import only: reuse an id the caller already assigned. */
-  id?: string;
 }
 
 export const DEFAULT_STATUSES: readonly StatusSpec[] = [
@@ -27,7 +26,7 @@ export const DEFAULT_STATUSES: readonly StatusSpec[] = [
 
 /** Order left-to-right and enforce the one-open-first / one-closed-last rule. */
 export function normalizeStatusSpecs(
-  input: ReadonlyArray<{ name: string; color?: string; type: StatusType; id?: string }> | undefined
+  input: ReadonlyArray<{ name: string; color?: string; type: StatusType }> | undefined
 ): StatusSpec[] {
   if (!input || input.length === 0) return [...DEFAULT_STATUSES];
 
@@ -35,7 +34,6 @@ export function normalizeStatusSpecs(
     name: s.name.trim(),
     color: s.color?.trim() || "#8b8f9a",
     type: s.type,
-    id: s.id,
   }));
 
   const seen = new Set<string>();
@@ -48,24 +46,16 @@ export function normalizeStatusSpecs(
     seen.add(key);
   }
 
-  const open = specs.filter((s) => s.type === "open");
-  const closed = specs.filter((s) => s.type === "closed");
-  if (open.length !== 1) {
-    throw new Error(
-      `A list needs exactly one status of type "open", got ${open.length} (${
-        open.map((s) => s.name).join(", ") || "none"
-      }).`
-    );
-  }
-  if (closed.length !== 1) {
-    throw new Error(
-      `A list needs exactly one status of type "closed", got ${closed.length} (${
-        closed.map((s) => s.name).join(", ") || "none"
-      }).`
-    );
-  }
+  const exactlyOne = (type: "open" | "closed"): StatusSpec => {
+    const found = specs.filter((s) => s.type === type);
+    if (found.length !== 1) {
+      const names = found.map((s) => s.name).join(", ") || "none";
+      throw new Error(`A list needs exactly one status of type "${type}", got ${found.length} (${names}).`);
+    }
+    return found[0]!;
+  };
   // Open first, closed last, customs keep their given order in between.
-  return [open[0]!, ...specs.filter((s) => s.type === "custom"), closed[0]!];
+  return [exactlyOne("open"), ...specs.filter((s) => s.type === "custom"), exactlyOne("closed")];
 }
 
 export function insertStatuses(
@@ -73,52 +63,29 @@ export function insertStatuses(
   listId: string,
   specs: readonly StatusSpec[]
 ): Status[] {
-  const out: Status[] = [];
-  specs.forEach((spec, i) => {
-    // A caller-supplied id that already exists (on ANY list — the id is the
-    // table's primary key) gets replaced with a fresh one rather than letting
-    // the insert throw and silently strip this list of its status set. The
-    // ClickUp import hit exactly this: inherited space-default statuses share
-    // one ClickUp id across many lists.
-    let statusId = spec.id ?? id("st_");
-    if (
-      spec.id !== undefined &&
-      sql.exec("SELECT 1 FROM statuses WHERE id = ?", spec.id).toArray().length > 0
-    ) {
-      statusId = id("st_");
-    }
+  return specs.map((spec, position) => {
+    const status: Status = { id: id("st_"), ...spec, position };
     sql.exec(
       "INSERT INTO statuses (id, list_id, name, color, type, position) VALUES (?, ?, ?, ?, ?, ?)",
-      statusId,
+      status.id,
       listId,
-      spec.name,
-      spec.color,
-      spec.type,
-      i
+      status.name,
+      status.color,
+      status.type,
+      status.position
     );
-    out.push({ id: statusId, name: spec.name, color: spec.color, type: spec.type, position: i });
+    return status;
   });
-  return out;
 }
 
+export const STATUS_COLUMNS = "id, list_id, name, color, type, position";
+
 export function listStatuses(sql: SqlStorage, listId: string): Status[] {
-  return sql
-    .exec<StatusRow>(
-      "SELECT id, list_id, name, color, type, position FROM statuses WHERE list_id = ? ORDER BY position",
-      listId
-    )
-    .toArray()
-    .map(toStatus);
+  return findAll(sql, toStatus, `SELECT ${STATUS_COLUMNS} FROM statuses WHERE list_id = ? ORDER BY position`, listId);
 }
 
 export function getStatus(sql: SqlStorage, statusId: string): Status | null {
-  const rows = sql
-    .exec<StatusRow>(
-      "SELECT id, list_id, name, color, type, position FROM statuses WHERE id = ?",
-      statusId
-    )
-    .toArray();
-  return rows.length === 0 ? null : toStatus(rows[0]!);
+  return findOne(sql, toStatus, `SELECT ${STATUS_COLUMNS} FROM statuses WHERE id = ?`, statusId);
 }
 
 /** The list's "open" status — the default for newly created tasks. */

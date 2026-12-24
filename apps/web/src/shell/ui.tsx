@@ -2,8 +2,9 @@
 // chips. One accent (#5b5bd6) is used across the whole app; everything else is
 // restrained neutrals.
 import type { ComponentChildren, RefObject, VNode } from "preact";
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { Priority, User } from "@flow/shared";
+import { errorMessage } from "../lib/api.js";
 import {
   avatarHue, initials, PRIORITY_COLOR, PRIORITY_LABEL, PRIORITY_ORDER,
 } from "../lib/fmt.js";
@@ -13,7 +14,7 @@ import { cn } from "./format.js";
 // panel and the same chip on a board card are identical.
 export { PRIORITY_COLOR, PRIORITY_LABEL, PRIORITY_ORDER as PRIORITIES };
 
-// --- dialog focus ------------------------------------------------------------
+// --- dialogs -----------------------------------------------------------------
 
 const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -38,50 +39,113 @@ function focusableIn(container: HTMLElement): HTMLElement[] {
  * hook sees that element already focused and leaves it alone.
  */
 export function useDialogFocus(containerRef: RefObject<HTMLElement | null>, open = true): void {
-  const restoreRef = useRef<HTMLElement | null>(null);
-
   useEffect(() => {
     if (!open) return;
-    restoreRef.current = document.activeElement as HTMLElement | null;
-    const container = containerRef.current;
-    if (container && !container.contains(document.activeElement)) {
-      const first = focusableIn(container)[0];
-      (first ?? container).focus({ preventScroll: true });
+    const restoreTo = document.activeElement as HTMLElement | null;
+    const opened = containerRef.current;
+    if (opened && !opened.contains(restoreTo)) {
+      (focusableIn(opened)[0] ?? opened).focus({ preventScroll: true });
     }
-    return () => {
-      const el = restoreRef.current;
-      if (el && document.contains(el)) el.focus({ preventScroll: true });
-    };
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Tab") return;
       const container = containerRef.current;
-      if (!container) return;
+      if (e.key !== "Tab" || !container) return;
       const items = focusableIn(container);
-      if (items.length === 0) {
-        e.preventDefault();
-        container.focus();
-        return;
-      }
-      const first = items[0]!;
-      const last = items[items.length - 1]!;
+      const [first, last] = [items[0], items.at(-1)];
+      const edge = e.shiftKey ? first : last;
+      const wrapTo = e.shiftKey ? last : first;
       const active = document.activeElement;
-      if (e.shiftKey) {
-        if (active === first || !container.contains(active)) {
-          e.preventDefault();
-          last.focus();
-        }
-      } else if (active === last || !container.contains(active)) {
-        e.preventDefault();
-        first.focus();
-      }
+      if (wrapTo && active !== edge && container.contains(active)) return;
+      e.preventDefault();
+      (wrapTo ?? container).focus();
     };
     document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      if (restoreTo && document.contains(restoreTo)) restoreTo.focus({ preventScroll: true });
+    };
   }, [open]);
+}
+
+/**
+ * Escape closes whatever is on top and nothing else: the key is taken in the
+ * capture phase and stopped, so the task panel, menu or drawer underneath never
+ * sees it. `onEscape` is captured when `active` turns on.
+ */
+export function useEscape(onEscape: () => void, active = true): void {
+  useEffect(() => {
+    if (!active) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      onEscape();
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+  }, [active]);
+}
+
+/** A dialog over a scrim. Escape closes it, and so does pressing the scrim
+ *  (`onScrim` overrides that half). Pass `panelRef` to pair it with useDialogFocus. */
+export function Modal({
+  label,
+  scrimClass,
+  panelClass,
+  panelRef,
+  onClose,
+  onScrim = onClose,
+  children,
+}: {
+  label: string;
+  scrimClass: string;
+  panelClass: string;
+  panelRef?: RefObject<HTMLDivElement | null>;
+  onClose: () => void;
+  onScrim?: () => void;
+  children: ComponentChildren;
+}) {
+  useEscape(onClose);
+  return (
+    <div
+      class={scrimClass}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onScrim();
+      }}
+    >
+      <div
+        ref={panelRef}
+        tabIndex={panelRef && -1}
+        role="dialog"
+        aria-modal="true"
+        aria-label={label}
+        class={panelClass}
+      >
+        {children}
+      </div>
+    </div>
+  );
+}
+
+// --- writes ------------------------------------------------------------------
+
+/**
+ * One write at a time. `busy` is up while it runs, a second submit meanwhile is
+ * ignored, and a failure reaches `onError` as a sentence to show.
+ */
+export function useSubmit() {
+  const [busy, setBusy] = useState(false);
+  async function submit(write: () => Promise<void>, onError: (message: string) => void): Promise<void> {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await write();
+    } catch (err) {
+      onError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return [busy, submit] as const;
 }
 
 // --- icons -----------------------------------------------------------------
@@ -110,6 +174,10 @@ function svg(path: VNode | VNode[]) {
 
 export const ChevronRight = svg(<path d="M6 3.5 10.5 8 6 12.5" />);
 export const ChevronDown = svg(<path d="M3.5 6 8 10.5 12.5 6" />);
+/** Down while the thing it discloses is open, right while it's closed. */
+export function Chevron({ open, class: cls }: IconProps & { open: boolean }) {
+  return open ? <ChevronDown class={cls} /> : <ChevronRight class={cls} />;
+}
 export const Check = svg(<path d="M3 8.5 6.25 11.75 13 5" />);
 export const X = svg(<path d="M4 4l8 8M12 4l-8 8" />);
 export const Plus = svg(<path d="M8 3.5v9M3.5 8h9" />);
@@ -139,7 +207,7 @@ export const CalendarIcon = svg([
   <rect x="2.5" y="3.5" width="11" height="10" rx="2" />,
   <path d="M2.5 6.5h11M5.5 2v2M10.5 2v2" />,
 ]);
-export const FlagIcon = svg(<path d="M4 14V2.5h8l-1.5 3 1.5 3H4" />);
+const FlagIcon = svg(<path d="M4 14V2.5h8l-1.5 3 1.5 3H4" />);
 export const TagIcon = svg([
   <path d="M8.5 2.5H13V7l-6 6-4.5-4.5 6-6Z" />,
   <circle cx="10.75" cy="5.25" r=".9" fill="currentColor" stroke="none" />,
@@ -214,20 +282,23 @@ export function TitleLinkIcon({ url, class: cls }: { url: string; class?: string
 
 // --- avatar ----------------------------------------------------------------
 
+const AVATAR_SIZE = {
+  xs: "h-4 w-4 text-[8px]",
+  card: "h-[18px] w-[18px] shrink-0 text-[9px] tracking-wide",
+  sm: "h-5 w-5 text-[9px]",
+  md: "h-6 w-6 text-[10px]",
+};
+
 export function Avatar({
   user,
   size = "md",
   title,
 }: {
   user: User | null | undefined;
-  size?: "xs" | "card" | "sm" | "md";
+  size?: keyof typeof AVATAR_SIZE;
   title?: string;
 }) {
-  const dims =
-    size === "xs" ? "h-4 w-4 text-[8px]"
-    : size === "card" ? "h-[18px] w-[18px] shrink-0 text-[9px] tracking-wide"
-    : size === "sm" ? "h-5 w-5 text-[9px]"
-    : "h-6 w-6 text-[10px]";
+  const dims = AVATAR_SIZE[size];
 
   if (!user) {
     return (
@@ -283,8 +354,6 @@ export function StatusDot({ color, class: cls }: { color: string; class?: string
 }
 
 // --- menu (popover) -------------------------------------------------------
-// Escape is handled in the capture phase and stopped, so a nested menu closes
-// before the task panel's own Escape handler sees the key.
 
 export function Menu({
   trigger,
@@ -307,20 +376,10 @@ export function Menu({
     const onDown = (e: MouseEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        setOpen(false);
-      }
-    };
     document.addEventListener("mousedown", onDown, true);
-    document.addEventListener("keydown", onKey, true);
-    return () => {
-      document.removeEventListener("mousedown", onDown, true);
-      document.removeEventListener("keydown", onKey, true);
-    };
+    return () => document.removeEventListener("mousedown", onDown, true);
   }, [open]);
+  useEscape(() => setOpen(false), open);
 
   return (
     <div class="relative" ref={ref}>
@@ -407,9 +466,8 @@ export function UserSearchMenu({
   const [q, setQ] = useState("");
   const matches = useMemo(() => {
     const needle = q.trim().toLowerCase();
-    const active = users.filter((u) => !u.deactivated || u.id === selectedId);
-    if (!needle) return active.slice(0, 50);
-    return active
+    return users
+      .filter((u) => !u.deactivated || u.id === selectedId)
       .filter((u) => u.name.toLowerCase().includes(needle) || u.email.toLowerCase().includes(needle))
       .slice(0, 50);
   }, [q, users, selectedId]);
@@ -493,22 +551,22 @@ export const PILL_TONE: Record<PillTone, string> = {
   outline: "bg-surface text-muted ring-1 ring-inset ring-line",
 };
 
-export function Pill({
+/** A pill holding one truncating label; `after` sits beside it, never clipped. */
+export function Tag({
   children,
   tone = "neutral",
-  size = "md",
   title,
-  class: cls,
+  after,
 }: {
   children: ComponentChildren;
   tone?: PillTone;
-  size?: "md" | "sm";
   title?: string;
-  class?: string;
+  after?: ComponentChildren;
 }) {
   return (
-    <span title={title} class={cn(size === "sm" ? PILL_SM : PILL, PILL_TONE[tone], cls)}>
-      {children}
+    <span title={title} class={cn(PILL, PILL_TONE[tone])}>
+      <span class="truncate">{children}</span>
+      {after}
     </span>
   );
 }
@@ -525,29 +583,39 @@ export function Chip({
   title?: string;
 }) {
   return (
-    <span
+    <Tag
       title={title}
-      class={cn(
-        PILL,
-        PILL_TONE[tone === "warn" ? "danger" : tone]
-      )}
+      tone={tone === "warn" ? "danger" : tone}
+      after={
+        onRemove && (
+          <button
+            type="button"
+            onClick={onRemove}
+            aria-label="Remove"
+            class="-mr-0.5 rounded p-0.5 opacity-55 transition-opacity hover:opacity-100"
+          >
+            <X class="h-2.5 w-2.5" />
+          </button>
+        )
+      }
     >
-      <span class="truncate">{children}</span>
-      {onRemove && (
-        <button
-          type="button"
-          onClick={onRemove}
-          aria-label="Remove"
-          class="-mr-0.5 rounded p-0.5 opacity-55 transition-opacity hover:opacity-100"
-        >
-          <X class="h-2.5 w-2.5" />
-        </button>
-      )}
-    </span>
+      {children}
+    </Tag>
   );
 }
 
 // --- button ------------------------------------------------------------------
+
+const BUTTON_SIZE = {
+  xs: "h-[24px] px-2 text-[12px]",
+  sm: "h-[28px] px-2.5 text-[13px]",
+};
+const BUTTON_TONE = {
+  primary: "border-accent bg-accent text-white hover:bg-accent/90",
+  danger: "border-danger/40 bg-danger-soft text-danger hover:border-danger/70",
+  default: "border-line bg-surface text-text hover:border-line-strong hover:bg-raised",
+  ghost: "border-transparent bg-transparent text-muted hover:bg-bg hover:text-text",
+};
 
 export function Button({
   children,
@@ -560,8 +628,8 @@ export function Button({
 }: {
   children: ComponentChildren;
   onClick?: () => void;
-  tone?: "default" | "primary" | "danger" | "ghost";
-  size?: "sm" | "xs";
+  tone?: keyof typeof BUTTON_TONE;
+  size?: keyof typeof BUTTON_SIZE;
   disabled?: boolean;
   type?: "button" | "submit";
   /** For a short label repeated down a list ("Edit", "Copy"), so each one still
@@ -576,11 +644,8 @@ export function Button({
       aria-label={ariaLabel}
       class={cn(
         "inline-flex shrink-0 items-center gap-1.5 rounded-lg border font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50",
-        size === "xs" ? "h-[24px] px-2 text-[12px]" : "h-[28px] px-2.5 text-[13px]",
-        tone === "primary" && "border-accent bg-accent text-white hover:bg-accent/90",
-        tone === "danger" && "border-danger/40 bg-danger-soft text-danger hover:border-danger/70",
-        tone === "default" && "border-line bg-surface text-text hover:border-line-strong hover:bg-raised",
-        tone === "ghost" && "border-transparent bg-transparent text-muted hover:bg-bg hover:text-text"
+        BUTTON_SIZE[size],
+        BUTTON_TONE[tone]
       )}
     >
       {children}
@@ -609,32 +674,42 @@ export function ErrorNote({ message, onRetry }: { message: string; onRetry?: () 
   );
 }
 
-export function useCopy(): [boolean, (text: string) => void] {
+export function CopyButton({ value, ariaLabel }: { value: string; ariaLabel?: string }) {
   const [copied, setCopied] = useState(false);
-  const copy = useCallback((text: string) => {
-    const done = () => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
-    };
+  const showCopied = () => {
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1600);
+  };
+  const copy = () => {
     if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(text).then(done, () => setCopied(false));
+      navigator.clipboard.writeText(value).then(showCopied, () => setCopied(false));
       return;
     }
     // Older/insecure-context fallback so the value is never simply unobtainable.
     const el = document.createElement("textarea");
-    el.value = text;
+    el.value = value;
     el.style.position = "fixed";
     el.style.opacity = "0";
     document.body.append(el);
     el.select();
     try {
       document.execCommand("copy");
-      done();
+      showCopied();
     } finally {
       el.remove();
     }
-  }, []);
-  return [copied, copy];
+  };
+  return (
+    <Button size="xs" ariaLabel={ariaLabel} onClick={copy}>
+      {copied ? (
+        <>
+          <Check class="h-3 w-3 text-ok" /> Copied
+        </>
+      ) : (
+        "Copy"
+      )}
+    </Button>
+  );
 }
 
 /** Monospace block with a copy button. `warning` is for values shown once. */
@@ -647,22 +722,13 @@ export function CopyBlock({
   label: string;
   warning?: string;
 }) {
-  const [copied, copy] = useCopy();
   return (
     <div class="rounded-lg border border-line bg-raised">
       <div class="flex items-center gap-2 border-b border-line px-2.5 py-1.5">
         <span class="min-w-0 flex-1 truncate text-[11px] font-semibold uppercase tracking-[0.07em] text-faint">
           {label}
         </span>
-        <Button size="xs" onClick={() => copy(value)}>
-          {copied ? (
-            <>
-              <Check class="h-3 w-3 text-ok" /> Copied
-            </>
-          ) : (
-            "Copy"
-          )}
-        </Button>
+        <CopyButton value={value} />
       </div>
       <pre class="scroll-y max-h-40 overflow-x-auto px-2.5 py-2 font-mono text-[12px] leading-relaxed text-text">
         {value}

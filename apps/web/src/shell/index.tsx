@@ -1,19 +1,10 @@
 // The app frame: sidebar, top bar, main content, and
 // the task panel with its URL binding.
-//
-// Exports consumed by main.tsx / the board:
-//   default Shell           — <Shell>{board}</Shell>
-//   openTask(taskId)        — opens the panel and pushes /t/:taskId
-//   closeTask()             — closes it and restores the previous URL
-//   openTaskId, activeView, activeListId, openList, showMyWork
-//   openSettings/closeSettings/settingsOpen — the /settings view
-//   openPalette/togglePalette/paletteOpen   — the ⌘K command palette
-//
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { initTheme, isDark, toggleDark } from "../lib/theme.js";
 import { Settings, SettingsTopBar } from "../settings/index.js";
-import { openSettings, settingsOpen } from "../settings/route.js";
+import { settingsOpen } from "../settings/route.js";
 import { TaskPanel } from "../task/TaskPanel.js";
 import { MyWork } from "./MyWork.js";
 import { NewListDialog } from "./organize.js";
@@ -23,17 +14,8 @@ import { QuickAddDialog } from "./QuickAddDialog.js";
 import { Sidebar } from "./Sidebar.js";
 import { TopBar } from "./TopBar.js";
 import { cn } from "./format.js";
-import { KEYFRAMES, Moon, Sun, useDialogFocus } from "./ui.js";
+import { KEYFRAMES, Moon, Sun, useDialogFocus, useEscape } from "./ui.js";
 import { activeView, closeDrawer, closeTask, drawerOpen, openTaskId } from "./nav.js";
-
-export {
-  activeListId, activeView, closeTask, openList, openTask, openTaskId, showMyWork,
-  type View,
-} from "./nav.js";
-export { openSettings, closeSettings, settingsOpen } from "../settings/route.js";
-export { openPalette, closePalette, togglePalette, paletteOpen } from "./palette.js";
-export { openOnboarding, dismissOnboarding, ONBOARDED_KEY } from "./onboarding.js";
-export { openQuickAdd, closeQuickAdd, quickAddOpen } from "./quick-add.js";
 
 /**
  * Light/dark toggle in the shell's own header strip, next to the sidebar. The
@@ -94,19 +76,7 @@ function SidebarFrame() {
   // and stealing focus into it there would be surprising.
   useDialogFocus(frameRef, modal);
 
-  // Escape closes the drawer, in the capture phase and stopped, so the same
-  // key does not also close the task panel underneath it.
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.preventDefault();
-      e.stopPropagation();
-      closeDrawer();
-    };
-    document.addEventListener("keydown", onKey, true);
-    return () => document.removeEventListener("keydown", onKey, true);
-  }, [open]);
+  useEscape(closeDrawer, open);
 
   return (
     <>

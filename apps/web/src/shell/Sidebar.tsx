@@ -8,22 +8,24 @@
 // actually care about gets pinned to the top. See shell/prefs.ts for what
 // survives a reload.
 import type { List, Space } from "@flow/shared";
-import { listById, me, statusById, updateList, updateSpace, type StoreTask } from "../store/index.js";
+import { me, updateList, updateSpace, type StoreTask } from "../store/index.js";
 import {
-  listsOfSpace, myOpenSubtasks, myOpenTasks, openCountOfList, openCountOfSpace, orderedSpaces, spaceById,
+  breadcrumb, listById, listsOfSpace, myOpenSubtasks, myOpenTasks, openCountOfList, openCountOfSpace,
+  orderedSpaces, spaceById, statusOfTask,
 } from "./data.js";
-import { cn, relativeTime } from "./format.js";
-import { activeView, closeDrawer, openList, openTask, showArchived, showMyWork } from "./nav.js";
+import { cn, plural, relativeTime } from "./format.js";
 import {
-  AddListButton, NewSpaceComposer, RenameRow, RowMenu, renamingId, startRename,
+  activeListId, activeView, closeDrawer, openList, openTask, showArchived, showMyWork,
+} from "./nav.js";
+import {
+  AddListButton, NavButton, NewSpaceComposer, RenameRow, RowMenu, renamingId,
 } from "./organize.js";
 import {
   DORMANT_MIN, expandedSpaces, dormantOpen, isPinned, pinnedLists, setSidebarMode, sidebarMode,
   toggleDormant, togglePin, toggleSpace, type SidebarMode,
 } from "./prefs.js";
 import { recentListRows, recentTaskRows } from "./recents.js";
-import { Archive, ChevronDown, ChevronRight, Inbox, LockIcon, StatusDot, X, HelpIcon,
-} from "./ui.js";
+import { Archive, Chevron, HelpIcon, Inbox, LockIcon, StatusDot, X } from "./ui.js";
 import { openOnboarding } from "./onboarding.js";
 
 function Wordmark() {
@@ -64,11 +66,7 @@ function ActiveRail() {
  * button inside a button is invalid and swallows the inner click.
  */
 function SpaceHeader({ space, collapsed, focused }: { space: Space; collapsed: boolean; focused: boolean }) {
-  const renaming = renamingId.value === space.id;
   const openCount = openCountOfSpace(space.id);
-  const stopRename = (): void => {
-    renamingId.value = null;
-  };
 
   return (
     <div class="group flex w-full items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-semibold uppercase tracking-[0.07em] text-faint">
@@ -79,22 +77,18 @@ function SpaceHeader({ space, collapsed, focused }: { space: Space; collapsed: b
         aria-label={`${collapsed ? "Expand" : "Collapse"} ${space.name}`}
         class="flex shrink-0 items-center transition-colors hover:text-muted"
       >
-        {collapsed ? <ChevronRight class="h-3 w-3" /> : <ChevronDown class="h-3 w-3" />}
+        <Chevron open={!collapsed} class="h-3 w-3" />
       </button>
 
       {space.color && (
         <span class="h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: space.color }} />
       )}
 
-      {renaming ? (
+      {renamingId.value === space.id ? (
         <RenameRow
           value={space.name}
           class="text-[11px] font-semibold uppercase tracking-[0.07em]"
-          onCancel={stopRename}
-          onCommit={(name) => {
-            stopRename();
-            void updateSpace(space.id, { name });
-          }}
+          onCommit={(name) => void updateSpace(space.id, { name })}
         />
       ) : (
         <>
@@ -124,7 +118,7 @@ function SpaceHeader({ space, collapsed, focused }: { space: Space; collapsed: b
             label={`${space.name} actions`}
             show={focused}
             actions={[
-              { label: "Rename", onSelect: () => startRename(space.id) },
+              { label: "Rename", onSelect: () => (renamingId.value = space.id) },
               {
                 label: space.archived ? "Unarchive" : "Archive",
                 onSelect: () => void updateSpace(space.id, { archived: !space.archived }),
@@ -138,52 +132,32 @@ function SpaceHeader({ space, collapsed, focused }: { space: Space; collapsed: b
 }
 
 /**
- * One list. `breadcrumb` is the owning space's name, shown only in the Pinned
- * section — up there the row has no group header above it to say where it
- * lives, so it carries its own.
+ * One list. `spaceName` is shown only outside the space tree (Pinned, Recent):
+ * there the row has no group header above it to say where it lives, so it
+ * carries its own.
  */
-function ListRow({
-  list,
-  active,
-  breadcrumb,
-}: {
-  list: List;
-  active: boolean;
-  breadcrumb?: string;
-}) {
+function ListRow({ list, active, spaceName }: { list: List; active: boolean; spaceName?: string }) {
   const count = openCountOfList(list.id);
-  const pinned = isPinned(list.id);
-  const renaming = renamingId.value === list.id;
-  const stopRename = (): void => {
-    renamingId.value = null;
-  };
 
   return (
     <div
       class={cn(
         "group relative flex w-full items-center gap-2 rounded-lg py-[5px] pr-1.5 text-[13px] transition-colors",
-        breadcrumb === undefined ? "pl-[26px]" : "pl-2",
+        spaceName === undefined ? "pl-[26px]" : "pl-2",
         active ? "bg-accent-soft font-medium text-text" : "text-muted hover:bg-raised hover:text-text",
         list.archived && !active && "text-faint"
       )}
     >
       {active && <ActiveRail />}
 
-      {renaming ? (
-        <RenameRow
-          value={list.name}
-          onCancel={stopRename}
-          onCommit={(name) => {
-            stopRename();
-            void updateList(list.id, { name });
-          }}
-        />
+      {renamingId.value === list.id ? (
+        <RenameRow value={list.name} onCommit={(name) => void updateList(list.id, { name })} />
       ) : (
         <>
           <button
             type="button"
             onClick={() => openList(list.spaceId, list.id)}
-            title={breadcrumb === undefined ? list.name : `${breadcrumb} / ${list.name}`}
+            title={spaceName === undefined ? list.name : `${spaceName} / ${list.name}`}
             class="min-w-0 flex-1 text-left"
           >
             <span
@@ -194,9 +168,9 @@ function ListRow({
             >
               {list.name}
             </span>
-            {breadcrumb !== undefined && (
+            {spaceName !== undefined && (
               <span class="block truncate text-[11px] font-normal leading-[1.35] text-faint">
-                {breadcrumb}
+                {spaceName}
               </span>
             )}
           </button>
@@ -221,8 +195,8 @@ function ListRow({
             class="absolute right-1.5 top-1/2 -translate-y-1/2 bg-inherit"
             label={`${list.name} actions`}
             actions={[
-              { label: "Rename", onSelect: () => startRename(list.id) },
-              { label: pinned ? "Unpin" : "Pin", onSelect: () => togglePin(list.id) },
+              { label: "Rename", onSelect: () => (renamingId.value = list.id) },
+              { label: isPinned(list.id) ? "Unpin" : "Pin", onSelect: () => togglePin(list.id) },
               {
                 label: list.archived ? "Unarchive" : "Archive",
                 onSelect: () => void updateList(list.id, { archived: !list.archived }),
@@ -235,6 +209,43 @@ function ListRow({
   );
 }
 
+function GroupLabel({ children }: { children: string }) {
+  return (
+    <p class="px-1.5 pb-1 pt-0.5 text-[11px] font-semibold uppercase tracking-[0.07em] text-faint">
+      {children}
+    </p>
+  );
+}
+
+/** A labelled run of lists drawn from any space, so every row names its own. */
+function ListSection({
+  label,
+  lists,
+  activeListId,
+}: {
+  label: string;
+  lists: List[];
+  activeListId: string | null;
+}) {
+  if (lists.length === 0) return null;
+  return (
+    <>
+      <GroupLabel>{label}</GroupLabel>
+      <ul class="mb-2">
+        {lists.map((list) => (
+          <li key={list.id}>
+            <ListRow
+              list={list}
+              active={activeListId === list.id}
+              spaceName={spaceById(list.spaceId)?.name ?? "—"}
+            />
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
 /**
  * Pins, resolved against the store and rendered in pin order. Ids that no
  * longer name a list (deleted elsewhere, or a stale key from another
@@ -242,29 +253,12 @@ function ListRow({
  * storage, and a resurrected id is a pin the user still wanted.
  */
 function PinnedSection({ activeListId }: { activeListId: string | null }) {
-  const byId = listById.value;
-  const rows = pinnedLists.value
-    .map((id) => byId.get(id))
-    .filter((l): l is List => l !== undefined);
-
+  const rows = pinnedLists.value.flatMap((id) => listById(id) ?? []);
   if (rows.length === 0) return null;
 
   return (
     <>
-      <p class="px-1.5 pb-1 pt-0.5 text-[11px] font-semibold uppercase tracking-[0.07em] text-faint">
-        Pinned
-      </p>
-      <ul class="mb-2">
-        {rows.map((list) => (
-          <li key={list.id}>
-            <ListRow
-              list={list}
-              active={activeListId === list.id}
-              breadcrumb={spaceById(list.spaceId)?.name ?? "—"}
-            />
-          </li>
-        ))}
-      </ul>
+      <ListSection label="Pinned" lists={rows} activeListId={activeListId} />
       <div class="mx-2 mb-2 h-px bg-line" />
     </>
   );
@@ -279,10 +273,8 @@ function DormantToggle({ spaceId, count, open }: { spaceId: string; count: numbe
       aria-expanded={open}
       class="flex w-full items-center gap-1.5 rounded-lg py-[5px] pl-2 pr-1.5 text-left text-[13px] text-faint transition-colors hover:bg-raised hover:text-muted"
     >
-      {open ? <ChevronDown class="h-3 w-3" /> : <ChevronRight class="h-3 w-3" />}
-      <span class="min-w-0 flex-1 truncate">
-        {count} inactive {count === 1 ? "list" : "lists"}
-      </span>
+      <Chevron open={open} class="h-3 w-3" />
+      <span class="min-w-0 flex-1 truncate">{plural(count, "inactive list")}</span>
     </button>
   );
 }
@@ -295,23 +287,23 @@ function DormantToggle({ spaceId, count, open }: { spaceId: string; count: numbe
  * them a second time would make the toggle look broken.
  */
 function SpaceGroup({ space, activeListId }: { space: Space; activeListId: string | null }) {
-  const includeArchived = showArchived.value;
   const collapsed = !expandedSpaces.value.has(space.id);
-  const spaceLists = listsOfSpace(space.id, includeArchived);
+  const spaceLists = listsOfSpace(space.id, showArchived.value);
   // The space holding the open list keeps its + and ⋯ on show; every other
   // space reveals them on hover only.
   const focused = activeListId !== null && spaceLists.some((l) => l.id === activeListId);
 
-  const live: List[] = [];
-  const dormant: List[] = [];
-  for (const l of spaceLists) {
-    const quiet =
-      !l.archived && l.id !== activeListId && openCountOfList(l.id) === 0;
-    (quiet ? dormant : live).push(l);
-  }
+  const quiet = (l: List): boolean =>
+    !l.archived && l.id !== activeListId && openCountOfList(l.id) === 0;
+  const dormant = spaceLists.filter(quiet);
   const bucketed = dormant.length >= DORMANT_MIN;
-  const visible = bucketed ? live : spaceLists;
+  const visible = bucketed ? spaceLists.filter((l) => !quiet(l)) : spaceLists;
   const dormantShown = bucketed && dormantOpen.value.has(space.id);
+  const row = (list: List) => (
+    <li key={list.id}>
+      <ListRow list={list} active={activeListId === list.id} />
+    </li>
+  );
 
   return (
     <div class="mb-1">
@@ -322,34 +314,16 @@ function SpaceGroup({ space, activeListId }: { space: Space; activeListId: strin
           {spaceLists.length === 0 && (
             <li class="px-2 py-1 pl-[26px] text-[13px] text-faint">No lists</li>
           )}
-          {visible.map((list) => (
-            <li key={list.id}>
-              <ListRow list={list} active={activeListId === list.id} />
-            </li>
-          ))}
+          {visible.map(row)}
           {bucketed && (
             <li>
               <DormantToggle spaceId={space.id} count={dormant.length} open={dormantShown} />
             </li>
           )}
-          {dormantShown &&
-            dormant.map((list) => (
-              <li key={list.id}>
-                <ListRow list={list} active={false} />
-              </li>
-            ))}
+          {dormantShown && dormant.map(row)}
         </ul>
       )}
     </div>
-  );
-}
-
-/** Group heading, same type as the Pinned label above. */
-function GroupLabel({ children }: { children: string }) {
-  return (
-    <p class="px-1.5 pb-1 pt-0.5 text-[11px] font-semibold uppercase tracking-[0.07em] text-faint">
-      {children}
-    </p>
   );
 }
 
@@ -396,10 +370,8 @@ function ModeSwitch() {
  * title, and "when" is a two-character column on the right.
  */
 function RecentTaskRow({ task, at }: { task: StoreTask; at: number }) {
-  const status = statusById.value.get(task.statusId);
-  const list = listById.value.get(task.listId);
-  const space = spaceById(list?.spaceId);
-  const crumb = [space?.name, list?.name].filter(Boolean).join(" / ");
+  const status = statusOfTask(task);
+  const crumb = breadcrumb(task.listId);
 
   return (
     <button
@@ -440,23 +412,7 @@ function RecentPanel({ activeListId }: { activeListId: string | null }) {
 
   return (
     <>
-      {lists.length > 0 && (
-        <>
-          <GroupLabel>Lists</GroupLabel>
-          <ul class="mb-2">
-            {lists.map((list) => (
-              <li key={list.id}>
-                <ListRow
-                  list={list}
-                  active={activeListId === list.id}
-                  breadcrumb={spaceById(list.spaceId)?.name ?? "—"}
-                />
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
-
+      <ListSection label="Lists" lists={lists} activeListId={activeListId} />
       {taskRows.length > 0 && (
         <>
           <GroupLabel>Tasks</GroupLabel>
@@ -474,14 +430,13 @@ function RecentPanel({ activeListId }: { activeListId: string | null }) {
 }
 
 export function Sidebar() {
-  const view = activeView.value;
+  const onMyWork = activeView.value.kind === "my-work";
+  const activeId = activeListId.value;
   const includeArchived = showArchived.value;
   const spaceList = orderedSpaces(includeArchived);
   // Tasks plus checklist steps assigned to me — the same population My Work
   // itself counts, so the badge and the header never disagree.
   const myCount = myOpenTasks(me.value?.id).length + myOpenSubtasks(me.value?.id).length;
-  const activeId = view.kind === "list" ? view.listId : null;
-  const mode = sidebarMode.value;
 
   return (
     <nav
@@ -496,13 +451,13 @@ export function Sidebar() {
           onClick={showMyWork}
           class={cn(
             "relative flex w-full items-center gap-2 rounded-lg px-2 py-[6px] text-[13px] transition-colors",
-            view.kind === "my-work"
+            onMyWork
               ? "bg-accent-soft font-medium text-text"
               : "text-muted hover:bg-raised hover:text-text"
           )}
         >
-          {view.kind === "my-work" && <ActiveRail />}
-          <Inbox class={cn("h-4 w-4", view.kind === "my-work" ? "text-accent" : "text-faint")} />
+          {onMyWork && <ActiveRail />}
+          <Inbox class={cn("h-4 w-4", onMyWork ? "text-accent" : "text-faint")} />
           <span class="min-w-0 flex-1 truncate text-left">My Work</span>
           {myCount > 0 && (
             <span class="shrink-0 text-[12px] tabular-nums text-faint">{myCount}</span>
@@ -515,7 +470,7 @@ export function Sidebar() {
       <div class="mx-4 h-px bg-line" />
 
       <div class="scroll-y min-h-0 flex-1 overflow-y-auto px-2 py-2">
-        {mode === "recent" ? (
+        {sidebarMode.value === "recent" ? (
           <RecentPanel activeListId={activeId} />
         ) : (
           <>
@@ -551,17 +506,14 @@ export function Sidebar() {
           <span class="min-w-0 flex-1 truncate text-left">{includeArchived ? "Hide archived" : "Show archived"}</span>
         </button>
         {/* The welcome guide was reachable only from Settings; this is the help link. */}
-        <button
-          type="button"
+        <NavButton
+          icon={HelpIcon}
+          label="Help and shortcuts"
           onClick={() => {
             closeDrawer();
             openOnboarding();
           }}
-          class="flex w-full items-center gap-2 rounded-lg px-2 py-[6px] text-[13px] text-muted transition-colors hover:bg-raised hover:text-text"
-        >
-          <HelpIcon class="h-3.5 w-3.5 text-faint" />
-          <span class="min-w-0 flex-1 truncate text-left">Help and shortcuts</span>
-        </button>
+        />
       </div>
     </nav>
   );

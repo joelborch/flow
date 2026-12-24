@@ -16,7 +16,7 @@ export default {
     // would seed sample data into a real workspace. Refuse instead.
     if (!isSandbox(env)) return json(500, "the sandbox entry needs SANDBOX=\"true\"");
     const url = new URL(request.url);
-    const isApp = url.pathname.startsWith("/api/") || url.pathname === "/mcp" || url.pathname.startsWith("/mcp/") || url.pathname === "/ws";
+    const isApp = /^\/(?:api\/|mcp(?:\/|$)|ws$)/.test(url.pathname);
     if (!isApp) return landingPage(url.origin, env.SANDBOX_TOKEN ?? "flow_…");
 
     if (env.SANDBOX_RATE_LIMIT) {

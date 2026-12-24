@@ -2,7 +2,7 @@ import { decodeWords } from "postal-mime";
 
 // --- address helpers --------------------------------------------------------
 
-function localPart(address: string): string {
+export function localPart(address: string): string {
   const at = address.lastIndexOf("@");
   return at === -1 ? address : address.slice(0, at);
 }
@@ -15,7 +15,7 @@ function localPart(address: string): string {
  * notifications, no-reply senders) may still open a ticket for an allowed
  * sender, but never gets an acknowledgement.
  */
-export type MailKind = "bounce" | "auto_reply" | "automated" | "personal";
+type MailKind = "bounce" | "auto_reply" | "automated" | "personal";
 
 const BOUNCE_LOCAL_PARTS = new Set(["mailer-daemon", "postmaster"]);
 const BULK_PRECEDENCE = new Set(["bulk", "junk", "list", "auto_reply"]);
@@ -77,7 +77,7 @@ export function isCloudflareAuthservId(authservId: string): boolean {
   return idValue.length <= 100 && CLOUDFLARE_AUTHSERV_RE.test(idValue);
 }
 
-export interface AuthResult {
+interface AuthResult {
   /** "dkim", "spf", "dmarc", … without any "/version". */
   method: string;
   /** "pass", "fail", "softfail", … lowercased. */
@@ -86,7 +86,7 @@ export interface AuthResult {
   props: ReadonlyMap<string, string>;
 }
 
-export interface ParsedAuthResults {
+interface ParsedAuthResults {
   /** ARC instance (`i=`), or null for a plain Authentication-Results header. */
   instance: number | null;
   authservId: string;
@@ -172,7 +172,7 @@ function domainOf(value: string | undefined): string | null {
   return domain.length <= 253 && DOMAIN_RE.test(domain) ? domain : null;
 }
 
-export interface SenderAuthentication {
+interface SenderAuthentication {
   authenticated: boolean;
   /** Which Cloudflare result vouched for the sender's domain, when one did. */
   via: "dmarc" | "dkim" | "spf" | null;

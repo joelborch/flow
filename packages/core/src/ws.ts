@@ -1,20 +1,15 @@
 import { ClientMsg as ClientMsgSchema, type Delta, type ServerMsg } from "@flow/shared";
-import {
-  WS_USER_HEADER,
-  type WorkspaceHost,
-  safeJson,
-  spaceIdForDelta,
-  spaceIdForList,
-} from "./db-helpers.js";
-import type { ChangeRow } from "./rows.js";
+import { WS_USER_HEADER, type WorkspaceHost, spaceIdForDelta, spaceIdForList } from "./db-helpers.js";
+import { type ChangeRow, parseJson } from "./rows.js";
+import { column, findAll, scalar } from "./sql.js";
 import { REPLAY_GAP_LIMIT, bumpResyncFloor, needsSnapshot, resyncFloor } from "./sync-floor.js";
 import { type ScopedDelta, type Turn } from "./turn.js";
 import {
   UNRESOLVED_SPACE_ID,
   deltaVisibleTo,
+  filterSpaceId,
   isPrivilegedDeltaEntity,
   isPrivilegedRole,
-  isSpaceScopedEntity,
   privateSpaceIds,
   roleOf,
   visibleSpaceIds,
@@ -55,7 +50,7 @@ export async function handleWsMessage(
   message: string | ArrayBuffer
 ): Promise<void> {
   if (typeof message !== "string") return;
-  const parsed = ClientMsgSchema.safeParse(safeJson(message));
+  const parsed = ClientMsgSchema.safeParse(parseJson<unknown>(message, null));
   if (!parsed.success) return;
   const msg = parsed.data;
 
@@ -74,28 +69,25 @@ export async function handleWsMessage(
     closeSocket(ws, 1008, "user deactivated");
     return;
   }
-  const max = host.maxSeq();
-  if (msg.sinceSeq === null) {
+  // The resync floor covers the delta-less mutations (membership, visibility):
+  // they change board state without writing to `changes`, so a replay from a
+  // seq at or below the floor would silently skip them — the snapshot path is
+  // the only correct answer there. See ./sync-floor.ts.
+  const { sinceSeq } = msg;
+  const replayable =
+    sinceSeq !== null &&
+    !needsSnapshot({
+      sinceSeq,
+      maxSeq: host.maxSeq(),
+      minSeq: scalar<number | null>(host.sql, "SELECT MIN(seq) AS min FROM changes"),
+      floor: resyncFloor(host.sql),
+      gapLimit: REPLAY_GAP_LIMIT,
+    });
+  if (!replayable) {
     sendWs(ws, { type: "snapshot", snapshot: host.getSnapshot(userId) });
     return;
   }
-  const { min } = host.sql.exec<{ min: number | null }>("SELECT MIN(seq) AS min FROM changes").one();
-  // The resync floor covers the delta-less mutations (import, membership,
-  // visibility): they change board state without writing to `changes`, so a
-  // replay from a seq at or below the floor would silently skip them — the
-  // snapshot path is the only correct answer there. See ./sync-floor.ts.
-  const snapshotNeeded = needsSnapshot({
-    sinceSeq: msg.sinceSeq,
-    maxSeq: max,
-    minSeq: min,
-    floor: resyncFloor(host.sql),
-    gapLimit: REPLAY_GAP_LIMIT,
-  });
-  if (snapshotNeeded) {
-    sendWs(ws, { type: "snapshot", snapshot: host.getSnapshot(userId) });
-    return;
-  }
-  const deltas = filterReplay(host.sql, replay(host.sql, msg.sinceSeq), userId);
+  const deltas = filterReplay(host.sql, replay(host.sql, sinceSeq), userId);
   if (deltas.length > 0) sendWs(ws, { type: "deltas", deltas });
 }
 
@@ -144,16 +136,12 @@ export function broadcastDeltas(host: WorkspaceHost, scoped: ScopedDelta[]): voi
   // did not resolve at emit time gets the unresolved sentinel, so when any
   // private space exists it is withheld from members instead of defaulting
   // to visible. Space-less deltas (`user`) keep null and reach everyone.
-  const effective = scoped.map((s): ScopedDelta => ({
-    delta: s.delta,
-    spaceId:
-      s.spaceId === null && isSpaceScopedEntity(s.delta.entity) ? UNRESOLVED_SPACE_ID : s.spaceId,
-  }));
+  const effective = scoped.map(
+    ({ delta, spaceId }): ScopedDelta => ({ delta, spaceId: filterSpaceId(delta.entity, spaceId) })
+  );
   const touchesPrivate =
     restricted.size > 0 &&
-    effective.some(
-      (s) => s.spaceId !== null && (restricted.has(s.spaceId) || s.spaceId === UNRESOLVED_SPACE_ID)
-    );
+    effective.some(({ spaceId }) => spaceId !== null && (restricted.has(spaceId) || spaceId === UNRESOLVED_SPACE_ID));
   // Automation-rule deltas are owner/admin-only, so their presence forces the
   // per-connection path exactly as a private-space delta does.
   const touchesPrivileged = effective.some((s) => isPrivilegedDeltaEntity(s.delta.entity));
@@ -272,9 +260,7 @@ function connUserId(ws: WebSocket): string {
 
 /** Unknown ids are not "deactivated": they keep the member treatment. */
 function isDeactivated(sql: SqlStorage, userId: string): boolean {
-  if (userId === "") return false;
-  const row = sql.exec<{ deactivated: number }>("SELECT deactivated FROM users WHERE id = ?", userId).toArray()[0];
-  return row?.deactivated === 1;
+  return column<number>(sql, "SELECT deactivated FROM users WHERE id = ?", userId)[0] === 1;
 }
 
 /**
@@ -283,28 +269,25 @@ function isDeactivated(sql: SqlStorage, userId: string): boolean {
  * The stored value survives row deletion, which live resolution does not.
  */
 function replay(sql: SqlStorage, sinceSeq: number): ScopedDelta[] {
-  return sql
-    .exec<ChangeRow>(
-      `SELECT seq, op, entity, entity_id, data, actor_user_id, at, space_id
-       FROM changes WHERE seq > ? ORDER BY seq LIMIT ?`,
-      sinceSeq,
-      REPLAY_GAP_LIMIT
-    )
-    .toArray()
-    .map(
-      (r): ScopedDelta => ({
-        delta: {
-          seq: r.seq,
-          op: r.op as Delta["op"],
-          entity: r.entity as Delta["entity"],
-          id: r.entity_id,
-          data: r.data === null ? null : (JSON.parse(r.data) as Record<string, unknown>),
-          actorUserId: r.actor_user_id,
-          at: r.at,
-        },
-        spaceId: r.space_id,
-      })
-    );
+  return findAll(
+    sql,
+    (r: ChangeRow): ScopedDelta => ({
+      delta: {
+        seq: r.seq,
+        op: r.op as Delta["op"],
+        entity: r.entity as Delta["entity"],
+        id: r.entity_id,
+        data: r.data === null ? null : (JSON.parse(r.data) as Record<string, unknown>),
+        actorUserId: r.actor_user_id,
+        at: r.at,
+      },
+      spaceId: r.space_id,
+    }),
+    `SELECT seq, op, entity, entity_id, data, actor_user_id, at, space_id
+     FROM changes WHERE seq > ? ORDER BY seq LIMIT ?`,
+    sinceSeq,
+    REPLAY_GAP_LIMIT
+  );
 }
 
 /**
@@ -327,7 +310,6 @@ function replay(sql: SqlStorage, sinceSeq: number): ScopedDelta[] {
  */
 function filterReplay(sql: SqlStorage, scoped: ScopedDelta[], userId: string): Delta[] {
   const deltas = scoped.map((s) => s.delta);
-  if (scoped.length === 0) return deltas;
   // Privileged-entity deltas (automation rules) must be filtered for members
   // even when the workspace has no private spaces, so the cheap early-out
   // only applies when neither filter has anything to do.
@@ -342,12 +324,7 @@ function filterReplay(sql: SqlStorage, scoped: ScopedDelta[], userId: string): D
     if (!memo.has(key)) memo.set(key, spaceIdForDelta(sql, d.entity, d.id, undefined));
     return memo.get(key) ?? null;
   };
-  return scoped
-    .filter((s) => {
-      const stored = s.spaceId ?? liveSpaceId(s.delta);
-      const spaceId =
-        stored === null && isSpaceScopedEntity(s.delta.entity) ? UNRESOLVED_SPACE_ID : stored;
-      return deltaVisibleTo(s.delta.entity, spaceId, visible);
-    })
-    .map((s) => s.delta);
+  return deltas.filter((delta, i) =>
+    deltaVisibleTo(delta.entity, filterSpaceId(delta.entity, scoped[i]!.spaceId ?? liveSpaceId(delta)), visible)
+  );
 }
