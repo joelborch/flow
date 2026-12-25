@@ -28,7 +28,7 @@ pnpm typecheck && pnpm test   # everything should pass before you touch config
 
 Flow has no signup flow — Cloudflare Access authenticates an email, and that email must map to an existing workspace user or the request gets a 403. You don't have to touch code for this: a fresh workspace seeds one placeholder owner, and the first time the email you set as `OWNER_EMAIL` in `wrangler.jsonc` authenticates (through Access, or `DEV_NO_AUTH` locally), it automatically claims that seeded owner — same user, your address. So bootstrap is just: set `OWNER_EMAIL`, deploy, sign in.
 
-Roles: `owner` and `admin` can change the workspace shape (spaces, lists, automations), manage other users' API keys, and read inbound tokens; `member` can do all task-level work. Access must also allow the same emails through its own policy (step 4) — Flow's user table and the Access allow-list are two separate doors.
+Roles: `owner` and `admin` can change the workspace shape (spaces, lists, automations), manage other users' API keys, and read inbound tokens; `member` can do all task-level work. Access must also allow the same emails through its own policy (step 5) — Flow's user table and the Access allow-list are two separate doors.
 
 ## 2. Configure the Worker
 
@@ -88,7 +88,7 @@ Notes on the vars:
 
 - `EMAIL_DRY_RUN` — leave `"true"` until email sending is set up (step 6). While true, every email logs its full content instead of sending. Fails closed: any value other than the exact string `"false"` keeps dry-run on.
 - `APP_HOSTNAME` — used to build task URLs in webhook payloads, notification emails, and `{{task.url}}` templates.
-- `ACCESS_TEAM_DOMAIN` / `ACCESS_AUD` — filled in during step 4. You can deploy before Access exists; the API will just reject every browser request until it's wired up.
+- `ACCESS_TEAM_DOMAIN` / `ACCESS_AUD` — filled in during step 5. You can deploy before Access exists; the API will just reject every browser request until it's wired up.
 - `OWNER_EMAIL` — the fallback identity: local dev auth resolves to this user, and inbound webhooks with no dedicated API key act as this user.
 - `EMAIL_FROM` / `EMAIL_FROM_NAME` / `EMAIL_BRAND_NAME` / `EMAIL_REQUESTER_FROM_NAME` — sender address, sender display name, the wordmark shown in the branded email header (falls back to `EMAIL_FROM_NAME`, then `"Flow"`, when unset), and an optional separate sender display name for client-facing intake acknowledgements and email replies.
 - `GLEAP_ATTACHMENT_HOSTS` — comma-separated HTTPS host allowlist for rendered Gleap screenshot URLs fetched by the side-effects queue consumer.
@@ -134,10 +134,10 @@ Because `routes` uses `"custom_domain": true`, wrangler creates the `flow.exampl
 
 ```bash
 curl -s https://flow.example.com/api/health
-# {"ok":true,"service":"flow","ts":...}
+# {"ok":true,"service":"flow","ts":...,"backup":{"lastSuccessAt":null,"lastFailureAt":null,"stale":true}}
 ```
 
-Every other route should now return 401 — auth is enforced, and nothing can get in until Access exists.
+Every authenticated `/api/*` and `/mcp` route (everything except `/api/health`, `/api/setup`, and per-list `/api/inbound/*`) should now return 401 — auth is enforced before Access exists, while `/` serves the SPA setup guide.
 
 ## 5. Cloudflare Access
 
@@ -183,15 +183,16 @@ Flow sends notification and automation email through [Cloudflare Email Sending](
 
 If dry-run is off but the binding or onboarding is missing, sends fail loudly and retry through the queue (landing in `flow-dlq` after 5 attempts) rather than silently dropping mail — check `wrangler tail` if notifications aren't arriving.
 
-Notification defaults per user: assigned-to-me **on**, comment-on-my-task **on**, status-change **off** (it's the noisiest signal, so users opt in), mention **on** (reserved — mention parsing isn't implemented yet). Users manage their own via the UI or `PUT /api/notifications/prefs`. Nobody is ever emailed about their own action.
+Notification defaults per user: assigned-to-me **on**, comment-on-my-task **on**, status-change **off** (it's the noisiest signal, so users opt in), mention **on** (reserved — mention parsing isn't implemented yet). Users manage their own via `GET`/`PUT /api/notifications/prefs`. Nobody is ever emailed about their own action.
 
 ## 7. Mint API keys for agents
 
-Any member can mint a key that acts as themselves; minting a key that impersonates someone else requires owner/admin. In a logged-in browser session (the Access cookie authenticates this curl if you run it from the browser's devtools, or just use the Settings → API Keys UI):
+Any member can mint a key that acts as themselves; minting a key that impersonates someone else requires owner/admin. Use the **Settings → API keys** UI, or mint one via the API with a same-origin `Origin` header alongside your Access JWT (browser credentials enforce same-origin checks on `POST`):
 
 ```bash
 curl -sS -X POST https://flow.example.com/api/api-keys \
   -H "Cf-Access-Jwt-Assertion: <jwt>" \
+  -H "Origin: https://flow.example.com" \
   -H 'Content-Type: application/json' \
   -d '{"name":"claude-mcp"}'
 # {"apiKey":{"id":"ak_...","name":"claude-mcp",...},
@@ -217,7 +218,7 @@ Each list can take tickets by email at `<alias>@<your intake domain>`: mail from
 3. Set `EMAIL_INTAKE_DOMAIN` in `wrangler.jsonc` and redeploy. It tells the UI and API which domain to show next to each alias.
 4. In **Settings → Inbound**, give a list an alias and a sender allowlist (exact addresses or whole `@domains`). Anything else gets a polite bounce.
 5. Send a test message and check `wrangler tail` for the `email intake auth` line. Mail Cloudflare authenticated (aligned DMARC, DKIM or SPF) is filed normally; anything else is tagged `unverified`. Once you've seen the header, you can set `EMAIL_INTAKE_ACK` to `"true"` to send authenticated senders a short acknowledgement, threaded on their message, with Reply-To on the intake address.
-6. Optional: `EMAIL_INTAKE_REPLY="true"` lets you email a comment back to the sender, either from the app or with an API key an admin allowed (`PATCH /api/api-keys/:id` with `{"canEmailRequesters": true}`, then `POST /api/tasks/:id/comments` with `{"emailToRequester": true}`). The comment is the email, and the task records "Emailed to …". Replies go to unverified senders too, since the address is always on the allowlist and a forger never receives the reply.
+6. Optional: `EMAIL_INTAKE_REPLY="true"` lets you email a comment back to the sender via `POST /api/tasks/:id/comments` with `{"emailToRequester": true}`, either with an Access session or with an API key an admin allowed (`PATCH /api/api-keys/:id` with `{"canEmailRequesters": true}`; MCP is not permitted, and there is no reply toggle in the web UI yet). The comment is the email, and the task records "Emailed to …". Replies go to unverified senders too, since the address is always on the allowlist and a forger never receives the reply.
 
 Both acknowledgements and replies go out through `SEND_EMAIL` from `EMAIL_FROM`, so finish [Email sending](#6-email-sending) first.
 
