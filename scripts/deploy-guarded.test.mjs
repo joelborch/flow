@@ -830,6 +830,7 @@ describe("runDeploy end-to-end orchestration with stubs", () => {
     const fx = makeFixtureRepo(t);
     fx.write({
       "apps/api/.dev.vars": "API_SECRET=shh\n",
+      "apps/api/.DEV.VARS.qa": "QA_SECRET=shh\n",
       "apps/api/untracked.txt": "hello\n",
       "apps/api/item1.txt": "tracked\n",
       "apps/api/item[1].txt": "untracked-glob\n",
@@ -849,6 +850,10 @@ describe("runDeploy end-to-end orchestration with stubs", () => {
     );
     assert.throws(
       () => fx.validate({ main: "src/index.ts", text_blobs: { S: ".DEV.VARS" } }),
+      /text_blobs\.S cannot reference an env\/dev\.vars file/
+    );
+    assert.throws(
+      () => fx.validate({ main: "src/index.ts", text_blobs: { S: ".DEV.VARS.qa" } }),
       /text_blobs\.S cannot reference an env\/dev\.vars file/
     );
     assert.throws(
@@ -879,6 +884,37 @@ describe("runDeploy end-to-end orchestration with stubs", () => {
         }),
       /exports is not allowed in guarded deploys/
     );
+    assert.throws(
+      () => fx.validate({ main: "src/index.ts", addresses: ["*@example.com"] }),
+      /addresses is not allowed in guarded deploys/
+    );
+    assert.throws(
+      () => fx.validate({ main: "src/index.ts", triggers: { events: [{ type: "r2" }] } }),
+      /triggers\.events is not allowed in guarded deploys/
+    );
+    assert.throws(
+      () => fx.validate({ main: "src/index.ts", images: { url_transformations: { enabled: true } } }),
+      /images\.url_transformations is not allowed in guarded deploys/
+    );
+    // Implicit base_dir/tsconfig.json symlink and site["entry-point"] symlink are refused.
+    symlinkSync(join(fx.checkout, "apps/api/tsconfig.json"), join(fx.checkout, "apps/api/src/tsconfig.json"));
+    assert.throws(
+      () => fx.validate({ base_dir: "src", main: "src/index.ts" }),
+      /tsconfig\.json cannot traverse or reference a symlink/
+    );
+    fx.remove("apps/api/src/tsconfig.json");
+    symlinkSync(join(fx.checkout, "apps/static-assets"), join(fx.checkout, "apps/api/site-entry-link"));
+    assert.throws(
+      () => fx.validate({ site: { bucket: "../static-assets", "entry-point": "site-entry-link" } }),
+      /site\["entry-point"\] cannot traverse or reference a symlink/
+    );
+    fx.remove("apps/api/site-entry-link");
+    // Inherited logfwdr propagates into named environments.
+    const inheritedLogfwdr = resolveEffectiveConfig(
+      { name: "flow", logfwdr: { bindings: [{ name: "LOGS", destination: "dest" }] }, env: { prod: {} } },
+      "prod"
+    );
+    assert.deepEqual(inheritedLogfwdr.logfwdr, { bindings: [{ name: "LOGS", destination: "dest" }] });
     assert.throws(
       () => fx.validate({ main: "src/index.ts", text_blobs: { U: "untracked.txt" } }),
       /text_blobs\.U is not tracked by git/
@@ -990,6 +1026,7 @@ describe("runDeploy end-to-end orchestration with stubs", () => {
     // 5. A local tag named "origin/main" cannot shadow refs/remotes/origin/main in runDeploy.
     for (const rel of [
       "apps/api/.dev.vars",
+      "apps/api/.DEV.VARS.qa",
       "apps/api/.env.local",
       "apps/api/untracked.txt",
       "apps/api/item[1].txt",

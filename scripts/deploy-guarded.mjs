@@ -54,6 +54,7 @@ const TOP_LEVEL_ONLY_WRANGLER_KEYS = [
   "site",
   "keep_vars",
   "alias",
+  "addresses",
   "text_blobs",
   "data_blobs",
   "wasm_modules",
@@ -75,6 +76,7 @@ const INHERITABLE_WRANGLER_KEYS = [
   "triggers",
   "migrations",
   "rules",
+  "logfwdr",
   "find_additional_modules",
   "no_bundle",
 ];
@@ -367,6 +369,9 @@ function validateBlobBindings(target, labelPrefix, configDir, realRoot, mustExis
     assertOptionalObject(target[blobField], `${labelPrefix}${blobField}`);
     for (const [blobKey, blobPath] of Object.entries(target[blobField] ?? {})) {
       const field = `${blobField}.${blobKey}`;
+      if (typeof blobPath === "string" && !isAbsolute(blobPath) && ENV_FILE_NAME_PATTERN.test(basename(blobPath))) {
+        throw new Error(`${labelPrefix}${field} cannot reference an env/dev.vars file: ${blobPath}`);
+      }
       const primary = resolveContainedPath(blobPath, `${labelPrefix}${field}`, configDir, realRoot, mustExist);
       const rawResolved = resolve(configDir, blobPath);
       if (ENV_FILE_NAME_PATTERN.test(basename(rawResolved)) || ENV_FILE_NAME_PATTERN.test(basename(primary))) {
@@ -380,6 +385,35 @@ function validateBlobBindings(target, labelPrefix, configDir, realRoot, mustExis
     }
   }
   return resolvedBlobs;
+}
+
+function resolveStrictFile(rawValue, fieldName, configDir, realRoot) {
+  if (rawValue === undefined) return null;
+  const resolved = resolveContainedPath(rawValue, fieldName, configDir, realRoot, true);
+  assertNoSymlinkPath(rawValue, resolved, configDir, fieldName);
+  if (statSync(resolved).isDirectory()) {
+    throw new Error(`${fieldName} must be a file, not a directory: ${rawValue}`);
+  }
+  return resolved;
+}
+
+function assertDisallowedTargetFeatures(target, labelPrefix) {
+  assertEmptyObject(target.alias, `${labelPrefix}alias`);
+  assertEmptyObject(target.define, `${labelPrefix}define`);
+  assertEmptyObject(target.exports, `${labelPrefix}exports`);
+  assertEmptyArray(target.rules, `${labelPrefix}rules`);
+  assertDisabledBoolean(target.find_additional_modules, `${labelPrefix}find_additional_modules`);
+  assertDisabledBoolean(target.no_bundle, `${labelPrefix}no_bundle`);
+  assertOptionalObject(target.triggers, `${labelPrefix}triggers`);
+  assertEmptyArray(target.triggers?.events, `${labelPrefix}triggers.events`);
+  assertOptionalObject(target.images, `${labelPrefix}images`);
+  if (target.images?.url_transformations != null) {
+    throw new Error(`${labelPrefix}images.url_transformations is not allowed in guarded deploys`);
+  }
+  for (const arrayField of ["tail_consumers", "streaming_tail_consumers", "services", "containers", "addresses"]) {
+    assertEmptyArray(target[arrayField], `${labelPrefix}${arrayField}`);
+  }
+  assertEmptyObject(target.unsafe, `${labelPrefix}unsafe`);
 }
 
 function validateTargetBlock(
@@ -399,12 +433,7 @@ function validateTargetBlock(
     for (const baseDir of [resolvedBaseDir, configDir]) resolveOptional(value, field, false, baseDir);
   };
 
-  assertEmptyObject(target.alias, `${labelPrefix}alias`);
-  assertEmptyObject(target.define, `${labelPrefix}define`);
-  assertEmptyObject(target.exports, `${labelPrefix}exports`);
-  assertEmptyArray(target.rules, `${labelPrefix}rules`);
-  assertDisabledBoolean(target.find_additional_modules, `${labelPrefix}find_additional_modules`);
-  assertDisabledBoolean(target.no_bundle, `${labelPrefix}no_bundle`);
+  assertDisallowedTargetFeatures(target, labelPrefix);
 
   const { build, assets, site } = target;
   assertOptionalObject(build, `${labelPrefix}build`);
@@ -414,34 +443,26 @@ function validateTargetBlock(
   assertContainedFromBothBases(build?.cwd, "build.cwd");
   for (const dir of [build?.watch_dir].flat()) assertContainedFromBothBases(dir, "build.watch_dir");
 
-  const resolvedMain = resolveOptional(target.main, "main", true);
-  if (resolvedMain) {
-    assertNoSymlinkPath(target.main, resolvedMain, configDir, `${labelPrefix}main`);
-    if (statSync(resolvedMain).isDirectory()) {
-      throw new Error(`${labelPrefix}main must be a file, not a directory: ${target.main}`);
-    }
-  }
+  const resolvedMain = resolveStrictFile(target.main, `${labelPrefix}main`, configDir, realRoot);
   assertOptionalObject(assets, `${labelPrefix}assets`);
   const resolvedAssetsDir = resolveOptional(assets?.directory, "assets.directory", requireAssetsExist);
   assertOptionalObject(site, `${labelPrefix}site`);
   const resolvedSiteBucket = resolveOptional(site?.bucket, "site.bucket", checkDefaultSiteEntry);
-  let resolvedSiteEntryPoint = resolveOptional(site?.["entry-point"], 'site["entry-point"]', true);
+  if (resolvedSiteBucket) {
+    assertNoSymlinkPath(site.bucket, resolvedSiteBucket, configDir, `${labelPrefix}site.bucket`);
+  }
+  let siteEntryRaw = site?.["entry-point"];
+  let resolvedSiteEntryPoint = resolveOptional(siteEntryRaw, 'site["entry-point"]', true);
   if (site && !resolvedSiteEntryPoint && !resolvedMain && checkDefaultSiteEntry) {
-    resolvedSiteEntryPoint = resolveOptional("workers-site", 'site["entry-point"] (default workers-site)', true);
+    siteEntryRaw = "workers-site";
+    resolvedSiteEntryPoint = resolveOptional(siteEntryRaw, 'site["entry-point"] (default workers-site)', true);
   }
-  const resolvedTsconfig = resolveOptional(target.tsconfig, "tsconfig", true);
-  if (resolvedTsconfig) {
-    assertNoSymlinkPath(target.tsconfig, resolvedTsconfig, configDir, `${labelPrefix}tsconfig`);
-    if (statSync(resolvedTsconfig).isDirectory()) {
-      throw new Error(`${labelPrefix}tsconfig must be a file, not a directory: ${target.tsconfig}`);
-    }
+  if (resolvedSiteEntryPoint) {
+    assertNoSymlinkPath(siteEntryRaw, resolvedSiteEntryPoint, configDir, `${labelPrefix}site["entry-point"]`);
   }
-
+  const resolvedTsconfig = resolveStrictFile(target.tsconfig, `${labelPrefix}tsconfig`, configDir, realRoot);
   const resolvedBlobs = validateBlobBindings(target, labelPrefix, configDir, realRoot, checkDefaultSiteEntry);
-  for (const arrayField of ["tail_consumers", "streaming_tail_consumers", "services", "containers"]) {
-    assertEmptyArray(target[arrayField], `${labelPrefix}${arrayField}`);
-  }
-  assertEmptyObject(target.unsafe, `${labelPrefix}unsafe`);
+
   validateDurableObjects(target.durable_objects, `${labelPrefix}durable_objects`);
   validateMigrations(target.migrations, `${labelPrefix}migrations`);
 
@@ -567,6 +588,10 @@ function assertTrackedDeployPaths(
     const realTsconfig = realpathSync(implicitTsconfig);
     if (!isWithinDir(realRoot, realTsconfig)) {
       throw new Error(`tsconfig.json resolves outside checkout: ${realTsconfig}`);
+    }
+    assertNoSymlinkPath("tsconfig.json", realTsconfig, dir, "tsconfig.json");
+    if (statSync(realTsconfig).isDirectory()) {
+      throw new Error(`tsconfig.json must be a file, not a directory: ${implicitTsconfig}`);
     }
     tsconfigs.add(realTsconfig);
   }
