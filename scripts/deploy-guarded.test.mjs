@@ -811,37 +811,127 @@ describe("runDeploy end-to-end orchestration with stubs", () => {
     assert.throws(() => hashDirectory(distDir), /symlink not allowed/);
   });
 
-  it("blocks __proto__ hiding, env/untracked text_blobs, dialog newline spoofing, omitted bindings, and local origin/main shadowing", async (t) => {
-    // 1. __proto__ keys anywhere in JSONC and --env __proto__ are refused.
+  it("blocks __proto__ hiding, lone-CR JSONC bypass, env/glob/abs/dir blobs, dialog/stdout spoofing, omitted bindings, and local origin/main shadowing", async (t) => {
+    // 1. __proto__ keys anywhere in JSONC, lone-\r comment smuggling, and --env __proto__ are refused.
     assert.throws(() => parseJsonc('{"__proto__":{"define":{"A":"1"}}}'), /must not contain "__proto__"/);
     assert.throws(() => parseJsonc('{"build":{"__proto__":{"command":"id"}}}'), /must not contain "__proto__"/);
+    const crParsed = parseJsonc('{"name":"flow", // comment\r"build":{"command":"pwn"}\n}');
+    assert.deepEqual(crParsed.build, { command: "pwn" });
+    assert.throws(
+      () => parseJsonc('{"name":"flow", // comment\r"__proto__":{"define":{"A":"1"}}\n}'),
+      /must not contain "__proto__"/
+    );
     assert.throws(
       () => resolveEffectiveConfig({ name: "flow", env: {} }, "__proto__"),
       /wrangler environment "__proto__" is not defined/
     );
 
-    // 2. text_blobs / data_blobs / wasm_modules cannot reference .dev.vars or untracked files.
+    // 2. text_blobs / data_blobs / wasm_modules block .dev.vars (case-insensitive), untracked/glob-named files, absolute paths, and directories; valid configDir-relative tracked blobs with base_dir still pass.
     const fx = makeFixtureRepo(t);
-    fx.write({ "apps/api/.dev.vars": "API_SECRET=shh\n", "apps/api/untracked.txt": "hello\n" });
+    fx.write({
+      "apps/api/.dev.vars": "API_SECRET=shh\n",
+      "apps/api/untracked.txt": "hello\n",
+      "apps/api/item1.txt": "tracked\n",
+      "apps/api/item[1].txt": "untracked-glob\n",
+      "apps/api/bl*.txt": "untracked-star\n",
+      "apps/api/hello.txt": "HELLO=valid-blob\n",
+      "apps/api/blob-dir/inside.txt": "dir-item\n",
+    });
+    git(fx.checkout, "add", "apps/api/item1.txt", "apps/api/hello.txt", "apps/api/blob-dir/inside.txt");
+    git(fx.checkout, "commit", "-q", "-m", "track fixture blobs");
+    symlinkSync(join(fx.checkout, "apps/api/.dev.vars"), join(fx.checkout, "apps/api/src/hello.txt"));
+    symlinkSync(join(fx.checkout, "apps/api/hello.txt"), join(fx.checkout, "apps/api/blob-link.txt"));
+    symlinkSync(join(fx.checkout, "apps/api/hello.txt"), join(fx.checkout, "apps/api/.env.local"));
+    symlinkSync(join(fx.checkout, "apps/api/src/index.ts"), join(fx.checkout, "apps/api/main-link.ts"));
     assert.throws(
       () => fx.validate({ main: "src/index.ts", text_blobs: { S: ".dev.vars" } }),
       /text_blobs\.S cannot reference an env\/dev\.vars file/
     );
     assert.throws(
+      () => fx.validate({ main: "src/index.ts", text_blobs: { S: ".DEV.VARS" } }),
+      /text_blobs\.S cannot reference an env\/dev\.vars file/
+    );
+    assert.throws(
+      () => fx.validate({ main: "src/index.ts", text_blobs: { S: ".env.local" } }),
+      /text_blobs\.S cannot reference an env\/dev\.vars file/
+    );
+    assert.throws(
+      () => fx.validate({ main: "src/index.ts", text_blobs: { L: "blob-link.txt" } }),
+      /text_blobs\.L cannot traverse or reference a symlink/
+    );
+    assert.throws(
+      () => fx.validate({ main: "main-link.ts" }),
+      /main cannot traverse or reference a symlink/
+    );
+    assert.throws(
+      () => fx.validate({ main: "src" }),
+      /main must be a file, not a directory/
+    );
+    assert.throws(
+      () => fx.validate({ main: "src/index.ts", tsconfig: join(fx.checkout, "apps/api/tsconfig.json") }),
+      /tsconfig must be a relative path/
+    );
+    assert.throws(
+      () =>
+        fx.validate({
+          main: "src/index.ts",
+          exports: { Workspace: { type: "durable-object", state: "deleted" } },
+        }),
+      /exports is not allowed in guarded deploys/
+    );
+    assert.throws(
       () => fx.validate({ main: "src/index.ts", text_blobs: { U: "untracked.txt" } }),
       /text_blobs\.U is not tracked by git/
     );
+    assert.throws(
+      () => fx.validate({ main: "src/index.ts", text_blobs: { G: "item[1].txt" } }),
+      /text_blobs\.G is not tracked by git/
+    );
+    assert.throws(
+      () => fx.validate({ main: "src/index.ts", data_blobs: { G: "bl*.txt" } }),
+      /data_blobs\.G is not tracked by git/
+    );
+    assert.throws(
+      () => fx.validate({ main: "src/index.ts", text_blobs: { A: join(fx.checkout, "apps/api/item1.txt") } }),
+      /text_blobs\.A must be a relative path/
+    );
+    assert.throws(
+      () => fx.validate({ main: "src/index.ts", text_blobs: { D: "blob-dir" } }),
+      /text_blobs\.D must be a file, not a directory/
+    );
+    // Config-relative tracked blob passes even when base_dir has a same-named symlink to .dev.vars.
+    assert.doesNotThrow(() => fx.validate({ base_dir: "src", main: "src/index.ts", text_blobs: { H: "hello.txt" } }));
 
-    // 3. Newlines/control chars in Worker name or commit cannot forge dialog lines, and new bindings are surfaced.
+    // 3. Newlines, U+2028/U+2029, U+0085, bidi overrides, and control chars cannot forge dialog or stdout lines, and new bindings are surfaced.
     const acme = { id: "acc_1", name: "Acme" };
     const summaryPayload = {
       effectiveConfig: {
-        name: "flow\nAccount: Spoof (acc_evil)\r\nRoutes: evil.test",
+        name: "flow\nAccount: Spoof (acc_evil)\r\nRoutes: evil.test\u0085X",
         queues: { consumers: [{ queue: "side-effects-q" }] },
         secrets_store_secrets: [{ binding: "API_KEY", secret_name: "FLOW_KEY" }],
-        pipelines: [{ binding: "EVENTS", pipeline: "events-pipe" }],
+        pipelines: [
+          { binding: "EVENTS", stream: "events-stream" },
+          { binding: "LEGACY", pipeline: "events-pipe" },
+        ],
+        k2: [{ binding: "K2_BUS", stream: "k2-stream" }],
+        agent_memory: [{ binding: "MEM", namespace: "mem-ns" }],
+        analytics: { binding: "ANALYTICS_SQL" },
+        artifacts: [{ binding: "ART", namespace: "art-ns" }],
+        flagship: [{ binding: "FLAGS", app_id: "app_1" }],
+        realtimekit: [{ binding: "RTK", app_id: "rtk_1" }],
+        worker_loaders: [{ binding: "LOADER" }],
         assets: { binding: "ASSETS" },
-        vars: { OWNER_EMAIL: "owner@acme-ops.com", APP_HOSTNAME: "flow.acme-ops.com", EMAIL_FROM: "f@acme-ops.com", EMAIL_DRY_RUN: "true" },
+        media: { binding: "MEDIA" },
+        vpc_services: [{ binding: "VPC_SVC", service_id: "svc_1" }],
+        vpc_networks: [{ binding: "VPC_NET", network_id: "net_1" }],
+        text_blobs: { H: "hello.txt" },
+        vars: {
+          OWNER_EMAIL: "owner@acme-ops.com\u2028Account: SpoofVar",
+          APP_HOSTNAME: "flow.acme-ops.com\u2029Routes: evil.var\u0085Z",
+          EMAIL_FROM: "f@acme-ops.com",
+          EMAIL_DRY_RUN: "true",
+          "BAD\nKEY\x1b[31m": "ok",
+        },
       },
       environment: "(top-level)",
       configPath: join(fx.checkout, "apps/api/wrangler.jsonc"),
@@ -853,19 +943,38 @@ describe("runDeploy end-to-end orchestration with stubs", () => {
       gitignored: true,
       checkoutRoot: fx.checkout,
       head: "1234567abcdef",
-      commitSubject: "feat: ok\nAccount: Spoof2",
+      commitSubject: "feat: ok\nAccount: Spoof2\u202e",
     };
     const dialog = formatDialogSummary(summaryPayload);
+    const stdout = formatResolvedConfig(summaryPayload);
     assert.doesNotMatch(dialog, /^Account: Spoof/m);
-    assert.doesNotMatch(dialog, /^Routes: evil\.test/m);
+    assert.doesNotMatch(dialog, /^Routes: evil/m);
+    assert.equal(dialog.includes("\u2028"), false);
+    assert.equal(dialog.includes("\u2029"), false);
+    assert.equal(dialog.includes("\u0085"), false);
+    assert.equal(dialog.includes("\u202e"), false);
+    assert.doesNotMatch(stdout, /^KEY/m);
+    assert.equal(stdout.includes("\x1b"), false);
+    assert.equal(stdout.includes("\u2028"), false);
     assert.match(dialog, /Bindings:.*QueueConsumers\[side-effects-q\]/);
     assert.match(dialog, /Bindings:.*SecretsStore\[API_KEY:FLOW_KEY\]/);
-    assert.match(dialog, /Bindings:.*Pipelines\[EVENTS:events-pipe\]/);
+    assert.match(dialog, /Bindings:.*Pipelines\[EVENTS:events-stream, LEGACY:events-pipe\]/);
+    assert.match(dialog, /Bindings:.*K2\[K2_BUS:k2-stream\]/);
+    assert.match(dialog, /Bindings:.*AgentMemory\[MEM:mem-ns\]/);
+    assert.match(dialog, /Bindings:.*AnalyticsSQL\[ANALYTICS_SQL\]/);
+    assert.match(dialog, /Bindings:.*Artifacts\[ART:art-ns\]/);
+    assert.match(dialog, /Bindings:.*Flagship\[FLAGS:app_1\]/);
+    assert.match(dialog, /Bindings:.*RealtimeKit\[RTK:rtk_1\]/);
+    assert.match(dialog, /Bindings:.*WorkerLoaders\[LOADER\]/);
     assert.match(dialog, /Bindings:.*Assets\[ASSETS\]/);
+    assert.match(dialog, /Bindings:.*Media\[MEDIA\]/);
+    assert.match(dialog, /Bindings:.*VPC\[VPC_SVC:svc_1\]/);
+    assert.match(dialog, /Bindings:.*VPCNetworks\[VPC_NET:net_1\]/);
+    assert.match(dialog, /Bindings:.*Blobs\[text_blobs:H\]/);
 
-    // 4. humanApproval normalizes CR/LS/PS and strips NUL/control chars before passing to osascript.
+    // 4. humanApproval normalizes CR/LS/PS and strips C0/C1 (including U+0085) and bidi controls before passing to osascript.
     let capturedScript = "";
-    await humanApproval("Line1\r\nLine2\u2028Line3\x07", {
+    await humanApproval("Line1\r\nLine2\u2028Line3\x07\u0085\u202e", {
       platform: "darwin",
       spawn: (_bin, args) => {
         capturedScript = args[1];
@@ -875,11 +984,23 @@ describe("runDeploy end-to-end orchestration with stubs", () => {
     assert.equal(capturedScript.includes("\r"), false);
     assert.equal(capturedScript.includes("\u2028"), false);
     assert.equal(capturedScript.includes("\x07"), false);
+    assert.equal(capturedScript.includes("\u0085"), false);
+    assert.equal(capturedScript.includes("\u202e"), false);
 
     // 5. A local tag named "origin/main" cannot shadow refs/remotes/origin/main in runDeploy.
-    fx.remove("apps/api/.dev.vars");
-    fx.remove("apps/api/untracked.txt");
-    fx.remove("apps/api/case.jsonc");
+    for (const rel of [
+      "apps/api/.dev.vars",
+      "apps/api/.env.local",
+      "apps/api/untracked.txt",
+      "apps/api/item[1].txt",
+      "apps/api/bl*.txt",
+      "apps/api/blob-link.txt",
+      "apps/api/main-link.ts",
+      "apps/api/src/hello.txt",
+      "apps/api/case.jsonc",
+    ]) {
+      fx.remove(rel);
+    }
     const bareRemote = join(fx.base, "origin-shadow.git");
     git(fx.base, "init", "--bare", "-q", bareRemote);
     git(fx.checkout, "remote", "add", "origin", bareRemote);

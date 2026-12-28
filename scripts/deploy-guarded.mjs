@@ -49,7 +49,7 @@ export { PLACEHOLDER_EMAIL_DOMAINS, isPlaceholderEmail };
 
 const SECRET_VAR_PATTERN = /(SECRET|PASSWORD|PRIVATE_KEY|TOKEN|KEY)/i;
 const FORBIDDEN_ENV_FILE_VAR_PATTERN = /^(CLOUDFLARE_|WRANGLER_|CF_)/i;
-const ENV_FILE_NAME_PATTERN = /^(\.env(\..+)?|\.dev\.vars(\..+)?)$/;
+const ENV_FILE_NAME_PATTERN = /^(\.env(\..+)?|\.dev\.vars(\..+)?)$/i;
 const TOP_LEVEL_ONLY_WRANGLER_KEYS = [
   "site",
   "keep_vars",
@@ -209,11 +209,6 @@ function resolveRealThroughAncestors(absPath) {
   return join(resolveRealThroughAncestors(dirname(absPath)), basename(absPath));
 }
 
-/**
- * String-aware JSONC parser: strips comments (`//`, `/* ... *\/`) and trailing
- * commas strictly outside double-quoted string literals so string contents like
- * `", }"` or `"//"` are never altered.
- */
 function assertNoProtoKeys(value, path = "$") {
   if (Array.isArray(value)) {
     value.forEach((item, i) => assertNoProtoKeys(item, `${path}[${i}]`));
@@ -228,11 +223,17 @@ function assertNoProtoKeys(value, path = "$") {
   }
 }
 
+/**
+ * String-aware JSONC parser: strips comments (`//`, `/* ... *\/`) and trailing
+ * commas strictly outside double-quoted string literals so string contents like
+ * `", }"` or `"//"` are never altered. Ends `//` comments at both `\r` and `\n`
+ * to match Wrangler's `jsonc-parser` line-break rules.
+ */
 export function parseJsonc(src) {
   // Each pattern matches whole string literals first, so the comment and comma
   // alternatives can only ever match outside them. A bare "/*" token is a block
   // comment that never closes.
-  const noComments = src.replace(/"(?:[^"\\]|\\[\s\S])*"?|\/\/[^\n]*|\/\*(?:[\s\S]*?\*\/)?/g, (token) => {
+  const noComments = src.replace(/"(?:[^"\\]|\\[\s\S])*"?|\/\/[^\r\n]*|\/\*(?:[\s\S]*?\*\/)?/g, (token) => {
     if (token === "/*") throw new Error("unterminated block comment in wrangler config");
     return token.startsWith('"') ? token : "";
   });
@@ -250,6 +251,9 @@ function isPlainObject(value) {
 function resolveContainedPath(rawValue, fieldName, baseDir, realRoot, mustExist) {
   if (typeof rawValue !== "string" || !rawValue.trim()) {
     throw new Error(`${fieldName} must be a non-empty string`);
+  }
+  if (isAbsolute(rawValue)) {
+    throw new Error(`${fieldName} must be a relative path: ${rawValue}`);
   }
   const rawResolved = resolve(baseDir, rawValue);
   if (!isWithinDir(realRoot, rawResolved)) {
@@ -350,6 +354,34 @@ function validateMigrations(migrations, label) {
   }
 }
 
+function assertNoSymlinkPath(rawValue, resolvedPath, baseDir, fieldName) {
+  const rawResolved = resolve(baseDir, rawValue);
+  if (resolvedPath !== rawResolved || (existsSync(rawResolved) && lstatSync(rawResolved).isSymbolicLink())) {
+    throw new Error(`${fieldName} cannot traverse or reference a symlink: ${rawValue}`);
+  }
+}
+
+function validateBlobBindings(target, labelPrefix, configDir, realRoot, mustExist) {
+  const resolvedBlobs = [];
+  for (const blobField of ["text_blobs", "data_blobs", "wasm_modules"]) {
+    assertOptionalObject(target[blobField], `${labelPrefix}${blobField}`);
+    for (const [blobKey, blobPath] of Object.entries(target[blobField] ?? {})) {
+      const field = `${blobField}.${blobKey}`;
+      const primary = resolveContainedPath(blobPath, `${labelPrefix}${field}`, configDir, realRoot, mustExist);
+      const rawResolved = resolve(configDir, blobPath);
+      if (ENV_FILE_NAME_PATTERN.test(basename(rawResolved)) || ENV_FILE_NAME_PATTERN.test(basename(primary))) {
+        throw new Error(`${labelPrefix}${field} cannot reference an env/dev.vars file: ${blobPath}`);
+      }
+      assertNoSymlinkPath(blobPath, primary, configDir, `${labelPrefix}${field}`);
+      if (mustExist && statSync(primary).isDirectory()) {
+        throw new Error(`${labelPrefix}${field} must be a file, not a directory: ${blobPath}`);
+      }
+      resolvedBlobs.push({ field, path: primary });
+    }
+  }
+  return resolvedBlobs;
+}
+
 function validateTargetBlock(
   target,
   labelPrefix,
@@ -369,6 +401,7 @@ function validateTargetBlock(
 
   assertEmptyObject(target.alias, `${labelPrefix}alias`);
   assertEmptyObject(target.define, `${labelPrefix}define`);
+  assertEmptyObject(target.exports, `${labelPrefix}exports`);
   assertEmptyArray(target.rules, `${labelPrefix}rules`);
   assertDisabledBoolean(target.find_additional_modules, `${labelPrefix}find_additional_modules`);
   assertDisabledBoolean(target.no_bundle, `${labelPrefix}no_bundle`);
@@ -382,6 +415,12 @@ function validateTargetBlock(
   for (const dir of [build?.watch_dir].flat()) assertContainedFromBothBases(dir, "build.watch_dir");
 
   const resolvedMain = resolveOptional(target.main, "main", true);
+  if (resolvedMain) {
+    assertNoSymlinkPath(target.main, resolvedMain, configDir, `${labelPrefix}main`);
+    if (statSync(resolvedMain).isDirectory()) {
+      throw new Error(`${labelPrefix}main must be a file, not a directory: ${target.main}`);
+    }
+  }
   assertOptionalObject(assets, `${labelPrefix}assets`);
   const resolvedAssetsDir = resolveOptional(assets?.directory, "assets.directory", requireAssetsExist);
   assertOptionalObject(site, `${labelPrefix}site`);
@@ -391,23 +430,14 @@ function validateTargetBlock(
     resolvedSiteEntryPoint = resolveOptional("workers-site", 'site["entry-point"] (default workers-site)', true);
   }
   const resolvedTsconfig = resolveOptional(target.tsconfig, "tsconfig", true);
-
-  const resolvedBlobs = [];
-  for (const blobField of ["text_blobs", "data_blobs", "wasm_modules"]) {
-    assertOptionalObject(target[blobField], `${labelPrefix}${blobField}`);
-    for (const [blobKey, blobPath] of Object.entries(target[blobField] ?? {})) {
-      const field = `${blobField}.${blobKey}`;
-      assertContainedFromBothBases(blobPath, field);
-      for (const baseDir of [resolvedBaseDir, configDir]) {
-        const candidate = resolveContainedPath(blobPath, `${labelPrefix}${field}`, baseDir, realRoot, false);
-        if (ENV_FILE_NAME_PATTERN.test(basename(candidate))) {
-          throw new Error(`${labelPrefix}${field} cannot reference an env/dev.vars file: ${blobPath}`);
-        }
-      }
-      const primary = resolveContainedPath(blobPath, `${labelPrefix}${field}`, configDir, realRoot, checkDefaultSiteEntry);
-      resolvedBlobs.push({ field, path: primary });
+  if (resolvedTsconfig) {
+    assertNoSymlinkPath(target.tsconfig, resolvedTsconfig, configDir, `${labelPrefix}tsconfig`);
+    if (statSync(resolvedTsconfig).isDirectory()) {
+      throw new Error(`${labelPrefix}tsconfig must be a file, not a directory: ${target.tsconfig}`);
     }
   }
+
+  const resolvedBlobs = validateBlobBindings(target, labelPrefix, configDir, realRoot, checkDefaultSiteEntry);
   for (const arrayField of ["tail_consumers", "streaming_tail_consumers", "services", "containers"]) {
     assertEmptyArray(target[arrayField], `${labelPrefix}${arrayField}`);
   }
@@ -456,7 +486,7 @@ export function assertNoHiddenGitFlags(checkoutRoot) {
 function gitStatusLines(cwd, paths, opts) {
   return execFileSync(
     "git",
-    ["-c", "core.quotePath=false", "status", "--porcelain", "--ignored", "-unormal", "--", ...paths],
+    ["--literal-pathspecs", "-c", "core.quotePath=false", "status", "--porcelain", "--ignored", "-unormal", "--", ...paths],
     { cwd, encoding: "utf8", ...opts }
   )
     .split(/\r?\n/)
@@ -504,7 +534,7 @@ function assertTrackedDeployPaths(
   assertNoIgnoredSourceFiles(realRoot);
 
   const isTracked = (relPath) =>
-    spawnSync("git", ["ls-files", "--error-unmatch", "--", relPath], { cwd: realRoot }).status === 0;
+    spawnSync("git", ["--literal-pathspecs", "ls-files", "--error-unmatch", "--", relPath], { cwd: realRoot }).status === 0;
   const assertTracked = (relPath, label) => {
     if (!isTracked(relPath)) throw new Error(`${label} is not tracked by git: ${relPath}`);
   };
@@ -804,7 +834,8 @@ function summarizeBlobBindings(config) {
 }
 
 function summarizeBindings(config) {
-  const list = (label, items, describe) => (items?.length ? `${label}[${items.map(describe).join(", ")}]` : null);
+  const list = (label, items, describe) =>
+    Array.isArray(items) && items.length ? `${label}[${items.map((item) => describe(item ?? {})).join(", ")}]` : null;
   const single = (label, item) => (item?.binding ? `${label}[${item.binding}]` : null);
   const byName = ({ name }) => name;
   const byBinding = ({ binding }) => binding;
@@ -816,30 +847,44 @@ function summarizeBindings(config) {
     list("Queues", config.queues?.producers, (q) => `${q.binding}:${q.queue}`),
     list("QueueConsumers", config.queues?.consumers, (q) => q.queue),
     list("SecretsStore", config.secrets_store_secrets, (s) => `${s.binding}:${s.secret_name ?? "?"}`),
-    list("Pipelines", config.pipelines, (p) => `${p.binding}:${p.pipeline ?? "?"}`),
+    list("Pipelines", config.pipelines, (p) => `${p.binding}:${p.stream ?? p.pipeline ?? "?"}`),
+    list("K2", config.k2, (k) => `${k.binding}:${k.stream ?? "?"}`),
     list("Email", config.send_email, byName),
     list("RateLimits", config.ratelimits, byName),
     list("Hyperdrive", config.hyperdrive, byBinding),
     list("Vectorize", config.vectorize, (v) => `${v.binding}:${v.index_name ?? "?"}`),
     single("AI", config.ai),
+    list("AISearch", config.ai_search, (a) => `${a.binding}:${a.instance_name ?? "?"}`),
+    list("AISearchNS", config.ai_search_namespaces, (a) => `${a.binding}:${a.namespace ?? "?"}`),
+    list("AgentMemory", config.agent_memory, (a) => `${a.binding}:${a.namespace ?? "?"}`),
     list("Analytics", config.analytics_engine_datasets, byBinding),
+    single("AnalyticsSQL", config.analytics),
     single("Browser", config.browser),
     list("mTLS", config.mtls_certificates, byBinding),
     list("Dispatch", config.dispatch_namespaces, (d) => `${d.binding}:${d.namespace}`),
     list("Workflows", config.workflows, (w) => `${w.binding}:${w.name}`),
     single("Images", config.images),
     single("Media", config.media),
+    single("Stream", config.stream),
     single("Assets", config.assets),
+    list("Artifacts", config.artifacts, (a) => `${a.binding}:${a.namespace ?? "?"}`),
+    list("Flagship", config.flagship, (f) => `${f.binding}:${f.app_id ?? "?"}`),
+    list("RealtimeKit", config.realtimekit, (r) => `${r.binding}:${r.app_id ?? "?"}`),
+    list("WorkerLoaders", config.worker_loaders, byBinding),
+    list("HelloWorld", config.unsafe_hello_world, byBinding),
+    list("Logfwdr", config.logfwdr?.bindings, byName),
     list("VPC", config.vpc_services, (v) => `${v.binding}:${v.service_id ?? "?"}`),
+    list("VPCNetworks", config.vpc_networks, (v) => `${v.binding}:${v.network_id ?? v.tunnel_id ?? "?"}`),
+    list("OIDC", config.oidc_tokens, (o) => `${o.binding}:${o.audience ?? "?"}`),
     single("VersionMeta", config.version_metadata),
     summarizeBlobBindings(config),
   ];
   return parts.filter(Boolean).join(", ") || "(none)";
 }
 
-/** Collapse line breaks and control characters so a single config value cannot forge extra lines. */
+/** Collapse line breaks, control characters, and bidi overrides so a single value cannot forge extra lines. */
 function sanitizeInline(value) {
-  return String(value).replace(/[\r\n\u2028\u2029\x00-\x1f\x7f]+/g, " ").trim();
+  return String(value).replace(/[\r\n\u2028\u2029\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]+/g, " ").trim();
 }
 
 /** Deterministically hash all files in `dirPath` (refusing symlinks). */
@@ -913,7 +958,10 @@ export function formatResolvedConfig(info) {
   const vars = configVars(info.effectiveConfig);
   const varLines = Object.keys(vars)
     .sort()
-    .map((key) => `  ${key} = ${SECRET_VAR_PATTERN.test(key) ? "[redacted]" : JSON.stringify(vars[key])}`);
+    .map((key) => {
+      const value = SECRET_VAR_PATTERN.test(key) ? "[redacted]" : sanitizeInline(JSON.stringify(vars[key]));
+      return `  ${sanitizeInline(key)} = ${value}`;
+    });
   return [
     ...[...describeDeploy(info), describeCommit(info)].map(([label, value]) => `${label}:`.padEnd(13) + value),
     "Vars:",
@@ -924,7 +972,8 @@ export function formatResolvedConfig(info) {
 /** Compact summary shown inside the macOS human-presence confirmation dialog. */
 export function formatDialogSummary(info) {
   const vars = configVars(info.effectiveConfig);
-  const showVars = (keys) => keys.map((key) => `${key}=${JSON.stringify(vars[key]) ?? "(unset)"}`).join(", ");
+  const showVars = (keys) =>
+    sanitizeInline(keys.map((key) => `${key}=${JSON.stringify(vars[key]) ?? "(unset)"}`).join(", "));
   const authKeys = ["OWNER_EMAIL", "DEV_NO_AUTH", "ACCESS_TEAM_DOMAIN", "ACCESS_AUD"];
   const mcpKeys = ["MCP_ACCESS_OAUTH_ENABLED", "MCP_ACCESS_AUD"];
   if (mcpKeys.some((key) => vars[key] !== undefined)) authKeys.push(...mcpKeys);
@@ -954,7 +1003,7 @@ export async function humanApproval(summary, { platform = process.platform, spaw
   assertMacOS(platform);
   const text = `${summary}\n\nThis deploys to PRODUCTION.`
     .replace(/\r\n?|\u2028|\u2029/g, "\n")
-    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "")
     .replace(/\\/g, "\\\\")
     .replace(/"/g, '\\"')
     .replace(/\n/g, "\\n");
