@@ -49,11 +49,12 @@ export { PLACEHOLDER_EMAIL_DOMAINS, isPlaceholderEmail };
 
 const SECRET_VAR_PATTERN = /(SECRET|PASSWORD|PRIVATE_KEY|TOKEN|KEY)/i;
 const FORBIDDEN_ENV_FILE_VAR_PATTERN = /^(CLOUDFLARE_|WRANGLER_|CF_)/i;
-const ENV_FILE_NAME_PATTERN = /^(\.env(\..+)?|\.dev\.vars(\..+)?)$/;
+const ENV_FILE_NAME_PATTERN = /^(\.env(\..+)?|\.dev\.vars(\..+)?)$/i;
 const TOP_LEVEL_ONLY_WRANGLER_KEYS = [
   "site",
   "keep_vars",
   "alias",
+  "addresses",
   "text_blobs",
   "data_blobs",
   "wasm_modules",
@@ -75,6 +76,7 @@ const INHERITABLE_WRANGLER_KEYS = [
   "triggers",
   "migrations",
   "rules",
+  "logfwdr",
   "find_additional_modules",
   "no_bundle",
 ];
@@ -209,21 +211,38 @@ function resolveRealThroughAncestors(absPath) {
   return join(resolveRealThroughAncestors(dirname(absPath)), basename(absPath));
 }
 
+function assertNoProtoKeys(value, path = "$") {
+  if (Array.isArray(value)) {
+    value.forEach((item, i) => assertNoProtoKeys(item, `${path}[${i}]`));
+    return;
+  }
+  if (!isPlainObject(value)) return;
+  for (const key of Object.keys(value)) {
+    if (key === "__proto__") {
+      throw new Error(`wrangler config must not contain "__proto__" key at ${path}`);
+    }
+    assertNoProtoKeys(value[key], `${path}.${key}`);
+  }
+}
+
 /**
  * String-aware JSONC parser: strips comments (`//`, `/* ... *\/`) and trailing
  * commas strictly outside double-quoted string literals so string contents like
- * `", }"` or `"//"` are never altered.
+ * `", }"` or `"//"` are never altered. Ends `//` comments at both `\r` and `\n`
+ * to match Wrangler's `jsonc-parser` line-break rules.
  */
 export function parseJsonc(src) {
   // Each pattern matches whole string literals first, so the comment and comma
   // alternatives can only ever match outside them. A bare "/*" token is a block
   // comment that never closes.
-  const noComments = src.replace(/"(?:[^"\\]|\\[\s\S])*"?|\/\/[^\n]*|\/\*(?:[\s\S]*?\*\/)?/g, (token) => {
+  const noComments = src.replace(/"(?:[^"\\]|\\[\s\S])*"?|\/\/[^\r\n]*|\/\*(?:[\s\S]*?\*\/)?/g, (token) => {
     if (token === "/*") throw new Error("unterminated block comment in wrangler config");
     return token.startsWith('"') ? token : "";
   });
   const cleaned = noComments.replace(/"(?:[^"\\]|\\[\s\S])*"?|,(?=\s*[}\]])/g, (token) => (token === "," ? "" : token));
-  return JSON.parse(cleaned);
+  const parsed = JSON.parse(cleaned);
+  assertNoProtoKeys(parsed);
+  return parsed;
 }
 
 function isPlainObject(value) {
@@ -234,6 +253,9 @@ function isPlainObject(value) {
 function resolveContainedPath(rawValue, fieldName, baseDir, realRoot, mustExist) {
   if (typeof rawValue !== "string" || !rawValue.trim()) {
     throw new Error(`${fieldName} must be a non-empty string`);
+  }
+  if (isAbsolute(rawValue)) {
+    throw new Error(`${fieldName} must be a relative path: ${rawValue}`);
   }
   const rawResolved = resolve(baseDir, rawValue);
   if (!isWithinDir(realRoot, rawResolved)) {
@@ -275,18 +297,16 @@ function assertNoTopLevelOnlyKeys(envBlock, envName) {
  */
 export function resolveEffectiveConfig(config, envName) {
   if (!envName) return config;
-  if (!isPlainObject(config.env) || !isPlainObject(config.env[envName])) {
+  if (!isPlainObject(config.env) || !Object.hasOwn(config.env, envName) || !isPlainObject(config.env[envName])) {
     throw new Error(`wrangler environment "${envName}" is not defined in config.env`);
   }
   const envBlock = config.env[envName];
   assertNoTopLevelOnlyKeys(envBlock, envName);
   const merged = {};
   for (const key of [...TOP_LEVEL_ONLY_WRANGLER_KEYS, ...INHERITABLE_WRANGLER_KEYS]) {
-    if (config[key] !== undefined) merged[key] = config[key];
+    if (Object.hasOwn(config, key) && config[key] !== undefined) merged[key] = config[key];
   }
   if (typeof config.name === "string" && config.name.trim()) merged.name = `${config.name}-${envName}`;
-  // Object.assign, not spread: a "__proto__" key in the env block must land on
-  // merged's prototype, where validateTargetBlock still sees what it carries.
   return Object.assign(merged, envBlock);
 }
 
@@ -336,6 +356,71 @@ function validateMigrations(migrations, label) {
   }
 }
 
+function assertNoSymlinkPath(rawValue, resolvedPath, baseDir, fieldName) {
+  const rawResolved = resolve(baseDir, rawValue);
+  if (resolvedPath !== rawResolved || (existsSync(rawResolved) && lstatSync(rawResolved).isSymbolicLink())) {
+    throw new Error(`${fieldName} cannot traverse or reference a symlink: ${rawValue}`);
+  }
+}
+
+function validateBlobBindings(target, labelPrefix, configDir, realRoot, mustExist) {
+  const resolvedBlobs = [];
+  for (const blobField of ["text_blobs", "data_blobs", "wasm_modules"]) {
+    assertOptionalObject(target[blobField], `${labelPrefix}${blobField}`);
+    for (const [blobKey, blobPath] of Object.entries(target[blobField] ?? {})) {
+      const field = `${blobField}.${blobKey}`;
+      if (typeof blobPath === "string" && !isAbsolute(blobPath) && ENV_FILE_NAME_PATTERN.test(basename(blobPath))) {
+        throw new Error(`${labelPrefix}${field} cannot reference an env/dev.vars file: ${blobPath}`);
+      }
+      const primary = resolveContainedPath(blobPath, `${labelPrefix}${field}`, configDir, realRoot, mustExist);
+      const rawResolved = resolve(configDir, blobPath);
+      if (ENV_FILE_NAME_PATTERN.test(basename(rawResolved)) || ENV_FILE_NAME_PATTERN.test(basename(primary))) {
+        throw new Error(`${labelPrefix}${field} cannot reference an env/dev.vars file: ${blobPath}`);
+      }
+      assertNoSymlinkPath(blobPath, primary, configDir, `${labelPrefix}${field}`);
+      if (mustExist && statSync(primary).isDirectory()) {
+        throw new Error(`${labelPrefix}${field} must be a file, not a directory: ${blobPath}`);
+      }
+      resolvedBlobs.push({ field, path: primary });
+    }
+  }
+  return resolvedBlobs;
+}
+
+function resolveStrictFile(rawValue, fieldName, configDir, realRoot) {
+  if (rawValue === undefined) return null;
+  const resolved = resolveContainedPath(rawValue, fieldName, configDir, realRoot, true);
+  assertNoSymlinkPath(rawValue, resolved, configDir, fieldName);
+  if (statSync(resolved).isDirectory()) {
+    throw new Error(`${fieldName} must be a file, not a directory: ${rawValue}`);
+  }
+  return resolved;
+}
+
+function assertDisallowedTargetFeatures(target, labelPrefix) {
+  assertEmptyObject(target.alias, `${labelPrefix}alias`);
+  assertEmptyObject(target.define, `${labelPrefix}define`);
+  assertEmptyObject(target.exports, `${labelPrefix}exports`);
+  assertEmptyArray(target.rules, `${labelPrefix}rules`);
+  assertDisabledBoolean(target.find_additional_modules, `${labelPrefix}find_additional_modules`);
+  assertDisabledBoolean(target.no_bundle, `${labelPrefix}no_bundle`);
+  assertOptionalObject(target.triggers, `${labelPrefix}triggers`);
+  if (target.triggers?.events !== undefined) {
+    throw new Error(`${labelPrefix}triggers.events is not allowed in guarded deploys`);
+  }
+  if (target.addresses !== undefined) {
+    throw new Error(`${labelPrefix}addresses is not allowed in guarded deploys`);
+  }
+  assertOptionalObject(target.images, `${labelPrefix}images`);
+  if (target.images?.url_transformations != null) {
+    throw new Error(`${labelPrefix}images.url_transformations is not allowed in guarded deploys`);
+  }
+  for (const arrayField of ["tail_consumers", "streaming_tail_consumers", "services", "containers"]) {
+    assertEmptyArray(target[arrayField], `${labelPrefix}${arrayField}`);
+  }
+  assertEmptyObject(target.unsafe, `${labelPrefix}unsafe`);
+}
+
 function validateTargetBlock(
   target,
   labelPrefix,
@@ -353,11 +438,7 @@ function validateTargetBlock(
     for (const baseDir of [resolvedBaseDir, configDir]) resolveOptional(value, field, false, baseDir);
   };
 
-  assertEmptyObject(target.alias, `${labelPrefix}alias`);
-  assertEmptyObject(target.define, `${labelPrefix}define`);
-  assertEmptyArray(target.rules, `${labelPrefix}rules`);
-  assertDisabledBoolean(target.find_additional_modules, `${labelPrefix}find_additional_modules`);
-  assertDisabledBoolean(target.no_bundle, `${labelPrefix}no_bundle`);
+  assertDisallowedTargetFeatures(target, labelPrefix);
 
   const { build, assets, site } = target;
   assertOptionalObject(build, `${labelPrefix}build`);
@@ -367,31 +448,38 @@ function validateTargetBlock(
   assertContainedFromBothBases(build?.cwd, "build.cwd");
   for (const dir of [build?.watch_dir].flat()) assertContainedFromBothBases(dir, "build.watch_dir");
 
-  const resolvedMain = resolveOptional(target.main, "main", true);
+  const resolvedMain = resolveStrictFile(target.main, `${labelPrefix}main`, configDir, realRoot);
   assertOptionalObject(assets, `${labelPrefix}assets`);
   const resolvedAssetsDir = resolveOptional(assets?.directory, "assets.directory", requireAssetsExist);
   assertOptionalObject(site, `${labelPrefix}site`);
   const resolvedSiteBucket = resolveOptional(site?.bucket, "site.bucket", checkDefaultSiteEntry);
-  let resolvedSiteEntryPoint = resolveOptional(site?.["entry-point"], 'site["entry-point"]', true);
+  if (resolvedSiteBucket) {
+    assertNoSymlinkPath(site.bucket, resolvedSiteBucket, configDir, `${labelPrefix}site.bucket`);
+  }
+  let siteEntryRaw = site?.["entry-point"];
+  let resolvedSiteEntryPoint = resolveOptional(siteEntryRaw, 'site["entry-point"]', true);
   if (site && !resolvedSiteEntryPoint && !resolvedMain && checkDefaultSiteEntry) {
-    resolvedSiteEntryPoint = resolveOptional("workers-site", 'site["entry-point"] (default workers-site)', true);
+    siteEntryRaw = "workers-site";
+    resolvedSiteEntryPoint = resolveOptional(siteEntryRaw, 'site["entry-point"] (default workers-site)', true);
   }
-  const resolvedTsconfig = resolveOptional(target.tsconfig, "tsconfig", true);
+  if (resolvedSiteEntryPoint) {
+    assertNoSymlinkPath(siteEntryRaw, resolvedSiteEntryPoint, configDir, `${labelPrefix}site["entry-point"]`);
+  }
+  const resolvedTsconfig = resolveStrictFile(target.tsconfig, `${labelPrefix}tsconfig`, configDir, realRoot);
+  const resolvedBlobs = validateBlobBindings(target, labelPrefix, configDir, realRoot, checkDefaultSiteEntry);
 
-  for (const blobField of ["text_blobs", "data_blobs", "wasm_modules"]) {
-    assertOptionalObject(target[blobField], `${labelPrefix}${blobField}`);
-    for (const [blobKey, blobPath] of Object.entries(target[blobField] ?? {})) {
-      assertContainedFromBothBases(blobPath, `${blobField}.${blobKey}`);
-    }
-  }
-  for (const arrayField of ["tail_consumers", "streaming_tail_consumers", "services", "containers"]) {
-    assertEmptyArray(target[arrayField], `${labelPrefix}${arrayField}`);
-  }
-  assertEmptyObject(target.unsafe, `${labelPrefix}unsafe`);
   validateDurableObjects(target.durable_objects, `${labelPrefix}durable_objects`);
   validateMigrations(target.migrations, `${labelPrefix}migrations`);
 
-  return { resolvedBaseDir, resolvedMain, resolvedAssetsDir, resolvedSiteBucket, resolvedSiteEntryPoint, resolvedTsconfig };
+  return {
+    resolvedBaseDir,
+    resolvedMain,
+    resolvedAssetsDir,
+    resolvedSiteBucket,
+    resolvedSiteEntryPoint,
+    resolvedTsconfig,
+    resolvedBlobs,
+  };
 }
 
 const REPO_SCAN_MAX_BUFFER = 16 * 1024 * 1024;
@@ -424,7 +512,7 @@ export function assertNoHiddenGitFlags(checkoutRoot) {
 function gitStatusLines(cwd, paths, opts) {
   return execFileSync(
     "git",
-    ["-c", "core.quotePath=false", "status", "--porcelain", "--ignored", "-unormal", "--", ...paths],
+    ["--literal-pathspecs", "-c", "core.quotePath=false", "status", "--porcelain", "--ignored", "-unormal", "--", ...paths],
     { cwd, encoding: "utf8", ...opts }
   )
     .split(/\r?\n/)
@@ -456,7 +544,15 @@ export function assertNoIgnoredSourceFiles(checkoutRoot) {
  * `packages`.
  */
 function assertTrackedDeployPaths(
-  { resolvedMain, resolvedAssetsDir, resolvedSiteBucket, resolvedSiteEntryPoint, resolvedTsconfig, resolvedBaseDir },
+  {
+    resolvedMain,
+    resolvedAssetsDir,
+    resolvedSiteBucket,
+    resolvedSiteEntryPoint,
+    resolvedTsconfig,
+    resolvedBaseDir,
+    resolvedBlobs = [],
+  },
   configDir,
   realRoot
 ) {
@@ -464,7 +560,7 @@ function assertTrackedDeployPaths(
   assertNoIgnoredSourceFiles(realRoot);
 
   const isTracked = (relPath) =>
-    spawnSync("git", ["ls-files", "--error-unmatch", "--", relPath], { cwd: realRoot }).status === 0;
+    spawnSync("git", ["--literal-pathspecs", "ls-files", "--error-unmatch", "--", relPath], { cwd: realRoot }).status === 0;
   const assertTracked = (relPath, label) => {
     if (!isTracked(relPath)) throw new Error(`${label} is not tracked by git: ${relPath}`);
   };
@@ -498,10 +594,17 @@ function assertTrackedDeployPaths(
     if (!isWithinDir(realRoot, realTsconfig)) {
       throw new Error(`tsconfig.json resolves outside checkout: ${realTsconfig}`);
     }
+    assertNoSymlinkPath("tsconfig.json", realTsconfig, dir, "tsconfig.json");
+    if (statSync(realTsconfig).isDirectory()) {
+      throw new Error(`tsconfig.json must be a file, not a directory: ${implicitTsconfig}`);
+    }
     tsconfigs.add(realTsconfig);
   }
   for (const tsconfig of tsconfigs) {
     assertTracked(relative(realRoot, tsconfig), "tsconfig");
+  }
+  for (const { field, path: blobAbs } of resolvedBlobs) {
+    assertTracked(relative(realRoot, blobAbs), field);
   }
 
   if (selectWebBuildScript(resolvedAssetsDir, realRoot)) {
@@ -753,8 +856,16 @@ function queryWranglerWhoami(apiDir, wranglerEnv, spawnFn) {
   }
 }
 
+function summarizeBlobBindings(config) {
+  const names = ["text_blobs", "data_blobs", "wasm_modules"].flatMap((field) =>
+    Object.keys(config[field] ?? {}).map((key) => `${field}:${key}`)
+  );
+  return names.length ? `Blobs[${names.join(", ")}]` : null;
+}
+
 function summarizeBindings(config) {
-  const list = (label, items, describe) => (items?.length ? `${label}[${items.map(describe).join(", ")}]` : null);
+  const list = (label, items, describe) =>
+    Array.isArray(items) && items.length ? `${label}[${items.map((item) => describe(item ?? {})).join(", ")}]` : null;
   const single = (label, item) => (item?.binding ? `${label}[${item.binding}]` : null);
   const byName = ({ name }) => name;
   const byBinding = ({ binding }) => binding;
@@ -764,20 +875,46 @@ function summarizeBindings(config) {
     list("KV", config.kv_namespaces, byBinding),
     list("D1", config.d1_databases, (d) => `${d.binding}:${d.database_name ?? d.database_id ?? "?"}`),
     list("Queues", config.queues?.producers, (q) => `${q.binding}:${q.queue}`),
+    list("QueueConsumers", config.queues?.consumers, (q) => q.queue),
+    list("SecretsStore", config.secrets_store_secrets, (s) => `${s.binding}:${s.secret_name ?? "?"}`),
+    list("Pipelines", config.pipelines, (p) => `${p.binding}:${p.stream ?? p.pipeline ?? "?"}`),
+    list("K2", config.k2, (k) => `${k.binding}:${k.stream ?? "?"}`),
     list("Email", config.send_email, byName),
     list("RateLimits", config.ratelimits, byName),
     list("Hyperdrive", config.hyperdrive, byBinding),
     list("Vectorize", config.vectorize, (v) => `${v.binding}:${v.index_name ?? "?"}`),
     single("AI", config.ai),
+    list("AISearch", config.ai_search, (a) => `${a.binding}:${a.instance_name ?? "?"}`),
+    list("AISearchNS", config.ai_search_namespaces, (a) => `${a.binding}:${a.namespace ?? "?"}`),
+    list("AgentMemory", config.agent_memory, (a) => `${a.binding}:${a.namespace ?? "?"}`),
     list("Analytics", config.analytics_engine_datasets, byBinding),
+    single("AnalyticsSQL", config.analytics),
     single("Browser", config.browser),
     list("mTLS", config.mtls_certificates, byBinding),
     list("Dispatch", config.dispatch_namespaces, (d) => `${d.binding}:${d.namespace}`),
     list("Workflows", config.workflows, (w) => `${w.binding}:${w.name}`),
     single("Images", config.images),
+    single("Media", config.media),
+    single("Stream", config.stream),
+    single("Assets", config.assets),
+    list("Artifacts", config.artifacts, (a) => `${a.binding}:${a.namespace ?? "?"}`),
+    list("Flagship", config.flagship, (f) => `${f.binding}:${f.app_id ?? "?"}`),
+    list("RealtimeKit", config.realtimekit, (r) => `${r.binding}:${r.app_id ?? "?"}`),
+    list("WorkerLoaders", config.worker_loaders, byBinding),
+    list("HelloWorld", config.unsafe_hello_world, byBinding),
+    list("Logfwdr", config.logfwdr?.bindings, byName),
+    list("VPC", config.vpc_services, (v) => `${v.binding}:${v.service_id ?? "?"}`),
+    list("VPCNetworks", config.vpc_networks, (v) => `${v.binding}:${v.network_id ?? v.tunnel_id ?? "?"}`),
+    list("OIDC", config.oidc_tokens, (o) => `${o.binding}:${o.audience ?? "?"}`),
     single("VersionMeta", config.version_metadata),
+    summarizeBlobBindings(config),
   ];
   return parts.filter(Boolean).join(", ") || "(none)";
+}
+
+/** Collapse line breaks, control characters, and bidi overrides so a single value cannot forge extra lines. */
+function sanitizeInline(value) {
+  return String(value).replace(/[\r\n\u2028\u2029\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]+/g, " ").trim();
 }
 
 /** Deterministically hash all files in `dirPath` (refusing symlinks). */
@@ -839,11 +976,11 @@ function describeDeploy({
     ["Crons", extractEffectiveCrons(effectiveConfig).join(", ") || "(none)"],
     ["Migrations", summarizeMigrations(effectiveConfig)],
     ["Bindings", summarizeBindings(effectiveConfig)],
-  ];
+  ].map(([label, value]) => [label, sanitizeInline(value)]);
 }
 
 function describeCommit({ head, commitSubject }) {
-  return ["Commit", `${head.slice(0, 7)} ${commitSubject}`];
+  return ["Commit", sanitizeInline(`${head.slice(0, 7)} ${commitSubject}`)];
 }
 
 /** Format full resolved deploy summary (environment, account, routes/defaults, crons, migrations, bindings, vars). */
@@ -851,7 +988,10 @@ export function formatResolvedConfig(info) {
   const vars = configVars(info.effectiveConfig);
   const varLines = Object.keys(vars)
     .sort()
-    .map((key) => `  ${key} = ${SECRET_VAR_PATTERN.test(key) ? "[redacted]" : JSON.stringify(vars[key])}`);
+    .map((key) => {
+      const value = SECRET_VAR_PATTERN.test(key) ? "[redacted]" : sanitizeInline(JSON.stringify(vars[key]));
+      return `  ${sanitizeInline(key)} = ${value}`;
+    });
   return [
     ...[...describeDeploy(info), describeCommit(info)].map(([label, value]) => `${label}:`.padEnd(13) + value),
     "Vars:",
@@ -862,7 +1002,8 @@ export function formatResolvedConfig(info) {
 /** Compact summary shown inside the macOS human-presence confirmation dialog. */
 export function formatDialogSummary(info) {
   const vars = configVars(info.effectiveConfig);
-  const showVars = (keys) => keys.map((key) => `${key}=${JSON.stringify(vars[key]) ?? "(unset)"}`).join(", ");
+  const showVars = (keys) =>
+    sanitizeInline(keys.map((key) => `${key}=${JSON.stringify(vars[key]) ?? "(unset)"}`).join(", "));
   const authKeys = ["OWNER_EMAIL", "DEV_NO_AUTH", "ACCESS_TEAM_DOMAIN", "ACCESS_AUD"];
   const mcpKeys = ["MCP_ACCESS_OAUTH_ENABLED", "MCP_ACCESS_AUD"];
   if (mcpKeys.some((key) => vars[key] !== undefined)) authKeys.push(...mcpKeys);
@@ -891,6 +1032,8 @@ function assertMacOS(platform) {
 export async function humanApproval(summary, { platform = process.platform, spawn = spawnSync } = {}) {
   assertMacOS(platform);
   const text = `${summary}\n\nThis deploys to PRODUCTION.`
+    .replace(/\r\n?|\u2028|\u2029/g, "\n")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "")
     .replace(/\\/g, "\\\\")
     .replace(/"/g, '\\"')
     .replace(/\n/g, "\\n");
@@ -911,7 +1054,7 @@ function verifyCheckoutClean(realRoot, expectedHead, git) {
   assertNoHiddenGitFlags(realRoot);
   assertNoIgnoredSourceFiles(realRoot);
   const current = git("rev-parse", "HEAD");
-  if (current !== git("rev-parse", "origin/main")) {
+  if (current !== git("rev-parse", "--verify", "refs/remotes/origin/main")) {
     throw new Error("HEAD is not origin/main; push or pull first");
   }
   if (expectedHead && current !== expectedHead) {
@@ -981,7 +1124,7 @@ export async function runDeploy({
   };
 
   log("→ fetching origin/main");
-  git("fetch", "--quiet", "origin", "main");
+  git("fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main");
   const head = verifyCheckoutClean(realRoot, null, git);
 
   runPnpm("install (frozen lockfile)", ["install", "--frozen-lockfile"]);
