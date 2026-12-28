@@ -889,7 +889,15 @@ describe("runDeploy end-to-end orchestration with stubs", () => {
       /addresses is not allowed in guarded deploys/
     );
     assert.throws(
+      () => fx.validate({ main: "src/index.ts", addresses: [] }),
+      /addresses is not allowed in guarded deploys/
+    );
+    assert.throws(
       () => fx.validate({ main: "src/index.ts", triggers: { events: [{ type: "r2" }] } }),
+      /triggers\.events is not allowed in guarded deploys/
+    );
+    assert.throws(
+      () => fx.validate({ main: "src/index.ts", triggers: { events: [] } }),
       /triggers\.events is not allowed in guarded deploys/
     );
     assert.throws(

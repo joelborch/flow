@@ -405,12 +405,17 @@ function assertDisallowedTargetFeatures(target, labelPrefix) {
   assertDisabledBoolean(target.find_additional_modules, `${labelPrefix}find_additional_modules`);
   assertDisabledBoolean(target.no_bundle, `${labelPrefix}no_bundle`);
   assertOptionalObject(target.triggers, `${labelPrefix}triggers`);
-  assertEmptyArray(target.triggers?.events, `${labelPrefix}triggers.events`);
+  if (target.triggers?.events !== undefined) {
+    throw new Error(`${labelPrefix}triggers.events is not allowed in guarded deploys`);
+  }
+  if (target.addresses !== undefined) {
+    throw new Error(`${labelPrefix}addresses is not allowed in guarded deploys`);
+  }
   assertOptionalObject(target.images, `${labelPrefix}images`);
   if (target.images?.url_transformations != null) {
     throw new Error(`${labelPrefix}images.url_transformations is not allowed in guarded deploys`);
   }
-  for (const arrayField of ["tail_consumers", "streaming_tail_consumers", "services", "containers", "addresses"]) {
+  for (const arrayField of ["tail_consumers", "streaming_tail_consumers", "services", "containers"]) {
     assertEmptyArray(target[arrayField], `${labelPrefix}${arrayField}`);
   }
   assertEmptyObject(target.unsafe, `${labelPrefix}unsafe`);
