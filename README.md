@@ -61,7 +61,7 @@ Task managers are slow, expensive per seat, and hostile to agents. Flow inverts 
 - **Inbound webhooks** — per-list `inb_` tokens so a bug tracker or form tool can create tasks in exactly one list, with idempotent delivery
 - **Per-space visibility** — spaces are workspace-visible or private to a member list; snapshots, deltas, search results, and writes all enforce it
 - **Audit log** — every mutation records who, via what (`ui`/`api`/`mcp`/`webhook`/`automation`/`import`), which API key, which automation rule, and the diff
-- **Dark mode, keyboard layer, instant loads** — Preact + Signals SPA, ~no dependencies, boot cache, early WebSocket open from an inline script in `index.html`
+- **Dark mode, keyboard layer, instant loads** — Preact + Signals SPA, minimal runtime dependencies, boot cache, early WebSocket open from an inline script in `index.html`
 
 <table>
   <tr>
@@ -185,7 +185,7 @@ packages/core   The Workspace Durable Object: SQLite schema, mutation turns, aut
 
 ## Contributing
 
-PRs welcome. Ground rules: TypeScript strict everywhere, `pnpm typecheck` and `pnpm test` must pass, no new runtime dependencies without a strong reason (the whole app currently runs on hono, zod, preact, and @preact/signals), and contract changes go through `packages/shared`. Good first contributions: @-mention parsing (the notification preference already exists and is waiting for an emitter) and UI member management. [ROADMAP.md](ROADMAP.md) lists what's planned and what's deliberately out of scope.
+PRs welcome. Ground rules: TypeScript strict everywhere, `pnpm typecheck` and `pnpm test` must pass, no new runtime dependencies without a strong reason (currently `hono`, `zod`, `@modelcontextprotocol/sdk`, and `postal-mime` in the Worker; `preact`, `@preact/signals`, `chrono-node`, `@tiptap/*`, and `tiptap-markdown` in the web app), and contract changes go through `packages/shared`. Good first contributions: @-mention parsing (the notification preference already exists and is waiting for an emitter) and UI member management. [ROADMAP.md](ROADMAP.md) lists what's planned and what's deliberately out of scope.
 
 ## License
 
